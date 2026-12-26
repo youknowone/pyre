@@ -1252,7 +1252,7 @@ fn classed_gc_ptr_as_gcref_emits_cast_instance_to_gcref() {
 /// `*mut (Vec<T>, Vec<T>) as *mut GCREFOpaque` is a raw pointer to GCREF
 /// (`rffi.py` `cast` / `lltype.py` `force_cast`). The tuple pointee is not
 /// `GcType`; `cast_opaque_ptr` / `annlowlevel.py` `cast_instance_to_gcref`
-/// take a GC pointer only. `KwargsDictStorage` is that tuple alias.
+/// take a GC pointer only.
 #[test]
 fn tuple_storage_ptr_as_gcref_emits_rffi_cast() {
     let span = fixture_span();
@@ -34295,11 +34295,18 @@ fn data_tuple_option_as_mut_payload_reaches_the_call_as_the_existing_cell() {
     );
 
     let OpKind::Call {
-        args: consume_args, ..
+        target: consume_target,
+        args: consume_args,
+        ..
     } = &ops[consume_idx].kind
     else {
         panic!("consume op");
     };
+    assert_eq!(
+        consume_target.call_abi().cell_args,
+        [0],
+        "the call names the argument it passes as a cell"
+    );
     let consume_err = consume_args
         .first()
         .and_then(LinkArg::as_variable)
@@ -44092,7 +44099,7 @@ fn kwargs_storage_unerase_emits_cast_instance() {
         roots
             .iter()
             .any(|root| majit_ir::descr::is_shaped_tuple_name(root)),
-        "kwargs_storage unerase must emit Tuple<Vec,Vec> marker; roots={roots:?}"
+        "kwargs_storage unerase must emit the tuple marker; roots={roots:?}"
     );
 }
 
@@ -47954,10 +47961,12 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
 /// `Vec<GCREF>` spelling `project_rust_vec` accepts.
 #[test]
 fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
+    use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::bookkeeper::Bookkeeper;
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::{GCREF, GcKind, LowLevelType, PtrTarget};
     use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
+    use crate::translator::rtyper::rtyper::RPythonTyper;
 
     let str_ty = serde_json::json!({"Adt": {"builtin": "Str"}});
     let payload_ty = interior_vec_of(&interior_shared(str_ty));
@@ -48050,8 +48059,6 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     };
     assert_eq!(st._name, "RustVec");
     assert_eq!(st._gckind, GcKind::Raw);
-    let item = rust_vec_item_lltype(header_ty).expect("RustVec item");
-    assert_eq!(item, &*GCREF, "string-view header items are GCREF");
     let vec_cast = ops
         .iter()
         .copied()
@@ -48078,6 +48085,29 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     let s_root = bk
         .project_rust_vec(root)
         .expect("canonical Vec<GCREF> projects");
+    // `rtype_cast_instance_intrinsic` returns the operand unchanged only when
+    // both reprs share one lowleveltype.
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
+    rtyper
+        .initialize_exceptiondata()
+        .expect("initialize_exceptiondata");
+    let r_root = rtyper.getrepr(&s_root).expect("RustVecRepr");
+    assert_eq!(
+        header_ty,
+        r_root.lowleveltype(),
+        "PTRTYPE is the RustVecRepr of the Vec-root cast"
+    );
+    let stamped = vec_cast
+        .result
+        .as_ref()
+        .and_then(|var| var.concretetype())
+        .expect("the Vec-root cast is stamped");
+    assert_eq!(
+        rust_vec_item_lltype(&stamped),
+        Some(&*GCREF),
+        "string-view header items are GCREF"
+    );
     assert!(
         matches!(s_root, SomeValue::RustVec(_)),
         "cast result annotates SomeRustVec, got {s_root:?}"
@@ -53646,8 +53676,37 @@ fn null_mut_of_fixed_object_array_recasts_list_root() {
     assert_null_mut_recasts_object_gcarray("FixedObjectArray", ["len", "_items"]);
 }
 
+/// `null_mut::<GcEntries>()` is `lltype.nullptr(DICTENTRYARRAY)`: the ITEM is
+/// an inlined struct, the wrapper is not a class, and a NULL arm unions with
+/// the live `SomePtr(GcArray(DICTENTRY))` (`rordereddict.py`).
+#[test]
+fn null_mut_of_struct_item_gcarray_recasts_array_root() {
+    let usize_ty = interior_usize();
+    let entry = interior_struct(
+        1,
+        &["rordereddict_entries", "Entry"],
+        &[("key", interior_i64()), ("f_hash", interior_u64())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let block = interior_struct(
+        0,
+        &["rordereddict_entries", "GcEntries"],
+        &[
+            ("length", usize_ty),
+            ("items", interior_array_zero(interior_adt(1))),
+        ],
+        8,
+        &[0, 8],
+        false,
+    );
+    assert_null_mut_recasts_gcarray("GcEntries", |funs| {
+        llbc_with_declared_gc("fixture", vec![block, entry], funs, &[0])
+    });
+}
+
 fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
-    use crate::model::{CallTarget, OpKind, ValueType};
     let usize_ty = interior_usize();
     let pyobj = interior_struct(
         1,
@@ -53666,6 +53725,18 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
         &[0, 8],
         false,
     );
+    assert_null_mut_recasts_gcarray(leaf, |funs| {
+        llbc_with_types("fixture", vec![block, pyobj], funs)
+    });
+}
+
+/// `null_mut()` of a pointer to type 0 is an unspelled null recast onto that
+/// GcArray's root.
+fn assert_null_mut_recasts_gcarray(
+    leaf: &str,
+    llbc: impl FnOnce(Vec<serde_json::Value>) -> majit_charon_reader::Llbc,
+) {
+    use crate::model::{CallTarget, OpKind, ValueType};
     let ptr = interior_raw_mut(interior_adt(0));
     let caller = interior_caller(
         "null_items_block_ptr",
@@ -53683,7 +53754,7 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
         ],
     );
     let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], ptr);
-    let llbc = llbc_with_types("fixture", vec![block, pyobj], vec![caller, null_mut]);
+    let llbc = llbc(vec![caller, null_mut]);
     let graph = lower_interior(&llbc, "null_items_block_ptr");
     let ops: Vec<_> = graph
         .blocks
@@ -53708,7 +53779,7 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
         OpKind::Call { args, .. } => {
             assert!(
                 args.is_empty(),
-                "ItemsBlock null_mut stays unspelled so dest recast can project SomeList, got {args:?}"
+                "{leaf} null_mut stays unspelled so the recast names the array, got {args:?}"
             );
         }
         other => panic!("expected null_mut call, got {other:?}"),
@@ -53716,21 +53787,19 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
     let recast = ops
         .iter()
         .find(|op| crate::model::cast_instance_of(&op.kind, null_var).is_some())
-        .unwrap_or_else(|| {
-            panic!("dest-list null_mut must recast onto the ItemsBlock pointee; ops={ops:?}")
-        });
+        .unwrap_or_else(|| panic!("null_mut must recast onto {leaf}; ops={ops:?}"));
     let root = crate::model::cast_instance_root(&recast.kind).expect("recast names a root");
     assert_eq!(
         root.rsplit("::").next(),
         Some(leaf),
-        "recast root must be the object GcArray pointee"
+        "recast root must be the GcArray pointee"
     );
     match &recast.kind {
         OpKind::Call { result_ty, .. } => {
             assert_eq!(
                 result_ty,
                 &ValueType::Ref(Some(root.to_string())),
-                "ItemsBlock recast is dest-list Ref, got {result_ty:?}"
+                "{leaf} recast is a Ref of its root, got {result_ty:?}"
             );
         }
         other => panic!("expected recast call, got {other:?}"),
@@ -53743,7 +53812,7 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
             } => segments.last().map(String::as_str) != Some("cast_int_to_ptr"),
             _ => true,
         }),
-        "object ItemsBlock must not take the TypedItemsBlock GcArray nullptr; ops={ops:?}"
+        "{leaf} must not take the scalar GcArray nullptr; ops={ops:?}"
     );
 }
 
@@ -106225,31 +106294,34 @@ fn kwargs_setitem_range_index_is_int_kind() {
     let graph =
         crate::test_support::lower_function(llbc, "_orig_kwargs_setitem_correct_indirection")
             .expect("lower _orig_kwargs_setitem_correct_indirection");
-    let writes: Vec<_> = graph_ops(&graph)
+    let accesses: Vec<_> = graph_ops(&graph)
         .into_iter()
         .filter_map(|op| match &op.kind {
-            OpKind::ArrayWrite { index, .. } | OpKind::ArrayRead { index, .. } => {
-                Some(index.clone())
-            }
+            OpKind::ArrayWrite { index, .. } => Some((true, index.clone())),
+            OpKind::ArrayRead { index, .. } => Some((false, index.clone())),
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } if segments.last().is_some_and(|leaf| {
-                leaf.starts_with("ll_vec_setitem") || leaf.starts_with("ll_vec_getitem")
-            }) =>
+            } if segments
+                .last()
+                .is_some_and(|leaf| leaf == "ll_setitem_fast" || leaf == "ll_getitem_fast") =>
             {
-                args.get(1).and_then(LinkArg::as_variable).cloned()
+                let is_store = segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "ll_setitem_fast");
+                let index = args.get(1).and_then(LinkArg::as_variable)?;
+                Some((is_store, index.clone()))
             }
             _ => None,
         })
         .collect();
     assert!(
-        !writes.is_empty(),
-        "values_w[i] = w_value must index the vec; {}",
+        accesses.iter().any(|(is_store, _)| *is_store),
+        "values_w[i] = w_value must store into the list; {}",
         graph.dump()
     );
-    for index in writes {
+    for (_, index) in accesses {
         let origins = array_index_origin_ops(&graph, &index);
         assert!(
             !origins.is_empty(),

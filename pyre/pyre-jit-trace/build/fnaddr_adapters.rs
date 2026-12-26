@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use majit_ir::descr::ArrayFlag;
+use majit_ir::helper_fnaddr::NATIVE_ENTRY_SUFFIX;
 use majit_translate::fnaddr_publication::{
     AdapterPlan, ArgConversion, CallPathError, PlannedArg, ResultConversion, RtypedShape,
     SliceElem, adapter_call_path, arg_reject_detail, arity_reject_detail, is_pyerror_adt,
@@ -26,7 +27,7 @@ use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "15";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "16";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
@@ -710,6 +711,8 @@ const _: unsafe fn(i64) -> i64 = <i64 as JitWordArg>::from_reg;
 struct SelectedAdapter<'a> {
     index: usize,
     path: &'a str,
+    /// `SymbolicFnaddrTarget.native_entry`.
+    native_entry: bool,
     rust_path: String,
     plan: AdapterPlan,
     crate_head: &'a str,
@@ -937,6 +940,7 @@ fn select_target<'a>(
     let adapter = SelectedAdapter {
         index,
         path: &target.path,
+        native_entry: target.native_entry,
         rust_path,
         plan,
         crate_head: head,
@@ -1948,6 +1952,7 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
         | ResultConversion::VecToGcList { .. }
         | ResultConversion::VecHeader
         | ResultConversion::ArcHandle
+        | ResultConversion::FrameInstance
         | ResultConversion::SliceOut { .. }
         | ResultConversion::FatDynOut
         | ResultConversion::ExceptionTransformed { .. } => None,
@@ -3348,6 +3353,9 @@ fn emit_result_reg(
         ResultConversion::ArcHandle => {
             out.push_str("std::sync::Arc::into_raw(value) as usize as i64");
         }
+        ResultConversion::FrameInstance => {
+            out.push_str("value.into_instance() as usize as i64");
+        }
         ResultConversion::StringToStr { .. } => {
             // rstr `STR` (`rstr.py mallocstr` / `alloc_utf8_payload`), not a
             // `W_UnicodeObject` (`w_str_new`). `&str` / `String` / `&Wtf8` /
@@ -3577,6 +3585,10 @@ fn emit_adapter_result(
 }
 
 fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
+    // The row is the function itself (`emit_rows_static`).
+    if adapter.native_entry {
+        return;
+    }
     let prefix = word_prefix(adapter.crate_head);
     let plan = &adapter.plan;
     out.push_str("#[inline(never)]\n");
@@ -3762,11 +3774,12 @@ fn emit_rows_static(out: &mut String, adapters: &[&SelectedAdapter<'_>]) {
     for adapter in adapters {
         out.push_str("    (\"");
         out.push_str(&escape_rust_string(adapter.path));
-        let _ = write!(
-            out,
-            "\", FnAddr(__gen_fnaddr_adapter_{} as *const ())),\n",
-            adapter.index
-        );
+        let (suffix, entry) = if adapter.native_entry {
+            (NATIVE_ENTRY_SUFFIX, adapter.rust_path.clone())
+        } else {
+            ("", format!("__gen_fnaddr_adapter_{}", adapter.index))
+        };
+        let _ = write!(out, "{suffix}\", FnAddr({entry} as *const ())),\n");
     }
     out.push_str("];\n\n");
 }
@@ -4474,6 +4487,7 @@ pub fn emit_adapter_source(
         target.cell_args.clone()
     };
     let adapter = SelectedAdapter {
+        native_entry: false,
         index: 0,
         path: &target.path,
         rust_path: rust_path.to_string(),
@@ -6893,8 +6907,8 @@ mod tests {
     #[test]
     fn rtyped_inline_struct_without_nested_layout_is_rejected() {
         let target = record_target(
-            "pyre_interpreter::pyframe::snapshot",
-            adt_ty("pyre_interpreter::pyframe::FrameBox"),
+            "pyre_interpreter::call::inline_guard",
+            adt_ty("pyre_interpreter::call::InlineGuard"),
         );
         let plan = plan_adapter(&target).expect("plan");
         let layouts = vec![size_spec(
@@ -6902,15 +6916,15 @@ mod tests {
             40,
             vec![
                 field_spec(
-                    "pyframe::FrameBox.owner_root",
+                    "call::InlineGuard.owner_root",
                     0,
                     24,
                     ArrayFlag::Struct,
                     false,
                 ),
-                field_spec("pyframe::FrameBox.ptr", 24, 8, ArrayFlag::Pointer, false),
+                field_spec("call::InlineGuard.ptr", 24, 8, ArrayFlag::Pointer, false),
                 field_spec(
-                    "pyframe::FrameBox.borrowed",
+                    "call::InlineGuard.borrowed",
                     32,
                     1,
                     ArrayFlag::Unsigned,
@@ -6922,6 +6936,18 @@ mod tests {
             attach_rtyped_layouts(&plan.result, &layouts),
             Err("rtyped-inline-struct")
         );
+    }
+
+    /// `baseobjspace.py` `createframe` returns the `PyFrame`: the adapter
+    /// hands back that pointer and allocates no shell for the handle.
+    #[test]
+    fn frame_box_result_is_released_to_the_frame_pointer() {
+        let src = emit_result(adt_ty("pyre_interpreter::pyframe::FrameBox"), &[]);
+        assert!(
+            src.contains("value.into_instance() as usize as i64"),
+            "{src}"
+        );
+        assert!(!src.contains("rtyped_alloc"), "{src}");
     }
 
     #[test]
@@ -7882,6 +7908,7 @@ pub mod cpyext;
         let cells_r = vec![false; rtyped_plan.args.len()];
         let cells_p = vec![false; plain_plan.args.len()];
         let rtyped_selected = SelectedAdapter {
+            native_entry: false,
             index: 1,
             path: &rtyped.path,
             rust_path: "super::insert_key".to_string(),
@@ -7900,6 +7927,7 @@ pub mod cpyext;
             interior_args: &[],
         };
         let plain_selected = SelectedAdapter {
+            native_entry: false,
             index: 2,
             path: &plain.path,
             rust_path: "super::is_int".to_string(),
@@ -8045,6 +8073,32 @@ pub mod cpyext;
         emit_adapter(&mut src, &selected);
         assert!(
             src.contains("::rustpython_unicode::classify::is_decimal("),
+            "{src}"
+        );
+    }
+
+    /// A function's own entry is published as the function, not an adapter.
+    #[test]
+    fn native_entry_row_names_the_function_itself() {
+        let mut target = registered_external_target(
+            "rustpython_unicode::classify::is_decimal",
+            vec![TyShape::Char],
+            TyShape::Bool,
+            true,
+        );
+        target.native_entry = true;
+        let Ok(selected) = select_registered(&target) else {
+            panic!("registered external should select");
+        };
+        let mut src = String::new();
+        emit_adapter(&mut src, &selected);
+        assert_eq!(src, "");
+        emit_rows_static(&mut src, &[&selected]);
+        assert!(
+            src.contains(
+                "(\"rustpython_unicode::classify::is_decimal$native\", \
+                 FnAddr(::rustpython_unicode::classify::is_decimal as *const ())),"
+            ),
             "{src}"
         );
     }

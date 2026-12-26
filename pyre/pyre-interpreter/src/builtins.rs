@@ -15607,29 +15607,18 @@ pub(crate) fn collect_iterator(it: PyObjectRef) -> Result<Vec<PyObjectRef>, crat
 /// dedup, and the hash itself is not used for storage.
 pub fn builtin_set_from_items(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     // `w_set_new` can collect before `builtin_set_add_items` pins `items`.
-    builtin_set_add_items_impl(None, items, true)
+    builtin_set_add_items_impl(None, items)
 }
 
 /// Add each of `items` to `set`, hashing it as it enters.
 ///
-/// `setobject.py descr_union` adds a non-set operand's elements one by
-/// one, each hashed on the way in — unlike a set operand, whose elements
-/// already carry the digest they were stored under.
+/// The items are already in hand; an operand still to be iterated goes
+/// through `typedef::set_update_from_operand`.
 pub fn builtin_set_add_items(
     set: PyObjectRef,
     items: &[PyObjectRef],
 ) -> Result<(), crate::PyError> {
-    builtin_set_add_items_impl(Some(set), items, true).map(|_| ())
-}
-
-/// Intersection materializes an operand through PyPy's internal `_newobj`
-/// path.  Unlike the public set constructor/mutators, CPython 3.14 and PyPy
-/// let the original `unhashable type` escape from this path unchanged.
-pub(crate) fn builtin_set_add_items_intersection(
-    set: PyObjectRef,
-    items: &[PyObjectRef],
-) -> Result<(), crate::PyError> {
-    builtin_set_add_items_impl(Some(set), items, false).map(|_| ())
+    builtin_set_add_items_impl(Some(set), items).map(|_| ())
 }
 
 /// The per-item `add` loop of `pyopcode.py BUILD_SET`, which is
@@ -15638,13 +15627,12 @@ pub(crate) fn builtin_set_add_items_intersection(
 fn builtin_set_add_items_impl(
     set: Option<PyObjectRef>,
     items: &[PyObjectRef],
-    wrap_hash_error: bool,
 ) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         // `try_hash_value` may run a user `__hash__` that allocates and
         // triggers a moving minor collection; `set` and every not-yet-added
-        // item are rooted for the whole loop and reloaded after each hash,
-        // matching `set_update_value`. Mint the empty set only after the
+        // item are rooted for the whole loop and reloaded after each hash.
+        // Mint the empty set only after the
         // items are published, so `w_set_new` cannot move them first.
         let _roots = pyre_object::gc_roots::push_roots();
         let item_base = pyre_object::gc_roots::pin_roots(items);
@@ -15656,14 +15644,10 @@ fn builtin_set_add_items_impl(
         for i in 0..items.len() {
             let item = pyre_object::gc_roots::shadow_stack_get(item_base + i);
             let hash = try_hash_value(item).map_err(|err| {
-                if wrap_hash_error {
-                    crate::baseobjspace::wrap_set_element_hash_error(
-                        pyre_object::gc_roots::shadow_stack_get(item_base + i),
-                        err,
-                    )
-                } else {
-                    err
-                }
+                crate::baseobjspace::wrap_set_element_hash_error(
+                    pyre_object::gc_roots::shadow_stack_get(item_base + i),
+                    err,
+                )
             })?;
             let set = pyre_object::gc_roots::shadow_stack_get(set_slot);
             let item = pyre_object::gc_roots::shadow_stack_get(item_base + i);
@@ -21182,6 +21166,169 @@ pub fn exec_or_eval(
     let _ns_roots = pyre_object::gc_roots::push_roots();
     let ns_base = pyre_object::gc_roots::pin_roots(&[source, globals_arg, locals_arg, closure]);
     let reload_ns = |i: usize| pyre_object::gc_roots::shadow_stack_get(ns_base + i);
+    // `ensure_ns` runs ahead of everything that looks at the source.
+    // [3.15-spec] `exec` too: `builtin_exec_impl` settles both namespaces
+    // before it compiles. PyPy: `pyopcode.py exec_` compiles first, so a bad
+    // source hides a bad namespace there.
+    // pypy/interpreter/pyopcode.py ensure_ns —
+    //   globals: not None ⇒ isinstance_w(w_dict) else TypeError
+    //   locals : not None ⇒ space.lookup(__getitem__) is not None
+    //                       else TypeError "must be a mapping or None"
+    // 3.15 `builtin_eval_impl` / `builtin_exec_impl` use `PyAnyDict_Check`,
+    // so a frozendict is a valid globals mapping.
+    if !is_none_or_null(globals_arg) && !py_any_dict_check(globals_arg) {
+        // `builtin_eval_impl` splits on `PyMapping_Check`, so a mapping that
+        // is merely not a dict is told how to pass it as the locals instead;
+        // `builtin_exec_impl` names the type it got.
+        let message = if is_eval {
+            if unsafe { crate::baseobjspace::lookup(globals_arg, "__getitem__").is_some() } {
+                "globals must be a real dict or a frozendict; try eval(expr, {}, mapping)"
+                    .to_string()
+            } else {
+                "globals must be a dict or a frozendict".to_string()
+            }
+        } else {
+            format!(
+                "exec() globals must be a dict or a frozendict, not {}",
+                type_name_of(globals_arg)
+            )
+        };
+        return Err(crate::PyError::type_error(message));
+    }
+    if !is_none_or_null(locals_arg)
+        && unsafe { crate::baseobjspace::lookup(locals_arg, "__getitem__").is_none() }
+    {
+        let message = if is_eval {
+            "locals must be a mapping".to_string()
+        } else {
+            format!(
+                "locals must be a mapping or None, not {}",
+                type_name_of(locals_arg)
+            )
+        };
+        return Err(crate::PyError::type_error(message));
+    }
+
+    // pyopcode.py ensure_ns: `caller = space.getexecutioncontext().gettopframe_nohidden()`.
+    let caller_frame = topframe_nohidden();
+    // The caller's frame is read once here and consulted again after
+    // `ensure_*_builtins` (a dict subclass's `setdefault` / `__setitem__`),
+    // after the frame object and function are built, and after the builtin
+    // module is picked -- every one of which can collect.  A frame a compiled
+    // trace built moves there, so it is re-read out of the anchor at each.
+    let caller_anchor = unsafe { crate::eval::FrameAnchor::from_raw(caller_frame) };
+    let exec_ctx = crate::call::getexecutioncontext();
+
+    // pyopcode.py ensure_ns — the globals object is the
+    // user-supplied dict, else the caller frame's globals, else a fresh
+    // empty dict (`exec(src)` outside any frame, PyPy `newdict('module')`).
+    // Whether the caller supplied each namespace is settled here, ahead of
+    // anything that can collect: it is a property of the arguments and not of
+    // the addresses they hold, which the plant below can change.
+    let globals_supplied = !is_none_or_null(globals_arg);
+    let w_globals = if globals_supplied {
+        globals_arg
+    } else if !caller_frame.is_null() {
+        unsafe { (*caller_frame).get_w_globals() }
+    } else {
+        pyre_object::w_dict_new()
+    };
+    // The namespace mappings this function hands to the new frame are dicts,
+    // which the nursery relocates, and the `exec(src)` snapshot below has no
+    // referrer at all until `setdictscope` stores it.  `ensure_*_builtins`, the
+    // frame construction and `pick_builtin_obj_checked` each dispatch through a
+    // dict subclass and can collect, so all three are published here and read
+    // back at the site that consumes them.  Every pin is taken before
+    // `_closure_root` opens: a slot claimed after that scope would be truncated
+    // away by its drop.
+    let ns_roots = pyre_object::gc_roots::push_roots();
+    // `locals_arg` is what `setdictscope` binds far below, and the plant on the
+    // next lines runs user Python: a dict-subclass `setdefault` /
+    // `__contains__` / `__setitem__` can collect, and the nursery relocates the
+    // caller's mapping.  The caller's own reference is forwarded, so its dict
+    // keeps reading correctly while this local copy is left naming the vacated
+    // block; the frame then runs against a stale mapping and every LOAD_NAME /
+    // STORE_NAME through it faults on a header that no longer describes a dict.
+    // Publish it here beside `w_globals` and read it back where it is consumed.
+    //
+    // The two identity questions are answered here for the same reason: asked
+    // after the move, `std::ptr::eq` would compare a forwarded pointer against
+    // a stale one and report two objects where there is one.
+    //
+    // Dict and non-dict mapping arms share the `setdictscope` path — for exact
+    // dict locals this matches the `code.exec_code(space, w_globals, w_locals)`
+    // chain in pyopcode.py `exec_`, which feeds `space.setitem(w_locals, name,
+    // value)` to STORE_NAME.  Pyre's earlier `is_dict_w` arm built a
+    // storage copy and drained it back through a `Vec<String>` snapshot to
+    // mirror DELETE_GLOBAL while preserving alias mutations; routing through
+    // `setdictscope` retires the copy + snapshot entirely.
+    let locals_is_absent = is_none_or_null(locals_arg);
+    let globals_is_absent = is_none_or_null(globals_arg);
+    let locals_is_globals =
+        !locals_is_absent && !globals_is_absent && std::ptr::eq(locals_arg, globals_arg);
+    let separate_locals = !locals_is_absent && !locals_is_globals;
+    // Every namespace word is published before the caller-locals snapshot and
+    // ensure_*. Later reads use these slots.
+    let w_globals_slot = ns_roots.publish(&[w_globals]);
+    let _globals_arg_slot = ns_roots.publish(&[globals_arg]);
+    let locals_arg_slot = ns_roots.publish(&[locals_arg]);
+    let locals_object_slot = separate_locals.then_some(locals_arg_slot);
+    // The validated closure is the caller's tuple, and it is consumed last of
+    // all -- after `ensure_*_builtins`, the two namespace pins and the
+    // snapshot allocation.  It goes on the same scope as they do rather than
+    // on `_closure_root`, which opens after those calls have already run.
+    let closure_slot = ns_roots.publish(&[closure]);
+    ns_roots.normalize(
+        ns_roots.base(),
+        pyre_object::gc_roots::shadow_stack_len() - ns_roots.base(),
+    );
+    // pypy/interpreter/pyopcode.py `exec_` — `code.exec_code(space,
+    // w_globals, w_locals, outer_func)` runs the frame on the
+    // user-supplied dict directly.  Pyre routes locals through
+    // `frame.setdictscope(w_locals)` so STORE_NAME / LOAD_NAME /
+    // DELETE_NAME dispatch via `space.setitem` / `space.getitem` /
+    // `space.delitem` on the live mapping (dict subclass `__getitem__`
+    // overrides win, alias mutations are visible immediately, and
+    // there is no entry/exit storage copy + drain pair).  Both exact
+    // dicts and arbitrary `__getitem__`-bearing mappings now share
+    // this path.
+    //
+    // pypy/interpreter/pyopcode.py ensure_ns — when the caller
+    // omits both globals and locals, exec falls back to caller globals
+    // (already wired above) AND caller `getdictscope()`.  When the
+    // caller omits ONLY locals, locals collapse to globals (PyPy
+    // `pyopcode.py`), which the existing same-storage shape
+    // below covers via the `is_none_or_null(locals_arg)` skip.
+    //
+    // Resolve the implicit caller-locals only when globals_arg is also
+    // None: that's the `exec(src)` shape where PyPy hands the caller's
+    // live local mapping in via `frame.getdictscope()`.  When
+    // globals_arg is supplied but locals_arg is None, PyPy collapses
+    // locals=globals and pyre's existing same-dict path handles it.
+    //
+    // `ensure_ns` calls `getdictscope()` ahead of the `__builtins__` plant
+    // below, so Python code the plant runs cannot change these locals.
+    let mut implicit_caller_locals: pyre_object::PyObjectRef = std::ptr::null_mut();
+    let caller_frame = caller_anchor.live();
+    if globals_is_absent && locals_is_absent && !caller_frame.is_null() {
+        // The caller's locals as `locals()` reports them: its real namespace
+        // for a module or class frame, an independent snapshot for an
+        // optimized one.  The snapshot is what keeps `exec("y = 1")` inside a
+        // function from adding `y` to that function's locals.
+        //
+        // The snapshot reads `locals_cells_stack_w`, so it needs the force of
+        // `rvirtualizable.py hook_access_field`, as in `topframe_for_locals`.
+        crate::executioncontext::jit_force_virtualizable(caller_frame);
+        implicit_caller_locals = unsafe { (*caller_anchor.live()).frame_locals_snapshot()? };
+    }
+    let implicit_locals_slot = if !implicit_caller_locals.is_null() {
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = ns_roots.pin_root(implicit_caller_locals);
+        Some(slot)
+    } else {
+        None
+    };
+
     // compiling.py eval plants `__builtins__` after `compiler.compile`.
     // `builtin_eval_impl` runs `_PyEval_EnsureBuiltins` first, so
     // `eval("", frozendict())` TypeErrors instead of SyntaxError on the
@@ -21279,8 +21426,6 @@ pub fn exec_or_eval(
             pyre_object::gc_roots::shadow_stack_get(code_slot) as pyre_object::PyObjectRef
         )
     };
-    let globals_arg = reload_ns(1);
-    let locals_arg = reload_ns(2);
     let closure = reload_ns(3);
 
     // pypy/interpreter/eval.py Code.exec_code keeps w_globals and
@@ -21420,45 +21565,6 @@ pub fn exec_or_eval(
         Ok(())
     }
 
-    // pypy/interpreter/pyopcode.py ensure_ns —
-    //   globals: not None ⇒ isinstance_w(w_dict) else TypeError
-    //   locals : not None ⇒ space.lookup(__getitem__) is not None
-    //                       else TypeError "must be a mapping or None"
-    // 3.15 `builtin_eval_impl` / `builtin_exec_impl` use `PyAnyDict_Check`,
-    // so a frozendict is a valid globals mapping.
-    if !is_none_or_null(globals_arg) && !py_any_dict_check(globals_arg) {
-        // `builtin_eval_impl` splits on `PyMapping_Check`, so a mapping that
-        // is merely not a dict is told how to pass it as the locals instead;
-        // `builtin_exec_impl` names the type it got.
-        let message = if is_eval {
-            if unsafe { crate::baseobjspace::lookup(globals_arg, "__getitem__").is_some() } {
-                "globals must be a real dict or a frozendict; try eval(expr, {}, mapping)"
-                    .to_string()
-            } else {
-                "globals must be a dict or a frozendict".to_string()
-            }
-        } else {
-            format!(
-                "exec() globals must be a dict or a frozendict, not {}",
-                type_name_of(globals_arg)
-            )
-        };
-        return Err(crate::PyError::type_error(message));
-    }
-    if !is_none_or_null(locals_arg)
-        && unsafe { crate::baseobjspace::lookup(locals_arg, "__getitem__").is_none() }
-    {
-        let message = if is_eval {
-            "locals must be a mapping".to_string()
-        } else {
-            format!(
-                "locals must be a mapping or None, not {}",
-                type_name_of(locals_arg)
-            )
-        };
-        return Err(crate::PyError::type_error(message));
-    }
-
     // bltinmodule.c builtin_exec_impl — validate the closure against the
     // resolved code object (after the globals/locals type checks), then build
     // an `outer_func` carrying the cells so `initialize_frame_scopes` binds
@@ -21509,83 +21615,10 @@ pub fn exec_or_eval(
         }
     }
 
-    // pyopcode.py ensure_ns: `caller = space.getexecutioncontext().gettopframe_nohidden()`.
-    let caller_frame = topframe_nohidden();
-    // The caller's frame is read once here and consulted again after
-    // `ensure_*_builtins` (a dict subclass's `setdefault` / `__setitem__`),
-    // after the frame object and function are built, and after the builtin
-    // module is picked -- every one of which can collect.  A frame a compiled
-    // trace built moves there, so it is re-read out of the anchor at each.
-    let caller_anchor = unsafe { crate::eval::FrameAnchor::from_raw(caller_frame) };
-    let exec_ctx = crate::call::getexecutioncontext();
-
-    // pyopcode.py ensure_ns — the globals object is the
-    // user-supplied dict, else the caller frame's globals, else a fresh
-    // empty dict (`exec(src)` outside any frame, PyPy `newdict('module')`).
-    // Whether the caller supplied each namespace is settled here, ahead of
-    // anything that can collect: it is a property of the arguments and not of
-    // the addresses they hold, which the plant below can change.
-    let globals_supplied = !is_none_or_null(globals_arg);
-    let w_globals = if globals_supplied {
-        globals_arg
-    } else if !caller_frame.is_null() {
-        unsafe { (*caller_frame).get_w_globals() }
-    } else {
-        pyre_object::w_dict_new()
-    };
-    // The namespace mappings this function hands to the new frame are dicts,
-    // which the nursery relocates, and the `exec(src)` snapshot below has no
-    // referrer at all until `setdictscope` stores it.  `ensure_*_builtins`, the
-    // frame construction and `pick_builtin_obj_checked` each dispatch through a
-    // dict subclass and can collect, so all three are published here and read
-    // back at the site that consumes them.  Every pin is taken before
-    // `_closure_root` opens: a slot claimed after that scope would be truncated
-    // away by its drop.
-    let ns_roots = pyre_object::gc_roots::push_roots();
-    // `locals_arg` is what `setdictscope` binds far below, and the plant on the
-    // next lines runs user Python: a dict-subclass `setdefault` /
-    // `__contains__` / `__setitem__` can collect, and the nursery relocates the
-    // caller's mapping.  The caller's own reference is forwarded, so its dict
-    // keeps reading correctly while this local copy is left naming the vacated
-    // block; the frame then runs against a stale mapping and every LOAD_NAME /
-    // STORE_NAME through it faults on a header that no longer describes a dict.
-    // Publish it here beside `w_globals` and read it back where it is consumed.
-    //
-    // The two identity questions are answered here for the same reason: asked
-    // after the move, `std::ptr::eq` would compare a forwarded pointer against
-    // a stale one and report two objects where there is one.
-    //
-    // Dict and non-dict mapping arms share the `setdictscope` path — for exact
-    // dict locals this matches the `code.exec_code(space, w_globals, w_locals)`
-    // chain in pyopcode.py `exec_`, which feeds `space.setitem(w_locals, name,
-    // value)` to STORE_NAME.  Pyre's earlier `is_dict_w` arm built a
-    // storage copy and drained it back through a `Vec<String>` snapshot to
-    // mirror DELETE_GLOBAL while preserving alias mutations; routing through
-    // `setdictscope` retires the copy + snapshot entirely.
-    let locals_is_absent = is_none_or_null(locals_arg);
-    let globals_is_absent = is_none_or_null(globals_arg);
-    let locals_is_globals =
-        !locals_is_absent && !globals_is_absent && std::ptr::eq(locals_arg, globals_arg);
-    let separate_locals = !locals_is_absent && !locals_is_globals;
-    // Every namespace word is published before ensure_* and the caller-locals
-    // snapshot. Later reads use these slots.
-    let w_globals_slot = ns_roots.publish(&[w_globals]);
-    let _globals_arg_slot = ns_roots.publish(&[globals_arg]);
-    let locals_arg_slot = ns_roots.publish(&[locals_arg]);
-    let locals_object_slot = separate_locals.then_some(locals_arg_slot);
-    // The validated closure is the caller's tuple, and it is consumed last of
-    // all -- after `ensure_*_builtins`, the two namespace pins and the
-    // snapshot allocation.  It goes on the same scope as they do rather than
-    // on `_closure_root`, which opens after those calls have already run.
-    let closure_slot = ns_roots.publish(&[closure]);
-    ns_roots.normalize(
-        ns_roots.base(),
-        pyre_object::gc_roots::shadow_stack_len() - ns_roots.base(),
-    );
-    // pyopcode.py:773-774 `space.call_method(w_globals, 'setdefault', ...)`
-    // (exec) and compiling.py:109-110 `space.setitem_str(w_globals, ...)`
-    // (eval) dispatch on the ORIGINAL `w_globals` object so a dict-subclass
-    // `setdefault` / `__contains__` / `__setitem__` override fires.
+    // pyopcode.py `exec_`'s `space.call_method(w_globals, 'setdefault', ...)`
+    // and compiling.py `eval`'s `space.setitem_str(w_globals, ...)` dispatch
+    // on the ORIGINAL `w_globals` object so a dict-subclass `setdefault` /
+    // `__contains__` / `__setitem__` override fires.
     if is_eval {
         ensure_eval_builtins(
             pyre_object::gc_roots::shadow_stack_get(w_globals_slot),
@@ -21598,45 +21631,6 @@ pub fn exec_or_eval(
             exec_ctx,
         )?;
     }
-    // pypy/interpreter/pyopcode.py:771-776 — `code.exec_code(space,
-    // w_globals, w_locals, outer_func)` runs the frame on the
-    // user-supplied dict directly.  Pyre routes locals through
-    // `frame.setdictscope(w_locals)` so STORE_NAME / LOAD_NAME /
-    // DELETE_NAME dispatch via `space.setitem` / `space.getitem` /
-    // `space.delitem` on the live mapping (dict subclass `__getitem__`
-    // overrides win, alias mutations are visible immediately, and
-    // there is no entry/exit storage copy + drain pair).  Both exact
-    // dicts and arbitrary `__getitem__`-bearing mappings now share
-    // this path.
-    //
-    // pypy/interpreter/pyopcode.py ensure_ns — when the caller
-    // omits both globals and locals, exec falls back to caller globals
-    // (already wired above) AND caller `getdictscope()`.  When the
-    // caller omits ONLY locals, locals collapse to globals (PyPy
-    // `pyopcode.py`), which the existing same-storage shape
-    // below covers via the `is_none_or_null(locals_arg)` skip.
-    //
-    // Resolve the implicit caller-locals only when globals_arg is also
-    // None: that's the `exec(src)` shape where PyPy hands the caller's
-    // live local mapping in via `frame.getdictscope()`.  When
-    // globals_arg is supplied but locals_arg is None, PyPy collapses
-    // locals=globals and pyre's existing same-dict path handles it.
-    let mut implicit_caller_locals: pyre_object::PyObjectRef = std::ptr::null_mut();
-    let caller_frame = caller_anchor.live();
-    if globals_is_absent && locals_is_absent && !caller_frame.is_null() {
-        // The caller's locals as `locals()` reports them: its real namespace
-        // for a module or class frame, an independent snapshot for an
-        // optimized one.  The snapshot is what keeps `exec("y = 1")` inside a
-        // function from adding `y` to that function's locals.
-        implicit_caller_locals = unsafe { (*caller_frame).frame_locals_snapshot()? };
-    }
-    let implicit_locals_slot = if !implicit_caller_locals.is_null() {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = ns_roots.pin_root(implicit_caller_locals);
-        Some(slot)
-    } else {
-        None
-    };
 
     // function.py Function.__init__ — build the closure carrier for
     // `exec(code, ..., closure=...)`.  A `Function` whose `__closure__` is the

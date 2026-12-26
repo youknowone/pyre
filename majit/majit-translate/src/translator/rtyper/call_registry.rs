@@ -1619,6 +1619,7 @@ impl CallRegistry {
         let pygraph = template.function_desc.borrow().source_template();
         let declared = template.declared_funcptr_type.borrow().clone();
         let annsignature = template.function_desc.borrow().annsignature.clone();
+        let enforceargs = template.function_desc.borrow().declared_enforceargs();
         let residual_result = template.function_desc.borrow().residual_signature_result();
         let graph_func = template
             .host_object
@@ -1641,6 +1642,9 @@ impl CallRegistry {
         }
         *entry.declared_funcptr_type.borrow_mut() = declared;
         entry.function_desc.borrow_mut().annsignature = annsignature;
+        if let Some(sig) = enforceargs {
+            entry.function_desc.borrow().declare_enforceargs(sig);
+        }
         Some(entry)
     }
 

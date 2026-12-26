@@ -315,6 +315,8 @@ pub(crate) enum DualGateOutcome {
         /// `rtype_const_result`). Keyed by the FunctionGraph result
         /// Variable so publication can replace the surviving op.
         const_results: HashMap<Variable, Constant>,
+        /// See [`collect_rtyped_direct_calls`].
+        direct_calls: RtypedDirectCalls,
     },
     /// Real path failed on a known-unported feature — the gate
     /// cannot validate this graph yet but the failure is *not* a
@@ -449,11 +451,20 @@ pub(crate) fn dual_gate_check_with_registry(
     let excluded_legacy = followed_legacy
         .as_ref()
         .map(|followed| annotator_unfollowed_legacy_vars(&real_value_to_var, followed));
+    let direct_calls = collect_rtyped_direct_calls(
+        &graph,
+        legacy_graph,
+        &real_value_to_var,
+        &candidates,
+        lift_sources,
+        call_registry,
+    );
     if let Some((_, divergence)) = compare_real_against_legacy(
         &real_value_to_var,
         &real_constants,
         legacy_graph,
         excluded_legacy.as_ref(),
+        &direct_calls,
     ) {
         return Ok(DualGateOutcome::Skip(format!(
             "dual-gate divergence: {divergence}"
@@ -492,6 +503,7 @@ pub(crate) fn dual_gate_check_with_registry(
         real_value_to_var,
         real_constants,
         const_results,
+        direct_calls,
     })
 }
 
@@ -1423,6 +1435,85 @@ pub(crate) fn apply_rtyper_const_results(
     }
 }
 
+/// Callee of each `direct_call` the rtyper emitted for a legacy
+/// `IndirectCall`, keyed by the legacy call's result.
+pub(crate) type RtypedDirectCalls = HashMap<Variable, crate::parse::CallPath>;
+
+/// `rpbc.py` `FunctionReprBase.call` emits `direct_call` when
+/// `convert_to_concrete_llfn` answers a Constant, the llfn of
+/// `callfamily.calltables[shape][index][funcdesc]`. Read the graph off
+/// that funcobj (`call.py` `graphs_from`) instead of guessing it from the
+/// legacy call's family. A call whose graph has no `CallPath` is left out
+/// and stays an `IndirectCall`.
+fn collect_rtyped_direct_calls(
+    flow: &GraphRef,
+    legacy: &LegacyGraph,
+    value_to_var: &LegacyToTyped,
+    candidates: &LegacyToTypedCandidates,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    call_registry: &CallRegistry,
+) -> RtypedDirectCalls {
+    let mut direct_calls = RtypedDirectCalls::new();
+    let flow = flow.borrow();
+    for op in legacy.blocks.iter().flat_map(|block| &block.operations) {
+        if !matches!(op.kind, OpKind::IndirectCall { .. }) {
+            continue;
+        }
+        // `flowspace/model.py` `SpaceOperation.result` is always a Variable;
+        // `lower_call` binds one for a call whose value is unused or Void.
+        let result = op.result.as_ref().expect("an IndirectCall has a result");
+        let typed_call = value_to_var
+            .get(result)
+            .into_iter()
+            .chain(candidates.get(result).into_iter().flatten())
+            .find_map(|typed| unique_typed_call(&flow, typed, "direct_call"));
+        let Some((_, typed_call)) = typed_call else {
+            continue;
+        };
+        let func = crate::codewriter::jtransform_opname::callee_func_from_funcptr(
+            typed_call
+                .args
+                .first()
+                .expect("direct_call args[0] is the funcobj"),
+        );
+        let subject = func.graph.and_then(|id| {
+            call_registry
+                .two_phase()
+                .subject_paths
+                .get(&GraphKey::from_usize(id))
+                .cloned()
+        });
+        let callee = subject.or_else(|| {
+            let path = crate::codewriter::jtransform_opname::callpath_from_func_name(&func._name);
+            function_graphs.contains_key(&path).then_some(path)
+        });
+        if let Some(callee) = callee {
+            direct_calls.insert(result.clone(), callee);
+        }
+    }
+    direct_calls
+}
+
+/// Write the rtyper's `direct_call`s onto the graph jtransform reads.
+pub(crate) fn apply_rtyped_direct_calls(graph: &mut LegacyGraph, direct_calls: &RtypedDirectCalls) {
+    for op in graph.blocks.iter_mut().flat_map(|b| &mut b.operations) {
+        let OpKind::IndirectCall {
+            args, result_ty, ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        let Some(callee) = op.result.as_ref().and_then(|r| direct_calls.get(r)) else {
+            continue;
+        };
+        op.kind = OpKind::Call {
+            target: crate::model::CallTarget::from_call_path(callee),
+            args: crate::model::call_args(args.iter().cloned()),
+            result_ty: result_ty.clone(),
+        };
+    }
+}
+
 /// Select the typed block-local representative of each legacy MIR Variable.
 ///
 /// RPython flowspace gives every block inputarg its own Variable definition,
@@ -1801,28 +1892,29 @@ fn flatten_drops_void_call_arg_phis(graph: &LegacyGraph) -> std::collections::Ha
         .collect()
 }
 
-/// Function pointers read only as the callee of an `IndirectCall` whose
-/// family is one function. `rpbc.py` `FunctionRepr.lowleveltype` is Void
-/// and `convert_to_concrete_llfn` calls the function's constant, so
-/// `Transformer.rewrite_operation` emits a `direct_call` and `getcolor`
-/// never sees the pointer. Any other operand, exitswitch or raise use, or
-/// a family of several functions, keeps the pointer out of this set.
+/// Function pointers read only as the callee of an `IndirectCall` the
+/// rtyper turned into a `direct_call`, so `getcolor` never sees them.
+/// Any other operand, exitswitch or link use keeps the pointer out of
+/// this set.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn single_function_callee_vars(graph: &LegacyGraph) -> std::collections::HashSet<Variable> {
+fn direct_callee_vars(
+    graph: &LegacyGraph,
+    direct_calls: &RtypedDirectCalls,
+) -> std::collections::HashSet<Variable> {
     let mut callees = std::collections::HashSet::new();
     let mut other_use = std::collections::HashSet::new();
     for block in &graph.blocks {
         for op in &block.operations {
             match &op.kind {
-                OpKind::IndirectCall {
-                    funcptr,
-                    args,
-                    graphs: Some(graphs),
-                    ..
-                } if graphs.len() == 1 => {
+                OpKind::IndirectCall { funcptr, args, .. }
+                    if op
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| direct_calls.contains_key(r)) =>
+                {
                     callees.insert(funcptr.clone());
                     other_use.extend(args.iter().cloned());
                 }
@@ -2377,7 +2469,6 @@ fn collect_divergences_on(
     let reachable_vars = reachable_defined_vars(legacy_graph);
     let colored_operands = colored_operand_vars(legacy_graph);
     let void_dropped_call_arg_phis = flatten_drops_void_call_arg_phis(legacy_graph);
-    let single_function_callees = single_function_callee_vars(legacy_graph);
     let duplicate_inputargs = duplicate_inputarg_vars(legacy_graph);
     let dead_op_results = dead_op_result_vars(legacy_graph);
     let switch_discriminant_reads = switch_discriminant_read_vars(legacy_graph);
@@ -2458,12 +2549,6 @@ fn collect_divergences_on(
         let real_refines_gcref_to_void = legacy_kind == ConcreteType::GcRef
             && real_kind == ConcreteType::Void
             && (!colored_operands.contains(var) || void_dropped_call_arg_phis.contains(var));
-        // `rpbc.py` `FunctionRepr`: the legacy walker types the loaded
-        // function pointer as an integer word; the real path has one
-        // function and no value. See [`single_function_callee_vars`].
-        let real_refines_single_function_to_void = legacy_kind == ConcreteType::Signed
-            && real_kind == ConcreteType::Void
-            && single_function_callees.contains(var);
         // A `legacy=GcRef, real=Signed` pair is accepted: the real
         // (annotate→rtype) path is authoritative and it refined a genuine
         // integer.  The hitters are oparg-decoded values — a `LOAD_FAST`
@@ -2553,7 +2638,6 @@ fn collect_divergences_on(
         let real_elided_repack_carrier =
             real_present.is_none() && repack_payload_carriers.contains(var);
         let diverges = if real_refines_gcref_to_void
-            || real_refines_single_function_to_void
             || real_refines_gcref_to_signed
             || real_refines_gcref_to_float
             || real_refines_unknown
@@ -2591,11 +2675,20 @@ fn compare_real_against_legacy(
     constants: &HashMap<Variable, LowLevelType>,
     legacy_graph: &LegacyGraph,
     excluded_legacy: Option<&HashSet<Variable>>,
+    direct_calls: &RtypedDirectCalls,
 ) -> Option<(Variable, String)> {
     let real_state = project_value_to_var(value_to_var, constants);
+    // `rpbc.py` `FunctionRepr.lowleveltype` is Void: the legacy walker
+    // types the loaded function pointer as an integer word, while the
+    // rtyper's `direct_call` names the function and reads no pointer.
+    let direct_callees = direct_callee_vars(legacy_graph, direct_calls);
     collect_divergences_on(&real_state, legacy_graph, excluded_legacy)
         .into_iter()
-        .next()
+        .find(|(var, _)| {
+            !(direct_callees.contains(var)
+                && LegacyGraph::concretetype_of(var) == ConcreteType::Signed
+                && real_state.get(var) == Some(&ConcreteType::Void))
+        })
 }
 
 const DIVERGENCE_DIAG_MAX_CHARS: usize = 600;
@@ -3084,15 +3177,6 @@ const UNPORTED_CATEGORIES: &[(&[&str], &str)] = &[
     // without that fix only hard-breaks on the parity-correct raise.
     // Until then the legacy walker keeps handling the graphs.
     (&["noneify() not supported"], "noneify-on-ptr"),
-    // `flowspace_adapter::translate_op` rejected an UNFUSED GC malloc
-    // `FunctionPath`. `fuse_boxing_alloc` is the general source-aggregate to
-    // `NewWithVtable` lowering; a cluster whose owner/header/payload cannot be
-    // proven stays fail-closed here instead of becoming a residual allocator
-    // call with the wrong JIT semantics.
-    (
-        &["survived fuse_boxing_alloc unfused"],
-        "malloc-typed-unfused",
-    ),
     // `OrderedDictRepr::require_direct_compare_key` fail-closed gate
     // (rordereddict.rs) — `build_ll_dict_lookup_helper_graph`'s
     // `direct_compare_op` hardcodes `ptr_eq` for every `Ptr(_)` key
@@ -3288,13 +3372,9 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // `fuse_boxing_alloc` now derives every payload from the registered
     // struct layout and rewrites a proven `malloc[_typed](T { ... })`
     // cluster to `NewWithVtable` plus setfields, matching
-    // `jtransform.rewrite_op_malloc` (`jtransform.py`).  A surviving call
-    // is still not a residual boundary: it means the frontend could not
-    // prove the allocation header/type identity.  The fail-closed guard in
-    // `flowspace_adapter::translate_op` therefore rejects every surviving
-    // `malloc`, `malloc_typed`, `malloc_typed_managed`,
-    // `malloc_typed_stable`, or `malloc_typed_young_nonmoving` call instead of
-    // emitting an executable symbolic fnaddr.
+    // `jtransform.rewrite_op_malloc` (`jtransform.py`).  A surviving call is
+    // typed as `malloc` of STRUCT and the stores of its fields
+    // (`rbuiltin::malloc_and_store_value`).
     if matches!(
         canonical_strip,
         [module, leaf]
@@ -3722,6 +3802,64 @@ fn seed_declared_funcptr_type(
     }
 }
 
+/// Declare the string formals of `graph` on its `FunctionDesc`, as
+/// `@enforceargs(str)` does (`description.py` `FunctionDesc.normalize_args`,
+/// `signature.py` `Sig.__call__`).
+///
+/// `bookkeeper.py` `immutablevalue` annotates a one-byte string constant as
+/// `SomeChar`, whose `CharRepr` is an integer. When every annotated caller
+/// passes such a constant, the formal would take that repr, but `FUNC.ARGS`
+/// and the callers that are not annotated pass the `&str` the source
+/// declares. A pointer-kind formal that receives a `SomeChar` is a `str`.
+fn enforce_string_formals(graph: &LegacyGraph, entry: &FunctionEntry) {
+    use crate::annotator::model::SomeValue;
+    use crate::annotator::signature::{AnnotationSpec, Sig, SigArgType};
+    use crate::model::{OpKind, ValueType};
+
+    // A `_signature_` already declares every argument.
+    if entry.function_desc.borrow().annsignature.is_some() {
+        return;
+    }
+    let startblock = graph.block(graph.startblock);
+    let is_pointer = |var: &Variable| {
+        startblock.operations.iter().any(|op| {
+            op.result.as_ref() == Some(var)
+                && matches!(
+                    op.kind,
+                    OpKind::Input {
+                        ty: ValueType::Str | ValueType::Ref(_),
+                        ..
+                    }
+                )
+        })
+    };
+    let argtypes: Vec<SigArgType> = startblock
+        .inputargs
+        .iter()
+        .enumerate()
+        .map(|(index, var)| {
+            if !is_pointer(var) {
+                return SigArgType::PassThrough;
+            }
+            SigArgType::DynamicCallable(std::sync::Arc::new(move |inputcells| {
+                Ok(match inputcells.get(index) {
+                    Some(SomeValue::Char(_)) => SigArgType::Spec(AnnotationSpec::Str),
+                    _ => SigArgType::PassThrough,
+                })
+            }))
+        })
+        .collect();
+    if argtypes
+        .iter()
+        .any(|argtype| matches!(argtype, SigArgType::DynamicCallable(_)))
+    {
+        entry
+            .function_desc
+            .borrow()
+            .declare_enforceargs(Sig::new(argtypes));
+    }
+}
+
 /// Seed `declared_funcptr_type` on a signature-only residual after
 /// `install_external_stub`. Graph-bearing populate already projects
 /// from startblock `Input` ops (`seed_declared_funcptr_type`); a
@@ -3855,6 +3993,7 @@ fn install_source_graph(
         entry.host_object.user_function().is_some(),
         "registered source callable"
     );
+    enforce_string_formals(graph, entry);
     let host_object = entry.host_object.clone();
     let body = body.clone();
     let signature = signature.clone();
@@ -9970,10 +10109,6 @@ fn classify_unported_reason(reason: &str) -> &'static str {
         || reason.contains("noneify() not supported")
     {
         "FRONTEND-TYPED-PTR (address-of-local / host-static / null)"
-    } else if reason.contains("survived fuse_boxing_alloc unfused") {
-        // A GC allocation reached the adapter without the frontend proving
-        // its header/type identity and lowering it to `NewWithVtable`.
-        "UNFUSED-MALLOC (unproven GC allocation header)"
     } else if reason.contains("dict key eq function not wired") {
         // `OrderedDictRepr::require_direct_compare_key` fail-closed gate —
         // a dict key repr with a custom `get_ll_eq_function` (str, instance)
@@ -13373,9 +13508,12 @@ fn unique_typed_op_defining(
     found
 }
 
-fn unique_typed_indirect_call(
+/// The `opname` call whose result reaches `start`, through the
+/// `same_as` / `cast_pointer` `convertvar` may put after it.
+fn unique_typed_call(
     graph: &crate::flowspace::model::FunctionGraph,
     start: &Variable,
+    opname: &str,
 ) -> Option<(BlockRef, crate::flowspace::model::SpaceOperation)> {
     let mut current = start.clone();
     let mut seen: Vec<u64> = Vec::new();
@@ -13386,7 +13524,7 @@ fn unique_typed_indirect_call(
         seen.push(current.id());
         let (block, op) = unique_typed_op_defining(graph, &current)?;
         match op.opname.as_str() {
-            "indirect_call" => return Some((block, op)),
+            name if name == opname => return Some((block, op)),
             "same_as" | "cast_pointer" => {
                 let Some(Hlvalue::Variable(prev)) = op.args.first() else {
                     return None;
@@ -13745,7 +13883,8 @@ fn map_rtyped_vtable_method_slot_twins(
             continue;
         };
         let expected_field = format!("cls_{method_suffix}");
-        let Some((call_block, call_op)) = unique_typed_indirect_call(&typed, &r_typed) else {
+        let Some((call_block, call_op)) = unique_typed_call(&typed, &r_typed, "indirect_call")
+        else {
             if verbose {
                 let (def, def_block) = typed_defining_desc(&typed, &r_typed);
                 let block_ops = def_block
@@ -14086,10 +14225,22 @@ pub(crate) fn dual_gate_outcome_from_cache(
     // not the Call result). Skip leftover MixLevel comparison and the
     // empty followed Skip; still collect const_results.
     let leftover_poison = leftover_would_poison_memo(&path, function_graphs, call_registry);
+    let direct_calls = collect_rtyped_direct_calls(
+        &graph,
+        legacy,
+        &value_to_var,
+        &value_to_var_candidates,
+        function_graphs,
+        call_registry,
+    );
     if !leftover_poison {
-        if let Some((legacy_var, divergence)) =
-            compare_real_against_legacy(&value_to_var, &constants, legacy, excluded_legacy.as_ref())
-        {
+        if let Some((legacy_var, divergence)) = compare_real_against_legacy(
+            &value_to_var,
+            &constants,
+            legacy,
+            excluded_legacy.as_ref(),
+            &direct_calls,
+        ) {
             let mut msg = format!("two-phase divergence: {divergence}");
             if two_phase_divergence_verbose() {
                 let annotator = call_registry.session_if_started().map(|(ann, _)| ann);
@@ -14128,6 +14279,7 @@ pub(crate) fn dual_gate_outcome_from_cache(
         real_value_to_var: value_to_var,
         real_constants: constants,
         const_results,
+        direct_calls,
     })
 }
 
@@ -15600,17 +15752,13 @@ mod tests {
         );
     }
 
-    /// `collect_called_graphs(entry_point_graph)` fixture: `entry` has a
-    /// `direct_call` whose `funcobj.graph` is `callee`.
-    fn install_entry_point_calling(registry: &CallRegistry, callee: &GraphRef) {
+    /// A graph of one `direct_call` whose `funcobj.graph` is `callee`, and
+    /// the call's result.
+    fn direct_call_graph(callee: &GraphRef) -> (GraphRef, Variable) {
         use crate::flowspace::model::SpaceOperation;
         use crate::translator::rtyper::lltypesystem::lltype::{
             FuncType, LowLevelType, functionptr_for_graph_with_type,
         };
-        let (ann, _) = registry
-            .ensure_session()
-            .expect("ensure_session for entry_point_graph");
-        let translator = ann.translator.clone();
         let fptr = functionptr_for_graph_with_type(
             callee,
             FuncType {
@@ -15623,18 +15771,33 @@ mod tests {
             ConstValue::LLPtr(Box::new(fptr.clone())),
             LowLevelType::Ptr(Box::new(fptr._TYPE.clone())),
         ));
-        let result = Hlvalue::Variable(Variable::named("r"));
+        let result = Variable::named("r");
         let start = crate::flowspace::model::Block::shared(vec![]);
         start.borrow_mut().operations.push(SpaceOperation::new(
             "direct_call",
             vec![arg0],
-            result.clone(),
+            Hlvalue::Variable(result.clone()),
         ));
-        let graph = crate::flowspace::model::FunctionGraph::new("entry_point", start.clone());
+        let graph = crate::flowspace::model::FunctionGraph::new("caller", start.clone());
         start.closeblock(vec![
-            Link::new(vec![result], Some(graph.returnblock.clone()), None).into_ref(),
+            Link::new(
+                vec![Hlvalue::Variable(result.clone())],
+                Some(graph.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
         ]);
-        let entry = Rc::new(RefCell::new(graph));
+        (Rc::new(RefCell::new(graph)), result)
+    }
+
+    /// `collect_called_graphs(entry_point_graph)` fixture: the entry point
+    /// calls `callee`.
+    fn install_entry_point_calling(registry: &CallRegistry, callee: &GraphRef) {
+        let (ann, _) = registry
+            .ensure_session()
+            .expect("ensure_session for entry_point_graph");
+        let translator = ann.translator.clone();
+        let (entry, _) = direct_call_graph(callee);
         {
             let mut graphs = translator.graphs.borrow_mut();
             if !graphs.iter().any(|g| Rc::ptr_eq(g, callee)) {
@@ -16616,6 +16779,94 @@ mod tests {
         };
         graph.blocks = vec![startblock, returnblock, exceptblock];
         graph
+    }
+
+    /// `bookkeeper.py` `immutablevalue` makes a one-byte string `SomeChar`,
+    /// an integer to `CharRepr`. A formal declared `&str` stays a string when
+    /// that constant is all its annotated callers pass.
+    #[test]
+    fn a_string_formal_keeps_its_declared_type_for_a_one_byte_constant() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let callee = crate::parse::CallPath::from_segments(["owner", "format_of"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        let mut source = LegacyGraph::new("format_of");
+        let bb = source.startblock;
+        let inputs: Vec<_> = [("fmt", ValueType::Str), ("itemsize", ValueType::Int)]
+            .into_iter()
+            .map(|(name, ty)| {
+                let input = source
+                    .push_op_var(
+                        bb,
+                        OpKind::Input {
+                            name: name.into(),
+                            ty,
+                            class_root: None,
+                            param: None,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                source.block_mut(bb).inputargs.push(input.clone());
+                input
+            })
+            .collect();
+        source.set_return(bb, Some(inputs[1].clone()));
+        graphs.insert(callee.clone(), source);
+
+        let mut caller = LegacyGraph::new("caller");
+        let bb = caller.startblock;
+        // The front end spells a string literal as this argument-less call.
+        let fmt = caller
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["__str_const", "B"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let itemsize = caller.push_op_var(bb, OpKind::ConstInt(1), true).unwrap();
+        let result = caller
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "format_of"]),
+                    args: crate::model::call_args(vec![fmt, itemsize]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(bb, Some(result));
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register the callee");
+        drive_subject(&caller, &registry, false).expect("the caller annotates");
+
+        let entry = registry
+            .lookup(&FunctionPathKey::from(&callee))
+            .expect("callee entry");
+        let pygraph = entry
+            .function_desc
+            .borrow()
+            .cached_none_key()
+            .expect("the call built the callee's graph");
+        let args = pygraph.graph.borrow().getargs();
+        let annotations: Vec<_> = args
+            .iter()
+            .map(|arg| ann.annotation(arg).expect("bound by the call"))
+            .collect();
+        assert!(
+            matches!(
+                annotations.as_slice(),
+                [SomeValue::String(_), SomeValue::Integer(_)]
+            ),
+            "{annotations:?}"
+        );
+        assert_eq!(annotations[1].const_(), Some(&ConstValue::Int(1)));
     }
 
     #[test]
@@ -17891,6 +18142,7 @@ mod tests {
             real_value_to_var,
             real_constants,
             const_results,
+            ..
         } = outcome
         else {
             panic!("Option<fn> None-arm graph must Match, got {outcome:?}");
@@ -24084,32 +24336,33 @@ mod tests {
         );
     }
 
-    /// `v1 = base.callback; v1(base)` with `callees` as the call's family,
-    /// diffed with legacy=Signed, real=Void on `v1`. `also_returned`
-    /// forwards `v1` to the returnblock as well.
-    fn diff_loaded_callee(callees: &[&str], also_returned: bool) -> Vec<String> {
-        let mut graph = LegacyGraph::new("diff_loaded_callee");
-        let vars = mint_vars(&mut graph, 2);
-        let (base, v1) = (vars[0].clone(), vars[1].clone());
+    /// `v1 = base.callback; v2 = v1(base)`, whose call family is `callees`.
+    /// `also_returned` forwards `v1` to the returnblock as well.
+    fn loaded_callee_graph(
+        callees: &[&str],
+        also_returned: bool,
+    ) -> (LegacyGraph, Vec<crate::flowspace::model::Variable>) {
+        let mut graph = LegacyGraph::new("loaded_callee");
+        let vars = mint_vars(&mut graph, 3);
         let returned: Vec<usize> = if also_returned { vec![1] } else { vec![] };
         let startblock = Block {
             id: graph.startblock,
             inputargs: block_inputargs(&vars, &[0]),
             operations: vec![
                 crate::model::SpaceOperation {
-                    result: Some(v1.clone()),
+                    result: Some(vars[1].clone()),
                     kind: crate::model::OpKind::FieldRead {
-                        base: base.clone(),
+                        base: vars[0].clone(),
                         field: crate::model::FieldDescriptor::new("callback", None),
                         ty: ValueType::Int,
                         pure: true,
                     },
                 },
                 crate::model::SpaceOperation {
-                    result: None,
+                    result: Some(vars[2].clone()),
                     kind: crate::model::OpKind::IndirectCall {
-                        funcptr: v1.clone(),
-                        args: vec![base.clone()],
+                        funcptr: vars[1].clone(),
+                        args: vec![vars[0].clone()],
                         graphs: Some(
                             callees
                                 .iter()
@@ -24117,7 +24370,7 @@ mod tests {
                                 .collect(),
                         ),
                         family_key: None,
-                        result_ty: ValueType::Void,
+                        result_ty: ValueType::Int,
                     },
                 },
             ],
@@ -24125,7 +24378,7 @@ mod tests {
             exits: vec![link_to_returnblock(
                 returned
                     .iter()
-                    .map(|_| LinkArg::Value(v1.clone()))
+                    .map(|&i| LinkArg::Value(vars[i].clone()))
                     .collect(),
                 graph.returnblock,
             )],
@@ -24142,23 +24395,84 @@ mod tests {
             dead: false,
         };
         graph.blocks = vec![startblock, returnblock];
-        crate::model::FunctionGraph::set_concretetype_of_inline(&base, ConcreteType::GcRef);
-        crate::model::FunctionGraph::set_concretetype_of_inline(&v1, ConcreteType::Signed);
-        let mut real_state = HashMap::new();
-        real_state.insert(base, ConcreteType::GcRef);
-        real_state.insert(v1, ConcreteType::Void);
-        collect_divergences(&real_state, &graph)
+        (graph, vars)
+    }
+
+    /// Compare [`loaded_callee_graph`] with legacy=Signed, real=Void on the
+    /// function pointer. `direct` says the rtyper emitted a `direct_call`.
+    fn diff_loaded_callee(direct: bool, also_returned: bool) -> Option<String> {
+        let (graph, vars) = loaded_callee_graph(&["one"], also_returned);
+        let mut value_to_var = LegacyToTyped::new();
+        for (var, legacy, real) in [
+            (&vars[0], ConcreteType::GcRef, LowLevelType::Address),
+            (&vars[1], ConcreteType::Signed, LowLevelType::Void),
+            (&vars[2], ConcreteType::Signed, LowLevelType::Signed),
+        ] {
+            crate::model::FunctionGraph::set_concretetype_of_inline(var, legacy);
+            let typed = Variable::new();
+            typed.set_concretetype(Some(real));
+            value_to_var.insert(var.clone(), typed);
+        }
+        let mut direct_calls = RtypedDirectCalls::new();
+        if direct {
+            let callee = crate::parse::CallPath::from_segments(["one"]);
+            direct_calls.insert(vars[2].clone(), callee);
+        }
+        compare_real_against_legacy(&value_to_var, &HashMap::new(), &graph, None, &direct_calls)
+            .map(|(var, msg)| {
+                assert_eq!(var, vars[1], "{msg}");
+                msg
+            })
     }
 
     #[test]
-    fn collect_divergences_accepts_void_callee_of_a_single_function() {
-        assert!(diff_loaded_callee(&["one"], false).is_empty());
+    fn void_callee_of_a_direct_call_is_not_a_divergence() {
+        assert_eq!(diff_loaded_callee(true, false), None);
     }
 
     #[test]
-    fn collect_divergences_rejects_void_callee_that_needs_a_register() {
-        assert_eq!(diff_loaded_callee(&["one", "two"], false).len(), 1);
-        assert_eq!(diff_loaded_callee(&["one"], true).len(), 1);
+    fn void_callee_that_needs_a_register_is_a_divergence() {
+        assert!(diff_loaded_callee(false, false).is_some());
+        assert!(diff_loaded_callee(true, true).is_some());
+    }
+
+    /// `rpbc.py` `FunctionRepr.convert_to_concrete_llfn`: the callee is the
+    /// graph of the call table row, whatever the legacy family lists.
+    #[test]
+    fn direct_call_names_the_graph_the_rtyper_selected() {
+        let (registry, path, graphs) = registry_with_a_flagged_graph();
+        let selected = flagged_function_entry(&registry)
+            .function_desc
+            .borrow()
+            .cachedgraph(
+                crate::annotator::description::GraphCacheKey::None,
+                None,
+                None,
+            )
+            .unwrap();
+        registry
+            .two_phase()
+            .subject_paths
+            .insert(GraphKey::of(&selected.graph), path.clone());
+        let (flow, typed_result) = direct_call_graph(&selected.graph);
+        let (mut graph, vars) = loaded_callee_graph(&["listed"], false);
+        let value_to_var = LegacyToTyped::from([(vars[2].clone(), typed_result)]);
+        let direct_calls = collect_rtyped_direct_calls(
+            &flow,
+            &graph,
+            &value_to_var,
+            &Default::default(),
+            &graphs,
+            &registry,
+        );
+        assert_eq!(direct_calls.get(&vars[2]), Some(&path));
+
+        apply_rtyped_direct_calls(&mut graph, &direct_calls);
+        let OpKind::Call { target, args, .. } = &graph.blocks[0].operations[1].kind else {
+            panic!("the call must be direct: {:?}", graph.blocks[0].operations);
+        };
+        assert_eq!(target.function_call_path(), Some(path));
+        assert_eq!(args.len(), 1);
     }
 
     /// Same-block op result used as a Call arg is Family C: flatten still

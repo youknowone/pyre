@@ -16,7 +16,8 @@ use pyre_interpreter::executioncontext::ActionFlagOps;
 use pyre_interpreter::pyframe::{FrameBox, PyFrame};
 use pyre_interpreter::{
     PyError, PyResult, StepResult, decode_instruction_forward_dispatch,
-    decode_instruction_forward_packed, decode_instruction_forward_pc, execute_opcode_step,
+    decode_instruction_forward_packed, decode_instruction_forward_pc, dispatch_pc_past_caches,
+    execute_opcode_step,
 };
 use pyre_interpreter::{locals_w, locals_w_mut};
 use pyre_object::{PyObjectRef, gc_roots};
@@ -952,20 +953,6 @@ unsafe fn identity_dict_storage_custom_trace(
     let storage = &mut *(obj_addr as *mut pyre_object::identitydict::IdentityDictStorage);
     f(storage.entries_slot() as *mut majit_ir::GcRef);
     storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
-}
-
-/// `kwargsdict.py` traces both `keys_w` and `values_w` as `list[W_Root]`.
-unsafe fn kwargs_dict_storage_custom_trace(
-    obj_addr: usize,
-    f: &mut dyn FnMut(*mut majit_ir::GcRef),
-) {
-    let storage = &mut *(obj_addr as *mut pyre_object::kwargsdict::KwargsDictStorage);
-    for slot in storage.0.iter_mut() {
-        f(slot as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-    }
-    for slot in storage.1.iter_mut() {
-        f(slot as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-    }
 }
 
 /// `rerased.new_erasing_pair("integer")`: only values are GC refs.
@@ -5476,13 +5463,21 @@ fn build_gc() -> Box<MiniMarkGC> {
         >,
         pyre_object::identitydict::set_identity_dict_storage_gc_type_id,
     );
-    register_traced_storage_box::<pyre_object::kwargsdict::KwargsDictStorage>(
-        &mut gc,
-        &pyre_object::kwargsdict::KWARGS_DICT_STORAGE_GC_TYPE_ID_CELL,
-        kwargs_dict_storage_custom_trace,
-        pyre_object::gc_storage::storage_box_destructor::<pyre_object::kwargsdict::KwargsDictStorage>,
-        pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id,
+    // `kwargsdict.py get_empty_storage`: the `tuple2` of `keys_w` and `values_w`.
+    let kwargs_dict_storage_tid = gc.get_type_id(
+        GcTypeKey::of(&pyre_object::kwargsdict::KWARGS_DICT_STORAGE_GC_TYPE_ID_CELL),
+        || {
+            TypeInfo::with_gc_ptrs(
+                std::mem::size_of::<pyre_object::kwargsdict::KwargsDictStorage>(),
+                vec![
+                    std::mem::offset_of!(pyre_object::kwargsdict::KwargsDictStorage, 0),
+                    std::mem::offset_of!(pyre_object::kwargsdict::KwargsDictStorage, 1),
+                ],
+            )
+        },
     );
+    pyre_object::kwargsdict::KWARGS_DICT_STORAGE_GC_TYPE_ID_CELL.set(kwargs_dict_storage_tid);
+    pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(kwargs_dict_storage_tid);
     // Module-dict `dstorage`, holder and owner storage boxes. The traced
     // `ModuleDictStorage` box walks value slots; the strategy box traces
     // `version` (a GC `VersionTag` pointer); the holder traces `owner`.
@@ -5824,20 +5819,17 @@ fn build_gc() -> Box<MiniMarkGC> {
     pyre_object::rbuilder::set_stringpiece_gc_type_id(stringpiece_tid);
     let _ = pyre_jit_trace::descr::stringpiece_size_descr();
 
-    // Resizable rlist.py LIST header. Live exception `args_w` is the fixed
-    // GcArray (`FixedSizeListRepr`); this registration stays so later tids
-    // keep their numbers.
+    // `rlist.py` `ListRepr` LIST header.
     let rlist_tid = gc.get_type_id(
-        GcTypeKey::of(&pyre_object::interp_exceptions::RLIST_GC_TYPE_ID_CELL),
+        GcTypeKey::of(&pyre_object::rlist::RLIST_GC_TYPE_ID_CELL),
         || {
             TypeInfo::with_gc_ptrs(
-                pyre_object::interp_exceptions::RLIST_SIZE,
-                vec![pyre_object::interp_exceptions::RLIST_ITEMS_OFFSET],
+                pyre_object::rlist::RLIST_SIZE,
+                vec![pyre_object::rlist::RLIST_ITEMS_OFFSET],
             )
         },
     );
-    pyre_object::interp_exceptions::RLIST_GC_TYPE_ID_CELL.set(rlist_tid);
-    pyre_object::interp_exceptions::set_rlist_gc_type_id(rlist_tid);
+    pyre_object::rlist::RLIST_GC_TYPE_ID_CELL.set(rlist_tid);
     let _ = pyre_jit_trace::descr::rlist_size_descr();
 
     // gateway.py interp2app is an internal prebuilt W_Root, not an
@@ -7774,6 +7766,8 @@ impl majit_metainterp::JitHookInterface for PyPyJitHookInterface {
         pyre_interpreter::module::pypyjit::hooks::wants_compile_ops()
     }
 
+    fn before_compile(&self, _info: majit_metainterp::JitHookDebugInfo) {}
+
     fn after_compile(&self, info: majit_metainterp::JitHookDebugInfo) {
         if !pyre_interpreter::module::pypyjit::hooks::can_fire_compile_hook() {
             return;
@@ -7781,6 +7775,8 @@ impl majit_metainterp::JitHookInterface for PyPyJitHookInterface {
         let _nested = NestedTraceGuard::enter(&driver_pair().0);
         pyre_interpreter::module::pypyjit::hooks::on_after_compile(info, false);
     }
+
+    fn before_compile_bridge(&self, _info: majit_metainterp::JitHookDebugInfo) {}
 
     fn after_compile_bridge(&self, info: majit_metainterp::JitHookDebugInfo) {
         if !pyre_interpreter::module::pypyjit::hooks::can_fire_compile_hook() {
@@ -9298,6 +9294,13 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
     meta: &mut majit_metainterp::MetaInterp<PyreMeta>,
     stb: majit_metainterp::SwitchToBlackhole,
 ) -> majit_metainterp::jitexc::JitException {
+    // `pyjitpl.py _create_segmented_trace_and_blackhole` compiles the segment
+    // and then raises.
+    let stb = if stb.reason == majit_metainterp::counters::ABORT_SEGMENTED_TRACE {
+        meta.compile_segment_for_blackhole()
+    } else {
+        stb
+    };
     // `pyjitpl.py finish_setup` stores one `BlackholeInterpBuilder` on
     // `metainterp_sd.blackholeinterpbuilder`. Acquire through that pool
     // (`blackhole.py convert_and_run_from_pyjitpl`) rather than minting a
@@ -9305,50 +9308,26 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
     let staticdata = std::sync::Arc::clone(&meta.staticdata);
     let mut builder =
         majit_metainterp::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
-    let mut per_frame =
-        pyre_jit_trace::state::per_frame_vables_from_framestack(meta.framestack.get_mut());
-    let mut frame_ptrs: Vec<i64> = per_frame.iter().map(|&(ptr, _)| ptr).collect();
-    let _frame_ptr_roots = pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut frame_ptrs);
-    for (slot, &ptr) in per_frame.iter_mut().zip(frame_ptrs.iter()) {
-        slot.0 = ptr;
-    }
-    // Charge from the live frame GCREF after the publish, stored through
-    // `enter_recursive_frame`'s Ref path (`executioncontext.py` has no
-    // accounted slot; pyre stores the claim like `topframeref`).
     let ec =
         pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
-    let set_topframeref = |frame_ptr: i64| {
-        if frame_ptr != 0 {
-            unsafe {
-                (*ec).set_topframeref(frame_ptr as *mut PyFrame);
-            }
-        }
-    };
-    let level_recursion = std::cell::RefCell::new(
-        per_frame
-            .iter()
-            .skip(1)
-            .filter(|&&(frame_ptr, _)| frame_ptr != 0)
-            .map(|&(frame_ptr, _)| {
-                pyre_interpreter::call::enter_recursive_frame(frame_ptr as *const PyFrame)
-            })
-            .collect::<Vec<_>>(),
-    );
-    let portal_frame = per_frame.first().map(|&(p, _)| p).unwrap_or(0);
-    let finish_level = |frame_ptr: i64, exit: majit_metainterp::blackhole::LevelExit| {
-        let replaced =
-            pyre_jit_trace::state::finish_blackhole_level(frame_ptr, portal_frame, ec, exit);
-        if frame_ptr != 0 {
-            level_recursion.borrow_mut().pop();
-        }
-        replaced
-    };
-    let mut outcome = meta.run_blackhole_interp_to_cancel_tracing(
-        stb,
-        &mut builder,
-        Some(per_frame.as_slice()),
-        Some(&set_topframeref as &dyn Fn(i64)),
-        Some(&finish_level as &dyn Fn(i64, majit_metainterp::blackhole::LevelExit) -> Option<i64>),
+    // `self.aborted_tracing(stb.reason)` comes first: it leaves the value of
+    // every register box in the framestack, and `hooks.on_abort` can move the
+    // frames.
+    meta.abort_tracing_to_blackhole(stb.reason);
+    let per_frame =
+        pyre_jit_trace::state::per_frame_vables_from_framestack(meta.framestack.get_mut());
+    let mut outcome = crate::call_jit::with_python_blackhole_levels(
+        ec,
+        per_frame,
+        |per_frame, on_enter, on_leave| {
+            meta.convert_and_run_from_pyjitpl(
+                stb.raising_exception,
+                &mut builder,
+                Some(per_frame),
+                Some(on_enter),
+                Some(on_leave),
+            )
+        },
     );
     // `reload_live_topframeref_after_blackhole_drive` calls
     // `try_gc_current_object_address`, which may collect. Root the
@@ -10831,17 +10810,7 @@ fn drive_generatorentry_trace(
             }
         }
     } else {
-        // The merge-point walk stages its metainterpreter-owned stack
-        // `publish_walk_abort_handoff` stages it on `aborted_framestack`
-        // unless `symbolic_residual_abort` declined. Adopt before
-        // `abort_trace_live` recycles it. #62's
-        // `run_blackhole_interp_to_cancel_tracing` is the same
-        // `pyjitpl.py` runner the generatorentry bridge uses
-        // (`cancel_novable_bridge_walk`): per-level `topframeref` and
-        // `finish_blackhole_level_frame`.
-        if meta.adopt_aborted_framestack() {
-            let stb = interpret_abort_switch_to_blackhole(meta);
-            let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
+        if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
             if dbg {
                 eprintln!("[jd2] blackhole outcome={outcome:?}");
             }
@@ -11799,13 +11768,7 @@ fn drive_tuple_hash_trace(
             }
             return produced;
         } else {
-            // The merge-point walk stages its metainterpreter-owned stack
-            // `publish_walk_abort_handoff` stages it on `aborted_framestack`
-            // unless `symbolic_residual_abort` declined. Adopt before
-            // `abort_trace_live` recycles it.
-            if meta.adopt_aborted_framestack() {
-                let stb = interpret_abort_switch_to_blackhole(meta);
-                let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
+            if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
                 if majit_metainterp::majit_log_enabled() {
                     eprintln!("[tuple.hash] blackhole outcome={outcome:?}");
                 }
@@ -12769,16 +12732,7 @@ fn drive_unpack_iterable_trace(
             }
         }
     } else {
-        // `trace_jitcode_from_merge_point` walks a standalone stack.
-        // `publish_walk_abort_handoff` stages it on `aborted_framestack`
-        // unless `symbolic_residual_abort` declined. Adopt before
-        // `abort_trace_live` recycles it.
-        // `pyjitpl.py MetaInterp._compile_and_run_once` `except SwitchToBlackhole`
-        // → `run_blackhole_interp_to_cancel_tracing`;
-        // `blackhole.py convert_and_run_from_pyjitpl`.
-        if meta.adopt_aborted_framestack() {
-            let stb = interpret_abort_switch_to_blackhole(meta);
-            let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
+        if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
             if dbg {
                 eprintln!("[jd1] blackhole outcome={outcome:?}");
             }
@@ -12846,7 +12800,7 @@ fn jump_args_for_close_loop<M: Clone>(
 }
 
 /// Empty fallthrough of a drain cancel is only a walk that published no
-/// framestack (`cancel_drain_tracing` returns None): no residual was
+/// framestack (`cancel_merge_point_walk` returns None): no residual was
 /// committed, so the merge point has no executed effect to replay.
 /// `Some` always has a live continuation (`warmspot.py handle_jitexception`):
 /// `ContinueRunningNormally` re-enters the portal (`portal_ptr(*args)`),
@@ -12861,34 +12815,46 @@ fn drain_cancel_is_empty_fallthrough(
 }
 
 /// `pyjitpl.py _compile_and_run_once`: `except SwitchToBlackhole as stb:
-/// self.run_blackhole_interp_to_cancel_tracing(stb)` for a novable drain
-/// walk. The walk executes each residual concretely, so one that stops
+/// self.run_blackhole_interp_to_cancel_tracing(stb)` for a walk that started
+/// at a novable merge point (`MetaInterp::trace_from_merge_point`). The walk
+/// executes each residual concretely, so one that stops
 /// mid-iteration has already run that iteration's `space.next`; the
 /// blackhole finishes the iteration from the walk's framestack
 /// (`blackhole.py convert_and_run_from_pyjitpl`). Handing the portal back
 /// its merge point instead calls `next` again and drops the item.
 ///
 /// The merge-point walk keeps its frames on the metainterpreter until
-/// `publish_walk_abort_handoff` stages them on `aborted_framestack`; adopt them the
-/// way jd2 does (`drive_generatorentry_trace`). `None` when the walk did not
+/// `trace_jitcode_from_merge_point` stages them on `aborted_framestack`; adopt
+/// them before `abort_trace` recycles that stack. `None` when the walk did not
 /// stop on a cancel, when the handoff declined (no residual committed, so the
 /// merge point replays soundly), or when the walk failed an instruction and
 /// so has no executable continuation.
-fn cancel_drain_tracing(
+fn cancel_merge_point_walk(
     meta: &mut majit_metainterp::MetaInterp<PyreMeta>,
     drove: &Option<majit_metainterp::TraceAction>,
 ) -> Option<majit_metainterp::jitexc::JitException> {
     use majit_metainterp::TraceAction;
     let carried = match drove {
         Some(TraceAction::SwitchToBlackhole(stb)) => Some(*stb),
+        // `pyjitpl.py _create_segmented_trace_and_blackhole` ends in
+        // `raise SwitchToBlackhole(ABORT_SEGMENTED_TRACE)`.
+        Some(TraceAction::SegmentedLoop | TraceAction::SegmentedBridge { .. }) => {
+            Some(majit_metainterp::SwitchToBlackhole {
+                reason: majit_metainterp::counters::ABORT_SEGMENTED_TRACE,
+                raising_exception: false,
+            })
+        }
         Some(TraceAction::Abort) => None,
         _ => return None,
     };
     let ctx = meta.trace_ctx()?;
-    if ctx.abort_after_panic {
-        return None;
-    }
-    if !meta.adopt_aborted_framestack() {
+    let abort_after_panic = ctx.abort_after_panic;
+    if abort_after_panic || !meta.adopt_aborted_framestack() {
+        // No blackhole runs, so the caller's `abort_trace` is the catch that
+        // counts the reason the raise carried.
+        if let Some(stb) = carried {
+            meta.stage_abort_reason(stb.reason);
+        }
         return None;
     }
     let stb = carried.unwrap_or_else(|| interpret_abort_switch_to_blackhole(meta));
@@ -13323,7 +13289,7 @@ fn drive_list_extend_trace(
     let mut tracing_session = driver.tracing_session();
     let meta = tracing_session.meta_mut();
     let greenkey_raw = roots.get(base);
-    // Tracing/blackhole `Finish` or `cancel_drain_tracing` closes `list_extend_portal`'s
+    // Tracing/blackhole `Finish` or `cancel_merge_point_walk` closes `list_extend_portal`'s
     // enclosing `RootScope` (`portal_root_base`); drop this nested bracket before entering
     // `trace_from_merge_point` (`gc_roots::root_scope_close_word`).
     drop(roots);
@@ -13481,7 +13447,7 @@ fn drive_list_extend_trace(
             pyre_interpreter::call::clear_call_error();
         }
         Ok(result)
-    } else if let Some(outcome) = cancel_drain_tracing(meta, &drove) {
+    } else if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
         use majit_metainterp::jitexc::JitException;
         // Effects already ran (`publish_walk_abort_handoff` kept the
         // framestack). Clear leftover JIT exception TLS before
@@ -13610,7 +13576,7 @@ fn drive_filter_trace(
     let _plain = pyre_interpreter::call::force_plain_eval();
     let callable_greenkey = roots.get(base);
     let greenkey_raw = roots.get(base + 1);
-    // Tracing/blackhole `Finish` or `cancel_drain_tracing` closes `filter_jitdriver_portal`'s
+    // Tracing/blackhole `Finish` or `cancel_merge_point_walk` closes `filter_jitdriver_portal`'s
     // enclosing `RootScope` (`portal_root_base`); drop this nested bracket before entering
     // `trace_from_merge_point` (`gc_roots::root_scope_close_word`).
     drop(roots);
@@ -13779,7 +13745,7 @@ fn drive_filter_trace(
                 None => {}
             }
         }
-    } else if let Some(outcome) = cancel_drain_tracing(meta, &drove) {
+    } else if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
         // `pyjitpl.py _compile_and_run_once` `except SwitchToBlackhole as stb:
         // self.run_blackhole_interp_to_cancel_tracing(stb)`. The walk has
         // already run `space.next`; `warmspot.py handle_jitexception`
@@ -14321,7 +14287,7 @@ fn drive_unpack_into_trace(
     let mut tracing_session = driver.tracing_session();
     let meta = tracing_session.meta_mut();
     let pycode = roots.get(base);
-    // Tracing/blackhole `Finish` or `cancel_drain_tracing` closes `unpack_into_portal`'s
+    // Tracing/blackhole `Finish` or `cancel_merge_point_walk` closes `unpack_into_portal`'s
     // enclosing `RootScope` (`portal_root_base`); drop this nested bracket before entering
     // `trace_from_merge_point` (`gc_roots::root_scope_close_word`).
     drop(roots);
@@ -14438,7 +14404,7 @@ fn drive_unpack_into_trace(
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
         pyre_interpreter::call::clear_call_error();
         Some(result)
-    } else if let Some(outcome) = cancel_drain_tracing(meta, &drove) {
+    } else if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
         use majit_metainterp::jitexc::JitException;
         meta.clear_exception();
         drop(tracing_session);
@@ -14636,36 +14602,8 @@ fn drive_sortkey_trace(
 
     use majit_metainterp::{JitState, TraceAction};
     loop {
-        let drove = meta.with_trace_ctx_and_framestack(
-            |ctx,
-             framestack,
-             recursive_target,
-             recursive_decision,
-             recursive_exec,
-             recursive_exec_ref,
-             recursive_exec_float,
-             recursive_exec_void| {
-                let runtime = majit_metainterp::ClosureRuntimeWithResolver::new(
-                    |_pc: usize| 0usize,
-                    recursive_target,
-                    recursive_decision,
-                    recursive_exec,
-                    recursive_exec_ref,
-                    recursive_exec_float,
-                    recursive_exec_void,
-                );
-                majit_metainterp::trace_jitcode_from_merge_point(
-                    ctx,
-                    framestack,
-                    &mut sym,
-                    &jitcode,
-                    header_pc,
-                    &runtime,
-                    &green_args,
-                    &red_args,
-                )
-            },
-        );
+        let drove =
+            meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
 
         // The walk executed remaining wraps concretely. A void FINISH is
         // done; the portal runner returns and does not wrap this `i` again.
@@ -14824,16 +14762,7 @@ fn drive_sortkey_trace(
             };
             return sortkey_from_produced(produced);
         } else {
-            // `trace_jitcode_from_merge_point` walks a standalone stack.
-            // `publish_walk_abort_handoff` stages it on `aborted_framestack`
-            // unless `symbolic_residual_abort` declined. Adopt before
-            // `abort_trace_live` recycles it.
-            // `pyjitpl.py MetaInterp._compile_and_run_once` `except SwitchToBlackhole`
-            // → `run_blackhole_interp_to_cancel_tracing`;
-            // `blackhole.py convert_and_run_from_pyjitpl`.
-            if meta.adopt_aborted_framestack() {
-                let stb = interpret_abort_switch_to_blackhole(meta);
-                let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
+            if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
                 return sortkey_result_from_blackhole(outcome);
             }
             meta.abort_trace(false);
@@ -17857,7 +17786,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
         // that runs opcode after opcode. Returns to the outer merge loop
         // only on jumps, exceptions, and `if jit.we_are_jitted(): return`.
         loop {
-            let pc = unsafe { &*f }.next_instr();
+            let pc = dispatch_pc_past_caches(code, unsafe { &*f }.next_instr());
             let frame = unsafe { &mut *f };
 
             // Bounds net for a frame resumed past its last instruction. Upstream

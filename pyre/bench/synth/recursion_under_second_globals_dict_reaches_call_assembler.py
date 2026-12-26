@@ -19,10 +19,12 @@
 # cranelift and wasm then record three loops, 17 bridges and 3993 guard
 # failures. PyPy records one loop for these two namespaces (five bridges
 # in the measured oracle).
+#
+# decay=0 so a 200-tick guard window cannot straddle a 32-minor JitCounter
+# decay: with the decay on, 16 KiB more nursery moves wasm between 1277 and
+# 1285 guard failures.
 import types
 
-# decay=0 so that a 200-tick guard window cannot straddle a 32-minor JitCounter
-# decay: with one inside, guard_failures reads up to 1285 instead of 1277.
 try:
     import pypyjit
 except ImportError:

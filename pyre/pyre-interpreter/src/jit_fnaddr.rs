@@ -6329,6 +6329,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::ll_list_obj_resize_hint_really",
         pyre_object::listobject::__majit_call_target_ll_list_obj_resize_hint_really,
     );
+    cp3!(
+        &mut entries,
+        "pyre_object::rlist::ll_list_resize_hint_really",
+        pyre_object::rlist::__majit_call_target_ll_list_resize_hint_really,
+    );
     cpa3!(
         &mut entries,
         "pyre_object::listobject::ll_list_int_resize_hint_really",
@@ -8120,8 +8125,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
 
     // `w_type` / `w_object` — the `type` / `object` typeobject accessors
     // read the space's `w_type` / `w_object` attributes set once at
-    // startup.  Both carry `#[dont_look_inside]` (the attribute read has
-    // no registry-resolvable accessor graph), so
+    // startup.  Both carry `#[elidable_cannot_raise]`, so
     // the codewriter classifies the calls `Residual` and needs these
     // bindings to bake real funcptrs instead of `symbolic_fnaddr_for_path`
     // hashes.  Callers spell them `crate::typedef::w_type()`, the sole
@@ -8137,8 +8141,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::typedef::w_object,
     );
     // `_ast` keeps CPython 3.14's process-wide `Load_singleton` in a rooted
-    // `OnceLock` slot.  Its accessor is opaque for the same reason as the
-    // builtin type accessors above and remains a residual runtime read.
+    // `OnceLock` slot.  Its accessor is opaque and remains a residual
+    // runtime read.
     p0!(
         &mut entries,
         "pyre_interpreter::module::_ast::moduledef::load_singleton",
@@ -8979,6 +8983,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     merge_macro_helper_fnaddrs(&mut entries, &abi_unsound_arguments);
 
     let by_path = fnaddr_path_index(&entries);
+    majit_ir::helper_fnaddr::set_native_entries(majit_ir::helper_fnaddr::native_entry_pairs(
+        &entries,
+        |path| by_path.get(path).copied(),
+    ));
     JitTraceFnaddrTables {
         rows: entries,
         abi_unsound_arguments,
@@ -10621,21 +10629,6 @@ mod fnaddr_alias {
         Some((crate_seg, name))
     }
 
-    /// rustc `type_name` omits default type arguments; Charon `spec_type_name`
-    /// writes them. After `residual_inst_suffix` those two renderer spellings
-    /// of one type differ by the encoded `,alloc::alloc::Global` of `Vec`'s
-    /// default allocator — the kwargs payload is `KwargsDictStorage` =
-    /// `(Vec<PyObjectRef>, Vec<PyObjectRef>)`. Stripping that default leaves
-    /// one residual-inst leaf, so `extends` accepts the pair as two spellings
-    /// of the same monomorph.
-    fn residual_inst_spelling(path: &str) -> std::borrow::Cow<'_, str> {
-        const GLOBAL: &str = "_Malloc_Calloc_CGlobal";
-        if !path.contains(GLOBAL) {
-            return std::borrow::Cow::Borrowed(path);
-        }
-        std::borrow::Cow::Owned(path.replace(GLOBAL, ""))
-    }
-
     /// `elidable_promote` renames the body to `_orig_<name>_unlikely_name`
     /// and publishes that spelling on the same trampoline as `<name>`
     /// (`rlib/jit.py` `_orig_func_unlikely_name`).
@@ -10737,10 +10730,8 @@ mod fnaddr_alias {
     pub(super) fn are_alias_spellings(a: &str, b: &str) -> bool {
         let a_elidable = elidable_body_spelling(a);
         let b_elidable = elidable_body_spelling(b);
-        let a_residual = residual_inst_spelling(a_elidable.as_ref());
-        let b_residual = residual_inst_spelling(b_elidable.as_ref());
-        let a_norm = look_inside_iff_trampoline_spelling(a_residual.as_ref());
-        let b_norm = look_inside_iff_trampoline_spelling(b_residual.as_ref());
+        let a_norm = look_inside_iff_trampoline_spelling(a_elidable.as_ref());
+        let b_norm = look_inside_iff_trampoline_spelling(b_elidable.as_ref());
         let a = a_norm.as_ref();
         let b = b_norm.as_ref();
         if let (Some((crate_a, sym_a)), Some((crate_b, sym_b))) =

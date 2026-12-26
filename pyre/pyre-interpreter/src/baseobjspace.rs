@@ -728,12 +728,18 @@ pub enum SpaceCacheClass {
     ClassDictStrategy,
     SysState,
     AppReCache,
+    PyPyJitCache,
 }
 
 impl SpaceCacheClass {
     /// Every fromcache key the PREBUILT space can intern
     /// (`baseobjspace.py fromcache` / `Cache.getorbuild`).
-    pub const ALL: [Self; 3] = [Self::ClassDictStrategy, Self::SysState, Self::AppReCache];
+    pub const ALL: [Self; 4] = [
+        Self::ClassDictStrategy,
+        Self::SysState,
+        Self::AppReCache,
+        Self::PyPyJitCache,
+    ];
 
     /// Crate-stripped type path used as the refs-row name
     /// (`jit_static_ref_addrs`, `static_key_matches`).
@@ -742,6 +748,7 @@ impl SpaceCacheClass {
             Self::ClassDictStrategy => "objspace::std::classdict::ClassDictStrategyCache",
             Self::SysState => "module::sys::state::SysState",
             Self::AppReCache => "module::_sre::interp_sre::AppReCache",
+            Self::PyPyJitCache => "module::pypyjit::interp_resop::Cache",
         }
     }
 
@@ -765,6 +772,7 @@ pub enum SpaceCacheInstance {
     ClassDictStrategy(std::sync::Arc<crate::objspace::std::classdict::ClassDictStrategyCache>),
     SysState(std::sync::Arc<crate::module::sys::state::SysState>),
     AppReCache(std::sync::Arc<crate::module::_sre::interp_sre::AppReCache>),
+    PyPyJitCache(std::sync::Arc<crate::module::pypyjit::interp_resop::Cache>),
 }
 
 impl SpaceCacheInstance {
@@ -775,6 +783,7 @@ impl SpaceCacheInstance {
             Self::ClassDictStrategy(cache) => std::sync::Arc::as_ptr(cache) as i64,
             Self::SysState(cache) => std::sync::Arc::as_ptr(cache) as i64,
             Self::AppReCache(cache) => std::sync::Arc::as_ptr(cache) as i64,
+            Self::PyPyJitCache(cache) => std::sync::Arc::as_ptr(cache) as i64,
         }
     }
 
@@ -786,7 +795,7 @@ impl SpaceCacheInstance {
                 "objspace::std::classdict::ClassDictStrategyCache::strategy",
                 cache.strategy_ref() as *const _ as i64,
             )],
-            Self::SysState(_) => Vec::new(),
+            Self::SysState(_) | Self::PyPyJitCache(_) => Vec::new(),
             Self::AppReCache(cache) => vec![
                 (
                     "module::_sre::interp_sre::AppReCache::space",
@@ -885,6 +894,9 @@ impl SpaceCallable<SpaceHandle> for SpaceCacheClass {
             )),
             Self::AppReCache => SpaceCacheInstance::AppReCache(std::sync::Arc::new(
                 crate::module::_sre::interp_sre::AppReCache::new(space.retain()),
+            )),
+            Self::PyPyJitCache => SpaceCacheInstance::PyPyJitCache(std::sync::Arc::new(
+                crate::module::pypyjit::interp_resop::Cache::new(space.retain()),
             )),
         })
     }
@@ -1192,6 +1204,7 @@ impl ObjSpace {
             SpaceCacheInstance::ClassDictStrategy(cache) => cache.walk_roots(forward),
             SpaceCacheInstance::SysState(cache) => cache.walk_roots(forward),
             SpaceCacheInstance::AppReCache(cache) => cache.walk_roots(forward),
+            SpaceCacheInstance::PyPyJitCache(cache) => cache.walk_roots(forward),
         });
     }
 
@@ -1216,10 +1229,12 @@ mod finish_tests {
         let class_dict = space.fromcache(SpaceCacheClass::ClassDictStrategy);
         let sys_state = space.fromcache(SpaceCacheClass::SysState);
         let app_re = space.fromcache(SpaceCacheClass::AppReCache);
+        let pypyjit_cache = space.fromcache(SpaceCacheClass::PyPyJitCache);
         assert_eq!(space.finish(), 0);
         drop(class_dict);
         drop(sys_state);
         drop(app_re);
+        drop(pypyjit_cache);
         drop(space);
         assert!(
             weak.upgrade().is_none(),
@@ -27719,7 +27734,9 @@ pub fn contains(haystack: PyObjectRef, needle: PyObjectRef) -> Result<bool, PyEr
     unsafe {
         // Exact builtins never collect in `subclass_special_override`. Pin
         // only on the subclass/override arm, matching `compare`.
-        if is_exact_builtin_instance(haystack) {
+        // `descroperation.py contains` starts with `space.lookup(w_container,
+        // '__contains__')`, which promotes the container's type.
+        if crate::objspace::descroperation::is_exact_builtin_instance_promoted(haystack) {
             return contains_slot(haystack, needle);
         }
         let _contains_roots = pyre_object::gc_roots::push_roots();
@@ -28180,7 +28197,7 @@ pub fn eq_w(mut a: PyObjectRef, mut b: PyObjectRef) -> Result<bool, PyError> {
 
 /// baseobjspace.py `_next_or_none`: `next(w_it)`, or `PY_NULL` once the
 /// iterator raises StopIteration. Any other error propagates.
-fn next_or_none(w_it: PyObjectRef) -> PyResult {
+pub(crate) fn next_or_none(w_it: PyObjectRef) -> PyResult {
     match next(w_it) {
         Ok(w_obj) => Ok(w_obj),
         Err(error) => {

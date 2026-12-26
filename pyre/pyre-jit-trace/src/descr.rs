@@ -1856,17 +1856,17 @@ pub fn stringpiece_size_descr() -> DescrRef {
     STRINGPIECE_DESCR_GROUP.size_descr.clone()
 }
 
-/// rlist.py LIST header. Live exception `args_w` is a fixed `GcArray`;
-/// the header stays registered so later type ids do not move.
+/// `rlist.py` `ListRepr` LIST header: the two lists of
+/// `KwargsDictStrategy`. Exception `args_w` is a fixed `GcArray`.
 static RLIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    use pyre_object::interp_exceptions as exc;
+    use pyre_object::rlist;
     build_bare_gcstruct_descr_group(
-        exc::RLIST_SIZE,
-        exc::rlist_gc_type_id(),
+        rlist::RLIST_SIZE,
+        rlist::RLIST_GC_TYPE_ID_CELL.get(),
         &[
             (
                 "length",
-                exc::RLIST_LENGTH_OFFSET,
+                rlist::RLIST_LENGTH_OFFSET,
                 8,
                 Type::Int,
                 true,
@@ -1875,7 +1875,7 @@ static RLIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             ),
             (
                 "items",
-                exc::RLIST_ITEMS_OFFSET,
+                rlist::RLIST_ITEMS_OFFSET,
                 WORD,
                 Type::Ref,
                 false,
@@ -1883,7 +1883,7 @@ static RLIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 false,
             ),
         ],
-        "rlist.LIST",
+        "rlist::RList",
     )
 });
 
@@ -4935,21 +4935,6 @@ pub fn w_class_obj_for_vtable(vtable: usize) -> Option<i64> {
 /// Alias for backward compatibility — same as w_class_descr().
 pub fn instance_w_type_descr() -> DescrRef {
     w_class_descr()
-}
-
-/// Field descriptor for `W_IntRangeIterator.current` (i64, signed).
-pub fn range_iter_current_descr() -> DescrRef {
-    field_descr_from_group(&RANGE_ITER_DESCR_GROUP, 0)
-}
-
-/// Field descriptor for `W_IntRangeIterator.remaining` (i64, signed).
-pub fn range_iter_remaining_descr() -> DescrRef {
-    field_descr_from_group(&RANGE_ITER_DESCR_GROUP, 1)
-}
-
-/// Field descriptor for `W_IntRangeIterator.step` (i64, signed).
-pub fn range_iter_step_descr() -> DescrRef {
-    field_descr_from_group(&RANGE_ITER_DESCR_GROUP, 2)
 }
 
 /// Field descriptor for `W_IntRangeStepOneIterator.current` (i64, signed).
@@ -19310,7 +19295,7 @@ const CENSUS_EXTRA_SPELLINGS: &[&str] = &[
     "pyobject::PyObject",
     "stringbuilder",
     "stringpiece",
-    "rlist.LIST",
+    "rlist::RList",
     "pyframe::FrameDebugData.gc",
     "FrameDebugData",
     "PyTraceback",
@@ -19814,7 +19799,7 @@ const DICT_STORAGE_SIZE_BINDS: &[DictStorageSizeBind] = &[
         non_moving: true,
     },
     DictStorageSizeBind {
-        owner: "Tuple<Vec<*mut PyObject>,Vec<*mut PyObject>>",
+        owner: "Tuple<*mut RList,*mut RList>",
         cell_tid: pyre_object::kwargsdict::kwargs_dict_storage_gc_type_id,
         non_moving: false,
     },

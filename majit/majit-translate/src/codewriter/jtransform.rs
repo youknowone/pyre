@@ -14249,7 +14249,7 @@ impl<'a> Transformer<'a> {
         // calls a multi-arg helper as `fn() -> i64` and faults.
         if args.is_empty() && crate::model::fn_const_segments(target).is_some() {
             let binding = match self.callcontrol.as_deref() {
-                Some(cc) => cc.fnaddr_binding_for_target(target),
+                Some(cc) => cc.fnaddr_value_binding_for_target(target),
                 None => crate::codewriter::call::FnAddrBinding {
                     addr: crate::call::symbolic_fnaddr_for_target(target),
                     path: crate::call::symbolic_fnaddr_path_for_target(target),
@@ -18645,7 +18645,8 @@ impl<'a> Transformer<'a> {
             // goes through `rewrite_op_direct_call` with no oopspec. The leaf
             // is `_ll_1_raw_malloc_varsize(n)` and overflow-checks
             // `itemsize * n` inside (`gctransform.transform._ll_compute_size`).
-            // `newlist_clear` uses the zero-filling twin. The leaf's `Layout`
+            // `newlist_clear`, and `newlist` of pointer items, use the
+            // zero-filling twin. The leaf's `Layout`
             // is `RawVec`'s (`vec_item_malloc_path`): the byte size at the
             // item alignment, and the dangling `align` address for a zero
             // count.
@@ -18706,7 +18707,9 @@ impl<'a> Transformer<'a> {
                     && v_length
                         .as_ref()
                         .is_none_or(|length| raw_list_produced_const(graph, length) == Some(0));
-                let zero = oopspec_name == "newlist_clear";
+                // `opimpl_newlist` / `opimpl_newlist_hint`: `new_array_clear`
+                // for an array of pointers, `new_array` otherwise.
+                let zero = oopspec_name == "newlist_clear" || kind == VecItemKind::Ref;
                 let (items, length, capacity) = if empty_newlist {
                     // `_ll_new_empty_item_array`: the memoized prebuilt empty
                     // array, not a per-construction malloc. The dangling
@@ -18725,7 +18728,7 @@ impl<'a> Transformer<'a> {
                         &mut ops,
                         graph_name,
                         kind,
-                        false,
+                        zero,
                         hint.clone(),
                     );
                     (items, const_int(graph, &mut ops, 0), hint)
@@ -48636,6 +48639,7 @@ mod tests {
                 real_value_to_var,
                 real_constants,
                 const_results,
+                ..
             } => {
                 crate::codewriter::type_state::apply_from_flowspace_variables(&real_value_to_var);
                 crate::codewriter::type_state::apply_from_flowspace_constants(&real_constants);
@@ -56712,9 +56716,9 @@ mod tests {
         assert_eq!(args_r_len, 2);
     }
 
-    /// Lower `base.callback(arg)` whose family is `one_callback` alone, with
-    /// the loaded function pointer typed `funcptr_kind`.
-    fn lower_single_function_field_call(funcptr_kind: ConcreteType) -> FunctionGraph {
+    /// Lower `base.callback(arg)` whose family is `one_callback` alone.
+    /// `direct` says the rtyper emitted a `direct_call` for it.
+    fn lower_single_function_field_call(direct: bool) -> FunctionGraph {
         use crate::call::CallControl;
 
         let mut callee = FunctionGraph::new("one_callback");
@@ -56740,7 +56744,16 @@ mod tests {
         let bb = graph.startblock;
         let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         let arg = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let funcptr = graph.alloc_value_var_with_type(funcptr_kind);
+        let funcptr = graph.alloc_value_var_with_type(if direct {
+            ConcreteType::Void
+        } else {
+            ConcreteType::Signed
+        });
+        let result = graph.alloc_value_var_with_type(ConcreteType::Void);
+        let mut direct_calls = crate::translator::rtyper::cutover::RtypedDirectCalls::new();
+        if direct {
+            direct_calls.insert(result.clone(), path.clone());
+        }
         graph.block_mut(bb).operations.extend([
             SpaceOperation {
                 result: Some(funcptr.clone()),
@@ -56752,7 +56765,7 @@ mod tests {
                 },
             },
             SpaceOperation {
-                result: None,
+                result: Some(result),
                 kind: OpKind::IndirectCall {
                     funcptr,
                     args: vec![arg],
@@ -56764,6 +56777,7 @@ mod tests {
         ]);
         graph.set_return(bb, None);
         crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph, &cc);
+        crate::translator::rtyper::cutover::apply_rtyped_direct_calls(&mut graph, &direct_calls);
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
         transformer.transform(&graph).graph
@@ -56772,8 +56786,8 @@ mod tests {
     /// `rpbc.py` `FunctionRepr`: the function is a constant, so the field
     /// load is gone and the call names its target.
     #[test]
-    fn void_funcptr_of_a_single_function_is_a_direct_call() {
-        let graph = lower_single_function_field_call(ConcreteType::Void);
+    fn rtyped_direct_call_of_a_loaded_function_drops_the_load() {
+        let graph = lower_single_function_field_call(true);
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(ops.iter().all(|op| !matches!(
             op.kind,
@@ -56791,8 +56805,8 @@ mod tests {
 
     /// A function pointer that has a register stays an indirect call.
     #[test]
-    fn signed_funcptr_of_a_single_function_stays_indirect() {
-        let graph = lower_single_function_field_call(ConcreteType::Signed);
+    fn loaded_function_pointer_stays_an_indirect_call() {
+        let graph = lower_single_function_field_call(false);
         assert!(
             graph
                 .blocks
@@ -59639,8 +59653,8 @@ mod tests {
     /// on a `RustVec` result allocate the header through
     /// `raw_malloc_varsize_char`. The empty arm stores the dangling item
     /// alignment (`VecItemKind::size_align`) and makes no item-buffer call.
-    /// `newlist_hint` allocates through `vec_item_malloc_path(kind, false)`
-    /// and passes the hint, the item count.
+    /// `newlist_hint` allocates through `vec_item_malloc_path`, zero-filled for
+    /// pointer items only, and passes the hint, the item count.
     #[test]
     fn handle_list_call_rust_vec_constructors_store_the_header() {
         use majit_ir::rvec::{
@@ -59722,7 +59736,8 @@ mod tests {
                 assert_eq!(stores.len(), 3);
                 let at = |index| &stores[&(vec_word_offset(index, word) as i64)];
                 assert_eq!(const_int_of(&ops, at(VEC_LEN_WORD)), 0);
-                let item_path = majit_ir::rvec::vec_item_malloc_path(kind, false);
+                let item_path =
+                    majit_ir::rvec::vec_item_malloc_path(kind, kind == VecItemKind::Ref);
                 if hinted == Some(true) {
                     let item_malloc = ops
                         .iter()
@@ -59756,7 +59771,7 @@ mod tests {
 
     /// `do_resizable_newlist`: `newlist(length)` stores `length` in both the
     /// length and the capacity words and passes that count through
-    /// `vec_item_malloc_path(kind, false)`.
+    /// `vec_item_malloc_path`, zero-filled for pointer items only.
     #[test]
     fn handle_list_call_rust_vec_newlist_length_stores_the_length() {
         use majit_ir::rvec::{
@@ -59792,7 +59807,8 @@ mod tests {
                 } => Some(segments.join("::")),
                 _ => None,
             };
-            let item_path = majit_ir::rvec::vec_item_malloc_path(kind, false);
+            // `opimpl_newlist`: an array of pointers is allocated clear.
+            let item_path = majit_ir::rvec::vec_item_malloc_path(kind, kind == VecItemKind::Ref);
             let item_malloc = ops
                 .iter()
                 .find(|op| call_path(op).as_deref() == Some(item_path))

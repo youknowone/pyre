@@ -6361,6 +6361,10 @@ pub(in crate::front::mir) struct LlbcDerived {
         std::sync::OnceLock<rustc_hash::FxHashMap<u64, u64>>,
     /// `TypeDecl::def_id` of `alloc::vec::Vec` in this artefact (`views::alloc_vec_type_decl_id`).
     pub(in crate::front::mir) alloc_vec_type_decl_id: std::sync::OnceLock<Option<u64>>,
+    /// Memoized `tyref_rust_vec_adt_node_and_layout` state indexed by Charon dedup id
+    /// (`0 = unknown, 1 = not Vec, 2 = is Vec`).
+    pub(in crate::front::mir) rust_vec_adt_state:
+        std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// Memoized `tyref_raw_ptr_pointee_is_string_value` indexed by Charon dedup id
     /// (`0 = unknown, 1 = false, 2 = true`).
     raw_ptr_pointee_is_string: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
@@ -10720,6 +10724,103 @@ mod wtf8_layout_tests {
             .raw_ptr_pointee_is_string
             .get()
             .expect("memo table initialized");
+        assert_eq!(table[0].load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(table[1].load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn tyref_rust_vec_adt_node_and_layout_memoizes_pos_and_neg() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |segs: &[&str]| {
+            serde_json::json!({
+                "name": segs.iter().map(|s| serde_json::json!({ "Ident": [s, 0] })).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [],
+                    "inline": null,
+                    "rename": null,
+                    "public": true
+                },
+                "is_local": false
+            })
+        };
+        let json = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "test",
+                "type_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta(&["alloc", "vec", "Vec"]),
+                        "kind": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta(&["test", "Other"]),
+                        "kind": "Opaque"
+                    }
+                ],
+                "fun_decls": [],
+                "global_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta(&["G_VEC"]),
+                        "global_kind": "Static",
+                        "ty": {
+                            "Value": [0, {
+                                "Adt": {
+                                    "id": 0,
+                                    "generics": { "types": [], "regions": [], "const_generics": [], "trait_refs": [] }
+                                }
+                            }]
+                        }
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta(&["G_OTHER"]),
+                        "global_kind": "Static",
+                        "ty": {
+                            "Value": [1, {
+                                "Adt": {
+                                    "id": 1,
+                                    "generics": { "types": [], "regions": [], "const_generics": [], "trait_refs": [] }
+                                }
+                            }]
+                        }
+                    }
+                ],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        });
+        let llbc = Llbc::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let vec_ty = TyRef::Dedup { id: 0 };
+        let other_ty = TyRef::Dedup { id: 1 };
+        assert_eq!(
+            crate::front::mir::views::tyref_rust_vec_adt_node_and_layout(&vec_ty, &llbc)
+                .map(|(_, l)| l),
+            Some(crate::front::mir::views::RustVecLayout::ByValue)
+        );
+        assert!(
+            crate::front::mir::views::tyref_rust_vec_adt_node_and_layout(&other_ty, &llbc)
+                .is_none()
+        );
+        assert!(
+            crate::front::mir::views::tyref_rust_vec_adt_node_and_layout(&other_ty, &llbc)
+                .is_none()
+        );
+        let table = super::llbc_derived(&llbc)
+            .rust_vec_adt_state
+            .get()
+            .expect("rust_vec_adt_state initialized");
         assert_eq!(table[0].load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(table[1].load(std::sync::atomic::Ordering::Relaxed), 1);
     }
@@ -15929,9 +16030,8 @@ pub(in crate::front::mir) fn raw_ptr_pointee_class_root_with(
 /// (`lltype.nullptr(ARRAY)`).  Rust's corresponding owner can be a
 /// `*mut Vec<T>` field, which otherwise enters the annotator as a
 /// classdef-less pointer and cannot union with the `SomeList` produced when
-/// the array is allocated.  A `*const (Vec<T>, Vec<T>)` is the kwargs
-/// unerase dest (`KwargsDictStrategy.copy` `unerase` /
-/// `lltype.cast_opaque_ptr`): Charon spells the builtin tuple as `(A,B)`,
+/// the array is allocated.  A `*const (Vec<T>, Vec<T>)` is an unerase dest
+/// (`lltype.cast_opaque_ptr`): Charon spells the builtin tuple as `(A,B)`,
 /// while FieldRead owners and `is_shaped_tuple_name` use `Tuple<A,B>`.
 /// Return the same rendered container spelling
 /// `Bookkeeper::project_struct_field_type` / `project_shaped_tuple`
@@ -21721,6 +21821,13 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
         || frame_anchor::tyref_is_borrow_of_anchor(ty, llbc)
         || frame_anchor::tyref_is_option_of_anchor(ty, llbc)
     {
+        return frame_anchor::JIT_FRAME_PTR_FIELD.to_string();
+    }
+    // `FrameBox` is the `PyFrame` instance (`pyframe.py` `PyFrame.run`
+    // keeps `self`), so a field that holds one is that pointer. The host
+    // handle's own size would lay it out as an inline struct the GC does
+    // not trace.
+    if frame_box::erased_tyref_lowering(ty, llbc).is_some() {
         return frame_anchor::JIT_FRAME_PTR_FIELD.to_string();
     }
     // A borrow of a fieldless enum is the tag word

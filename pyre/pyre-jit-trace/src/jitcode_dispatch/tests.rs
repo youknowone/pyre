@@ -2656,6 +2656,48 @@ fn a_promoted_switch_disc_does_not_join_sibling_arms() {
     assert!(!summary.body_not_walked);
 }
 
+/// A guard inside the arm a promoted `switch` took resumes inside that arm,
+/// so the scan has to reach it. The sibling arm stays out of the answer.
+#[test]
+fn a_resume_inside_a_promoted_switch_arm_is_walked() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let table = insns_opname_to_byte();
+    let mut code = vec![table["int_guard_value/i"], 0, table["switch/id"], 0, 0, 0];
+    code.extend(unreachable_op());
+    let clean_arm = code.len();
+    code.extend(void_return());
+    let blocked_arm = code.len();
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+    // An arm holding an inline call whose callee does not resolve and an
+    // `abort`: neither counts against a resume pc in another arm.
+    let unread_arm = code.len();
+    code.extend(inline_call_with_descr(9));
+    code.extend(abort_op());
+
+    let descr_refs = switch_descr_pool(&[(0, clean_arm), (1, blocked_arm), (2, unread_arm)]);
+    let resume = |pc| {
+        super::inline_call::summarize_body_blockers_resume_in(
+            pc,
+            &code,
+            1,
+            &[0x1234_5678, symbolic],
+            &descr_refs,
+        )
+    };
+    let clean = resume(clean_arm);
+    assert!(!clean.body_not_walked);
+    assert_eq!(clean.blocker_effect_free, None);
+    assert_eq!(clean.blocker_after_effect, None);
+
+    let blocked = resume(blocked_arm);
+    assert!(!blocked.body_not_walked);
+    assert_eq!(blocked.blocker_effect_free, Some(symbolic));
+
+    assert!(resume(unread_arm).body_not_walked);
+}
+
 /// An `abort` only in a handler that protects an earlier call is not a
 /// resume blocker past that catch. `bhimpl_catch_exception` is
 /// fallthrough, so resume at the catch also skips the completed call's
@@ -15140,7 +15182,8 @@ fn load_deref_unbound_cell_records_the_raise() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `pyopcode.py raise_exc_unbound` is looked inside: the names come from the
     // constant code object's immutable arrays and `oefmt` records as malloc
-    // and setfield. The one call left builds the exception instance.
+    // and setfield. The builder of the exception instance is looked inside
+    // too, down to the allocation of the instance.
     let _hook_guard = WalkerQmutHookGuard::install();
     pyre_interpreter::typedef::init_typeobjects();
     // The recorded allocations need the type ids a collector gives their
@@ -15201,24 +15244,26 @@ fn load_deref_unbound_cell_records_the_raise() {
         pyre_interpreter::jit_fnaddr::jit_trace_fnaddrs()
             .into_iter()
             .collect();
-    // The one-byte buffer of the cell accessor is not part of the raise; the
-    // optimizer removes both of its calls.
-    let buffer = [
-        bindings["majit_rlib::raw_malloc_varsize_char"],
-        bindings["majit_rlib::rffi::ll_raw_free"],
-    ];
     let calls: Vec<i64> = targets
         .into_iter()
         .map(|target| match tc.box_value(target) {
             Some(majit_ir::Value::Int(addr)) => addr,
             other => panic!("a call target is a constant address, got {other:?}"),
         })
-        .filter(|addr| !buffer.contains(addr))
         .collect();
+    let count = |name: &str| {
+        let addr = bindings[name];
+        calls.iter().filter(|call| **call == addr).count()
+    };
     assert_eq!(
-        calls,
-        [bindings["error::PyError::to_exc_object_materialize"]],
-        "the raise calls only the builder of the exception instance: {opcodes:?}"
+        count("error::PyError::to_exc_object_materialize"),
+        0,
+        "the builder of the exception instance is looked inside: {opcodes:?}"
+    );
+    assert_eq!(
+        count("pyre_object::interp_exceptions::w_exception_new_empty_impl"),
+        1,
+        "the raise allocates one exception instance: {opcodes:?}"
     );
 }
 
@@ -17156,10 +17201,10 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
     // `malloc_typed_managed` + `fuse_boxing_alloc` records
     // `new_with_vtable` + setfields, matching `w_zip_allocate`.
     // `w_memoryview_alloc_header` is a callee of harvested memoryview
-    // methods. The three generator constructors live only under
-    // `initialize_as_generator`, which the prepass does not take as a
-    // graph; when they are harvested they must be the same shape, not
-    // `try_gc_alloc_nursery_raw`.
+    // methods. The three generator constructors must be the same shape when
+    // they are harvested, not `try_gc_alloc_nursery_raw`. They ask
+    // `try_gc_owns_object` whether to pin the frame; that query is their one
+    // residual call.
     let required = ["pyre_object::memoryview::w_memoryview_alloc_header"];
     let optional = [
         "pyre_object::generator::w_generator_new",
@@ -17183,9 +17228,15 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
             ops.iter().any(|op| *op == "new_with_vtable"),
             "{name} must box via new_with_vtable; ops={ops:?}"
         );
+        let is_generator = optional.contains(name);
+        let residuals = ops.iter().filter(|op| op.contains("residual")).count();
+        assert_eq!(residuals, usize::from(is_generator), "{name}: ops={ops:?}");
+        let targets = jitcode_fnaddr_paths(&jc);
         assert!(
-            !ops.iter().any(|op| op.contains("residual")),
-            "{name} must not residualise try_gc_alloc_nursery_raw; ops={ops:?}"
+            targets
+                .iter()
+                .all(|path| is_generator && path.ends_with("::try_gc_owns_object")),
+            "{name} must not residualise try_gc_alloc_nursery_raw; targets={targets:?}"
         );
     }
 }
@@ -26021,6 +26072,61 @@ fn step_through_residual_call_r_i_records_calli_with_int_dst_writeback() {
 }
 
 #[test]
+fn residual_call_of_a_red_funcptr_records_the_word_entry_conversion() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `handle_residual_indirect_call` does not promote the pointer, so the
+    // compiled call may meet another function than the traced one.
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_i/iRd>i")
+        .expect("`residual_call_r_i/iRd>i` must be in insns table");
+    // funcptr from registers_i[0], no args, descr index 0, dst i-reg 1.
+    let code = [residual_byte, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let mut tc = fresh_trace_ctx();
+    let funcptr = dummy_int_add_box(&mut tc);
+    assert!(!funcptr.is_constant());
+    let mut regs_i = distinct_const_refs(&mut tc, 2);
+    regs_i[0] = funcptr;
+    let regs_r: Vec<OpRef> = Vec::new();
+    let descr_pool = vec![make_call_descr(
+        1,
+        Vec::new(),
+        Type::Int,
+        majit_ir::ExtraEffect::CanRaise,
+    )];
+    done_descr_ref_for_tests();
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        descr_refs: &descr_pool,
+        ..test_walk_context(&mut tc, &session)
+    };
+    wc.outer_jitcode_index = test_outer_resume_jitcode_index();
+    wc.outer_resume_marker_jit_pc = Some(0);
+    step(&code, 0, &mut wc).expect("residual_call_r_i/iRd>i must dispatch");
+    drop(wc);
+    let convert = majit_ir::helper_fnaddr::word_entry as *const () as usize as i64;
+    let pointer = opt(&tc, funcptr);
+    let ops = tc.ops();
+    let recorded = &ops[ops_before..];
+    let args = |op: &majit_ir::Op| -> Vec<OpRef> {
+        op.getarglist().iter().map(|a| a.to_opref()).collect()
+    };
+    assert_eq!(
+        args(&recorded[0]),
+        vec![OpRef::const_int(convert), pointer],
+        "the pointer is converted first"
+    );
+    assert_eq!(recorded[1].opcode, majit_ir::OpCode::CallI);
+    assert_eq!(
+        args(&recorded[1]),
+        vec![recorded[0].pos().get()],
+        "the call goes through the converted entry"
+    );
+}
+
+#[test]
 fn residual_call_r_i_with_elidable_cannot_raise_records_callpurei_no_guard() {
     let _test_gil = crate::TestGilGuard::acquire();
     // EF_ELIDABLE_CANNOT_RAISE on the int-kind sibling
@@ -30347,6 +30453,53 @@ fn helper_unjournaled_residual_then_later_abort_converts() {
         replay_after, replay_before,
         "SubWalkDriver must not replay the parent CALL after an unrewindable nested abort"
     );
+}
+
+/// The aborting helper applied nothing, but its caller did, and that caller's
+/// CALL resumes by dest-write: no CALL on the driver is run again, and the
+/// walk around it cannot cut the effect. The live framestack converts.
+#[test]
+fn helper_abort_under_a_dest_write_call_converts_after_a_caller_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _clear = ClearKeepResidualNestedAbort;
+    let int_add = *insns_opname_to_byte()
+        .get("int_add/ii>i")
+        .expect("`int_add/ii>i` must be in insns table");
+    let (_, latched, replay_before, replay_after) = probe_nested_helper_later_abort(
+        "dest_write_grandchild_abort",
+        "dest_write_child_effect",
+        |grandchild, child| {
+            super::inline_call::arm_test_dest_write_void_perform_call(
+                child,
+                SubJitCodeBody {
+                    code: Box::leak(Box::new([int_add, 0, 1, 2, int_add, 0, 1, 2])),
+                    num_regs_r: 1,
+                    num_regs_i: 3,
+                    num_regs_f: 0,
+                    constants_i: &[],
+                    constants_r: &[],
+                    constants_f: &[],
+                    jitcode_index: Some(grandchild),
+                },
+            );
+            super::inline_call::arm_test_helper_unjournaled_then_callee_abort(child, grandchild, 4);
+        },
+    );
+    let latched = latched.expect("the live framestack must be latched");
+    let names: Vec<String> = latched
+        .framestack
+        .frames
+        .iter()
+        .map(|frame| frame.jitcode.name().to_string())
+        .collect();
+    assert!(
+        names.ends_with(&[
+            "dest_write_child_effect".to_string(),
+            "dest_write_grandchild_abort".to_string(),
+        ]),
+        "latched frames={names:?}"
+    );
+    assert_eq!(replay_after, replay_before, "no CALL may run again");
 }
 
 /// `try_latch_effectful_helper_child_abort` asks for a resume pc at the

@@ -166,8 +166,14 @@ pub use majit_jitcode::artifacts::CompiledJitDriver;
 /// graph lowers to, and the LLBC signature.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SymbolicFnaddrTarget {
-    /// `CallPath::canonical_key()`, exactly the string in `symbolic_fnaddr_paths`.
+    /// `CallPath::canonical_key()`: the string in `symbolic_fnaddr_paths`,
+    /// without the suffix [`Self::native_entry`] stands for.
     pub path: String,
+    /// The symbol is the function's own entry
+    /// (`majit_ir::helper_fnaddr::NATIVE_ENTRY_SUFFIX`): the published
+    /// address is the function, not an adapter.
+    #[serde(default)]
+    pub native_entry: bool,
     /// Word-ABI string (`"ww>w"`-style) from the recorded
     /// [`LoweredSignature`], or `CallControl::calldescr_abi_for_path` when that
     /// mint missed.
@@ -179,6 +185,8 @@ pub struct SymbolicFnaddrTarget {
     #[serde(default)]
     pub lowered: Option<LoweredSignature>,
     /// The graph's `exceptiontransformed`: its `Result<T, E>` return was peeled to `T`.
+    /// For a funcobj without a graph, whether its calls take the peeled `T` back
+    /// ([`crate::model::CallSiteAbi`]).
     pub exception_transformed: bool,
     /// The LLBC function declaration whose name path equals `path`,
     /// or `<local crate>::<path>` for exactly one local crate root. `None` when there is none or more than one.
@@ -190,7 +198,8 @@ pub struct SymbolicFnaddrTarget {
     pub decl_path: Option<String>,
     /// Word arguments whose graph input is the caller-owned GC cell used for
     /// an exclusive borrow. This is graph ABI, not Rust declaration ABI:
-    /// `getfunctionptr(graph)` accepts the graph's own inputargs.
+    /// `getfunctionptr(graph)` accepts the graph's own inputargs. For a funcobj
+    /// without a graph its calls say it ([`crate::model::CallSiteAbi`]).
     #[serde(default)]
     pub cell_args: Vec<bool>,
     /// `(parameter, words)` of each parameter that is a parent pointer in

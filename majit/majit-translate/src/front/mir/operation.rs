@@ -10099,12 +10099,19 @@ impl<'a> Lowering<'a> {
         option_ty: &TyRef,
     ) -> Option<Variable> {
         let proj = tyref_option_of_rust_vec_projection(option_ty, self.llbc)?;
-        let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
         let bb_id = self.emit_bb(mir_bb);
-        let ptr = emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, word, ptr_ty.clone());
+        let ptr = emit_dest_typed_cast_int_to_ptr(
+            &mut self.graph,
+            bb_id,
+            word,
+            rust_vec_repr_lltype(proj.kind, Some(&proj.annotation_item)),
+        );
         let root = format!("Vec<{}>", proj.annotation_item);
         let cast = self.cast_ref_word(mir_bb, ptr, &root);
-        cast.set_concretetype(Some(ptr_ty));
+        cast.set_concretetype(Some(rust_vec_header_lltype(
+            proj.kind,
+            Some(&proj.annotation_item),
+        )));
         Some(cast)
     }
 
@@ -10513,7 +10520,7 @@ impl<'a> Lowering<'a> {
     /// instantiation suffix, stays the result type too.
     ///
     /// A GCREF source recast onto a tuple or list container is
-    /// `KwargsDictStrategy.copy` unerase (`kwargsdict.py`):
+    /// the `KwargsDictStrategy` unerase (`kwargsdict.py`):
     /// `lltype.cast_opaque_ptr` from GCREF to the tuple of two lists.
     /// Aliasing would leave `SomePtr(GCREF)` for a later `dstorage[0]`
     /// getitem (`rtuple.py` `rtype_getitem`). Named-struct dests keep
@@ -11303,7 +11310,7 @@ impl<'a> Lowering<'a> {
         // GC → `annlowlevel.py` `cast_instance_to_gcref` /
         // `lltype.py` `cast_opaque_ptr`; raw → `rffi.py` `cast` /
         // `lltype.py` `force_cast`. Run before the `Ref` gate so a
-        // classdef-less raw pointer (`*mut (Vec, Vec)` kwargs storage)
+        // classdef-less raw pointer (`*mut (Vec, Vec)`)
         // still annotates `lltype_to_annotation(GCREF)` (`SomePtr`).
         // GCREF→GCREF stays an alias (`same_as`). An int source is
         // `cast_int_to_ptr`, not this erase.
@@ -13085,31 +13092,24 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn materialize_disagreeing_shared_phi(
         &mut self,
         mir_bb: usize,
-        target: &crate::model::FrameState,
+        target: &super::framestate::PackedFrameState,
         mut args: Vec<LinkArg>,
     ) -> Result<Vec<LinkArg>, LowerError> {
-        let plan: Vec<(usize, usize, Variable)> = {
-            let target_locals = target.locals_w_view(&self.graph);
-            let mut arg_i = 0usize;
-            let mut out = Vec::new();
-            for (slot, w_target) in target_locals.iter().enumerate() {
-                let Some(crate::flowspace::model::Hlvalue::Variable(tgt_var)) = w_target else {
-                    continue;
-                };
-                let idx = arg_i;
-                arg_i += 1;
-                let Some(LinkArg::Value(src_var)) = args.get(idx) else {
-                    continue;
-                };
-                if interior_annotations_equal(src_var, tgt_var)
-                    || interior_annotation_has_field(tgt_var)
-                {
-                    continue;
-                }
-                out.push((idx, slot, src_var.clone()));
+        let mut plan: Vec<(usize, usize, Variable)> = Vec::new();
+        let mut arg_i = 0usize;
+        target.for_each_local_var(|slot, tgt_var| {
+            let idx = arg_i;
+            arg_i += 1;
+            let Some(LinkArg::Value(src_var)) = args.get(idx) else {
+                return;
+            };
+            if interior_annotations_equal(src_var, tgt_var)
+                || interior_annotation_has_field(tgt_var)
+            {
+                return;
             }
-            out
-        };
+            plan.push((idx, slot, src_var.clone()));
+        });
         for (idx, slot, src_var) in plan {
             let Some(ty) = self.mir_local_ty(slot) else {
                 continue;

@@ -292,7 +292,7 @@ pub fn binary_value_from_tag_inner(
         return Err(null_operand_error("binary operation"));
     }
     // Same `StdObjSpaceFrame` patches as [`binary_value`]: this is the
-    // graph `try_walker_orthodox_binary_op` descends, so the type tests
+    // graph BINARY_OP's `inline_call` enters, so the type tests
     // have to live here or traces still walk `space.add`.  `frame.py`
     // `build_frame` patches the opcode itself (`BINARY_ADD`, `INPLACE_ADD`,
     // `BINARY_SUBTRACT`, `INPLACE_SUBTRACT`, `BINARY_SUBSCR`), so the tag
@@ -344,8 +344,8 @@ pub fn binary_value_from_tag_inner(
 }
 
 /// `inline(never)` is load-bearing: rustc otherwise folds this body into its
-/// one-call wrapper and the codewriter never mints the graph a trace descends
-/// (`specialize.rs try_walker_orthodox_binary_op`).
+/// one-call wrapper and the codewriter never mints the graph BINARY_OP's
+/// `inline_call` enters.
 #[inline(never)]
 pub fn binary_value_from_tag(
     a: PyObjectRef,
@@ -378,10 +378,9 @@ pub fn compare_value_from_tag_inner(
     if a.is_null() || b.is_null() {
         return Err(null_operand_error("comparison"));
     }
-    // Do not pin here: this body is the graph `CompareOpDescent` walks
-    // (`compare_value_from_tag`). A `dont_look_inside` pin at the head
-    // blocks that descent and is what doubled guard_failures / dropped
-    // `compare_op_descent`. The MayForce C ABI copies are published in
+    // Do not pin here: COMPARE_OP and CONTAINS_OP `inline_call` this body,
+    // and a `dont_look_inside` pin at the head would be a residual call in
+    // every trace. The MayForce C ABI copies are published in
     // `jit_compare_value_from_tag` only.
     // CONTAINS_OP routes through the compare-residual machinery.
     // `a` is the needle, `b` the container (flatten lowers the args
@@ -1004,61 +1003,11 @@ pub fn set_add_value(set: PyObjectRef, value: PyObjectRef) -> Result<(), PyError
     }
 }
 
-/// SET_UPDATE — `set.update(iterable)` (or `list.extend` for the
-/// list-shaped accumulator).  Shared by the interpreter's `set_update`
-/// and the JIT residual `bh_set_update_fn`.  `set` is peeked, mutated in
-/// place; a user iterator or element `__hash__` may run Python.
+/// SET_UPDATE — `set.update(iterable)`. Shared by the interpreter's
+/// `set_update` and the JIT residual `bh_set_update_fn`. `set` is peeked,
+/// mutated in place; a user iterator or element `__hash__` may run Python.
 pub fn set_update_value(set: PyObjectRef, iterable: PyObjectRef) -> Result<(), PyError> {
-    unsafe {
-        if pyre_object::is_set_or_frozenset(set) {
-            // `collect_iterable` runs Python (`__iter__` / `__next__`) and
-            // pops its own roots before returning, so both `set` and the
-            // source have to sit on this frame's stack *before* that call.
-            // Pinning `set` only after the drain published the pre-move
-            // address (`gc_mapping_unpack_roots_its_source`).
-            let _roots = pyre_object::gc_roots::push_roots();
-            let sp = _roots.pin_roots(&[set, iterable]);
-            let items =
-                crate::builtins::collect_iterable(pyre_object::gc_roots::shadow_stack_get(sp + 1))?;
-            let item_base = pyre_object::gc_roots::pin_roots(&items);
-            let item_len = items.len();
-            // `_update_from_iterable`: `w_set.add(w_item)` per item.
-            for i in 0..item_len {
-                set_add_value(
-                    pyre_object::gc_roots::shadow_stack_get(sp),
-                    pyre_object::gc_roots::shadow_stack_get(item_base + i),
-                )?;
-            }
-        } else if pyre_object::is_list(set) {
-            let items = if pyre_object::is_list(iterable) {
-                let items = pyre_object::w_list_items_copy_as_vec_mode(
-                    iterable,
-                    majit_metainterp::jit::we_are_jitted(),
-                );
-                if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    return Err(crate::runtime_ops::fetch_memory_error());
-                }
-                items
-            } else if pyre_object::is_tuple(iterable) {
-                pyre_object::w_tuple_items_copy_as_vec(iterable)
-            } else {
-                return Ok(());
-            };
-            // `w_list_append` can grow the items block through a nursery
-            // malloc that collects, so the list and the copied items are
-            // read back from the shadow stack on every append.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let sp = _roots.pin_roots(&[set]);
-            let item_base = pyre_object::gc_roots::pin_roots(&items);
-            for i in 0..items.len() {
-                pyre_object::w_list_append(
-                    pyre_object::gc_roots::shadow_stack_get(sp),
-                    pyre_object::gc_roots::shadow_stack_get(item_base + i),
-                );
-            }
-        }
-    }
-    Ok(())
+    crate::typedef::set_update_from_operand(set, iterable)
 }
 
 /// MAP_ADD — `dict[key] = value`.  Shared by the interpreter's `map_add`
@@ -2346,14 +2295,14 @@ mod tests {
         assert_eq!(unsafe { w_set_len(ok) }, 1);
     }
 
-    /// SET_UPDATE (`set.update(iterable)`) rejects an unhashable element
-    /// mid-iterable without inserting the elements that precede it, and
-    /// the rooting added around the per-item `try_hash_value` call does
-    /// not disturb the accept path. Exercises `set_update_value`'s SET
-    /// branch loop added by `416dc05`.
+    /// SET_UPDATE (`set.update(iterable)`) stops at an unhashable element and
+    /// keeps the elements that precede it.
     #[test]
-    fn test_set_update_value_rejects_unhashable_element_without_inserting() {
+    fn test_set_update_value_keeps_elements_before_an_unhashable_one() {
+        crate::typedef::init_typeobjects();
         install_hash_hook();
+        // `wrap_set_element_hash_error_raw` needs `space.w_TypeError`.
+        let _ = crate::builtins::new_builtin_module_dict();
 
         let set = pyre_object::w_set_new();
         let unhashable = pyre_object::w_list_new(vec![]);
@@ -2361,9 +2310,6 @@ mod tests {
         let err = set_update_value(set, iterable)
             .expect_err("SET_UPDATE should reject an unhashable element");
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
-        // Reject-before-mutate is per-element (matches CPython's left-to-right
-        // partial-update behavior for `set.update`), so the hashable elements
-        // preceding the unhashable one are still inserted.
         assert_eq!(unsafe { w_set_len(set) }, 2);
 
         let set = pyre_object::w_set_new();
