@@ -15182,7 +15182,8 @@ fn load_deref_unbound_cell_records_the_raise() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `pyopcode.py raise_exc_unbound` is looked inside: the names come from the
     // constant code object's immutable arrays and `oefmt` records as malloc
-    // and setfield. The one call left builds the exception instance.
+    // and setfield. The builder of the exception instance is looked inside
+    // too, down to the allocation of the instance.
     let _hook_guard = WalkerQmutHookGuard::install();
     pyre_interpreter::typedef::init_typeobjects();
     // The recorded allocations need the type ids a collector gives their
@@ -15243,24 +15244,26 @@ fn load_deref_unbound_cell_records_the_raise() {
         pyre_interpreter::jit_fnaddr::jit_trace_fnaddrs()
             .into_iter()
             .collect();
-    // The one-byte buffer of the cell accessor is not part of the raise; the
-    // optimizer removes both of its calls.
-    let buffer = [
-        bindings["majit_rlib::raw_malloc_varsize_char"],
-        bindings["majit_rlib::rffi::ll_raw_free"],
-    ];
     let calls: Vec<i64> = targets
         .into_iter()
         .map(|target| match tc.box_value(target) {
             Some(majit_ir::Value::Int(addr)) => addr,
             other => panic!("a call target is a constant address, got {other:?}"),
         })
-        .filter(|addr| !buffer.contains(addr))
         .collect();
+    let count = |name: &str| {
+        let addr = bindings[name];
+        calls.iter().filter(|call| **call == addr).count()
+    };
     assert_eq!(
-        calls,
-        [bindings["error::PyError::to_exc_object_materialize"]],
-        "the raise calls only the builder of the exception instance: {opcodes:?}"
+        count("error::PyError::to_exc_object_materialize"),
+        0,
+        "the builder of the exception instance is looked inside: {opcodes:?}"
+    );
+    assert_eq!(
+        count("pyre_object::interp_exceptions::w_exception_new_empty_impl"),
+        1,
+        "the raise allocates one exception instance: {opcodes:?}"
     );
 }
 
