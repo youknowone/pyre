@@ -227,7 +227,7 @@ pub unsafe fn array_convert_from_object(
 pub unsafe fn convert_array_from_object(
     ct: &W_CType,
     cdata: *mut u8,
-    w_ob: PyObjectRef,
+    mut w_ob: PyObjectRef,
 ) -> Result<(), PyError> {
     let item = item_of(ct)?;
     if unsafe { pyre_object::pyobject::is_list(w_ob) || pyre_object::pyobject::is_tuple(w_ob) } {
@@ -265,7 +265,12 @@ pub unsafe fn convert_array_from_object(
             return Err(unsafe { PyError::from_exc_object(initializer_string_too_long(ct, n)) });
         }
         if item.kind == ctypeobj::KIND_PRIM_BOOL {
-            must_be_string_of_zero_or_one(s)?;
+            // The slice is taken inside: the bracket may move `w_ob`.
+            unsafe {
+                pyre_object::with_roots!(w_ob => must_be_string_of_zero_or_one(
+                    pyre_object::bytesobject::w_bytes_data(w_ob)
+                ))?
+            };
         }
         unsafe {
             // `copy_string_to_raw` — residual memcpy of the initializer.
@@ -721,14 +726,19 @@ pub unsafe fn pointer_convert_argument_from_object(
 ///
 /// # Safety
 /// As [`pointer_convert_argument_from_object`].
+#[pyre_macros::gc_roots]
 unsafe fn accept_movable_str(
     ct: &W_CType,
     cdata: *mut u8,
-    w_ob: PyObjectRef,
+    mut w_ob: PyObjectRef,
 ) -> Result<bool, PyError> {
-    let value = unsafe { pyre_object::bytesobject::w_bytes_data(w_ob) };
-    if item_of(ct)?.kind == ctypeobj::KIND_PRIM_BOOL {
-        must_be_string_of_zero_or_one(value)?;
+    let item = item_of(ct)?;
+    if item.kind == ctypeobj::KIND_PRIM_BOOL {
+        unsafe {
+            pyre_object::with_roots!(w_ob => must_be_string_of_zero_or_one(
+                pyre_object::bytesobject::w_bytes_data(w_ob)
+            ))?
+        };
     }
     if !misc::write_string_as_charp(cdata as usize, w_ob) {
         return Err(PyError::new(
