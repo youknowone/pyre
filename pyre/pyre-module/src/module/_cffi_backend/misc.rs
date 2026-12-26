@@ -350,6 +350,34 @@ pub fn copy_string_to_raw(w_bytes: PyObjectRef, dst: usize, srcstart: usize, len
     }
 }
 
+/// `misc.py write_string_as_charp`: a null-terminated buffer holding the
+/// characters of a `bytes` object goes into the exchange slot, and the flag
+/// before the slot says the call must free it. `@jit.dont_look_inside`: the
+/// buffer, the flag and the store are one step for the JIT. False when the
+/// buffer cannot be allocated.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn write_string_as_charp(target: usize, w_bytes: PyObjectRef) -> bool {
+    write_chars_as_charp(target, w_bytes, 0)
+}
+
+/// `rffi.get_nonmovingbuffer_ll_final_null` for the characters from `start`
+/// on, in its copying case: the collector may move the string and there is no
+/// pin.
+pub(super) fn write_chars_as_charp(target: usize, w_bytes: PyObjectRef, start: usize) -> bool {
+    let length = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) }.len() - start;
+    let buf = super::cdataobj::raw_malloc_varsize_char(length + 1);
+    if buf == 0 {
+        return false;
+    }
+    copy_string_to_raw(w_bytes, buf, start, length);
+    raw_write_u8(buf + length, 0);
+    unsafe {
+        super::ctypefunc::set_mustfree_flag(target as *mut u8, super::ctypefunc::MUSTFREE_FREE)
+    };
+    super::cdataobj::raw_write_ptr(target, buf);
+    true
+}
+
 /// `misc.py read_raw_long_data`.
 ///
 /// # Safety

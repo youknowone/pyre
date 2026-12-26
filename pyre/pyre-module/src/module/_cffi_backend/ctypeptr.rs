@@ -688,23 +688,12 @@ pub unsafe fn pointer_convert_argument_from_object(
         if ct.has(ctypeobj::CTypeFlags::ACCEPT_STR)
             && let Some(offset) = super::func::OffsetInBytes::from_obj(w_ob)
         {
-            // `process_str_from_offset_in_bytes` would hand C the string's
-            // own characters. The collector may move the bytes and there is
-            // no non-moving pin, so this is that function's copy arm: the
-            // tail from `offset`, null-terminated, freed after the call.
-            let value = unsafe { pyre_object::bytesobject::w_bytes_data(offset.w_bytes) };
-            let length = value.len() as i64;
-            let start = if offset.offset < 0 || offset.offset > length {
-                length
-            } else {
-                offset.offset
-            };
-            let size = length - start;
-            let buf = cdataobj::raw_alloc(size + 1, false)?;
-            misc::copy_string_to_raw(offset.w_bytes, buf, start as usize, size as usize);
-            misc::raw_write_u8(buf + size as usize, 0);
-            cdataobj::raw_write_ptr(cdata as usize, buf);
-            unsafe { set_mustfree_flag(cdata, MUSTFREE_FREE) };
+            if !process_str_from_offset_in_bytes(cdata as usize, offset.w_bytes, offset.offset) {
+                return Err(PyError::new(
+                    pyre_interpreter::PyErrorKind::MemoryError,
+                    "out of memory",
+                ));
+            }
             return Ok(true);
         }
         if ct.has(ctypeobj::CTypeFlags::ACCEPT_STR)
@@ -724,9 +713,8 @@ pub unsafe fn pointer_convert_argument_from_object(
         unsafe { pointer_convert_from_object(ct, cdata, w_ob)? };
     }
     unsafe { set_mustfree_flag(cdata, result) };
-    // `convert_argument_from_object` answers with the flag itself, and the
-    // caller widens the cleanup window to any non-zero one.
-    Ok(result != MUSTFREE_NOTHING)
+    // `MUSTFREE_FILE` leaves nothing to do after the call.
+    Ok(result == MUSTFREE_FREE)
 }
 
 /// `W_CTypePointer.accept_movable_str`.
@@ -738,23 +726,32 @@ unsafe fn accept_movable_str(
     cdata: *mut u8,
     w_ob: PyObjectRef,
 ) -> Result<bool, PyError> {
-    use super::ctypefunc::{MUSTFREE_FREE, set_mustfree_flag};
-
     let value = unsafe { pyre_object::bytesobject::w_bytes_data(w_ob) };
     if item_of(ct)?.kind == ctypeobj::KIND_PRIM_BOOL {
         must_be_string_of_zero_or_one(value)?;
     }
-    let buf = cdataobj::raw_alloc(value.len() as i64 + 1, false)?;
-    unsafe {
-        // `misc.py write_string_as_charp` is `@jit.dont_look_inside`; the
-        // copy is its opaque half, taken because the collector may move the
-        // bytes and there is no non-moving pin.
-        misc::copy_string_to_raw(w_ob, buf, 0, value.len());
-        (buf as *mut u8).add(value.len()).write(0);
-        cdataobj::raw_write_ptr(cdata as usize, buf);
-        set_mustfree_flag(cdata, MUSTFREE_FREE);
+    if !misc::write_string_as_charp(cdata as usize, w_ob) {
+        return Err(PyError::new(
+            pyre_interpreter::PyErrorKind::MemoryError,
+            "out of memory",
+        ));
     }
     Ok(true)
+}
+
+/// `W_CTypePointer.process_str_from_offset_in_bytes`. Upstream hands C the
+/// string's own characters when they cannot move or can be pinned; there is no
+/// pin here, so the characters from `offset` on are always copied. False when
+/// the buffer cannot be allocated.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub(crate) fn process_str_from_offset_in_bytes(
+    cdata: usize,
+    w_bytes: PyObjectRef,
+    offset: i64,
+) -> bool {
+    let length = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) }.len();
+    let start = usize::try_from(offset).map_or(length, |start| start.min(length));
+    misc::write_chars_as_charp(cdata, w_bytes, start)
 }
 
 /// `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
