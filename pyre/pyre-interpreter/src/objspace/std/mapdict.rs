@@ -5360,7 +5360,9 @@ unsafe fn copy_attr<O: MapdictObject>(
     let mut with = Vec::with_capacity(2 + n_storage);
     with.push(attr_node as PyObjectRef);
     with.push(new_obj._get_mapdict_map() as PyObjectRef);
-    with.extend(new_obj.storage.iter().copied());
+    for i in 0..n_storage {
+        with.push(new_obj.storage[i]);
+    }
     let (obj_ptr, owner_slot, extra, attr_slot) = unsafe { mapdict_pin_source_with(obj, &with) };
     let map_slot = attr_slot + 1;
     let extra_new = Some((map_slot, 1 + n_storage));
