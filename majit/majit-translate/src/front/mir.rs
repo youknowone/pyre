@@ -14282,6 +14282,11 @@ fn lower_unstructured_body(
                 )
                 .map_err(LowerError::Unsupported)?;
                 tail_forwarded_returns = outcome.tail_forwards;
+                if result_exc_callee && outcome.rewrapped > 0 {
+                    // A call arm that `catch_and_rewrap` caught now builds its own `Ok` and
+                    // `Err` shells, so a `?` past the join of such arms has only literal ones.
+                    rewire_literal_result_questions(&mut lo.graph, static_addrs.error_carrier);
+                }
             }
         }
         crate::front::result_exc::apply_payload_recasts(&mut lo.graph, &recasts)
