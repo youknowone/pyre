@@ -7481,11 +7481,8 @@ pub fn set_init_from_iterable_impl(
         }
         return Ok(());
     }
-    // RPython's shadowstack transformation keeps `self` live across
-    // `space.listview(w_iterable)`.  `collect_iterable` can execute a long
-    // generator and trigger a major collection, so mirror that generated
-    // root explicitly: the set body relocates, and it must still be marked
-    // live instead of being swept while Rust holds the only reference.
+    // The `listview_*` probes below collect, so the set and the iterable are
+    // read back from their slots after each one.
     let _roots = pyre_object::gc_roots::push_roots();
     let set_slot = pyre_object::gc_roots::pin_roots(&[w_set, w_iterable]);
     let iterable_slot = set_slot + 1;
@@ -7493,7 +7490,7 @@ pub fn set_init_from_iterable_impl(
     // then `listview_int`. An empty view installs that strategy.
     // `_pick_correct_strategy_unroll` stays off this path: `jit.isconstant`
     // is false outside a trace, so a miss falls through to
-    // `_update_from_iterable` (`crate::objspace::std::setobject::_update_from_iterable`).
+    // `_update_from_iterable`.
     if unsafe {
         pyre_object::w_set_init_from_listview(
             pyre_object::gc_roots::shadow_stack_get(set_slot),
@@ -7536,7 +7533,42 @@ pub fn set_init_from_iterable_impl(
         }
         return Ok(());
     }
-    // Python 3.14 `set_update_dict_lock_held`: an exact dict is walked
+    update_from_iterable(
+        pyre_object::gc_roots::shadow_stack_get(set_slot),
+        pyre_object::gc_roots::shadow_stack_get(iterable_slot),
+        wrap_hash_error,
+    )
+}
+
+/// `space.iter(w_iterable)`, rooted in the caller's scope; the result is the
+/// iterator's slot. A dict-view iterator is an off-GC carrier, so its dict is
+/// rooted next to it, as `collect_iterator` does.
+fn pin_iterator_of(w_iterable: PyObjectRef) -> Result<usize, crate::PyError> {
+    let w_iter = crate::baseobjspace::iter(w_iterable)?;
+    let iter_slot = pyre_object::gc_roots::pin_roots(&[w_iter]);
+    let w_iter = pyre_object::gc_roots::shadow_stack_get(iter_slot);
+    if unsafe { pyre_object::dictmultiobject::is_dict_view_iterator(w_iter) } {
+        let w_dict = unsafe { pyre_object::dictmultiobject::w_dict_view_iterator_get_dict(w_iter) };
+        let _ = pyre_object::gc_roots::pin_root(w_dict);
+    }
+    Ok(iter_slot)
+}
+
+/// Add the elements of `w_iterable` to `w_set`: an exact dict's keys go in
+/// with the hashes it stores, any other iterable is walked by
+/// `setobject.py _update_from_iterable`.
+///
+/// `wrap_hash_error` is false for the set `W_SetObject._newobj` builds for an
+/// intersection operand, whose `unhashable type` error stays unwrapped.
+fn update_from_iterable(
+    w_set: PyObjectRef,
+    w_iterable: PyObjectRef,
+    wrap_hash_error: bool,
+) -> Result<(), crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let set_slot = pyre_object::gc_roots::pin_roots(&[w_set, w_iterable]);
+    let iterable_slot = set_slot + 1;
+    // `set_update_dict_lock_held`: an exact dict is walked
     // through its key table and each cached hash is handed directly to the
     // set.  This is observable when a key's `__hash__` has side effects, and
     // it is the cached-hash shape of PyPy's
@@ -7603,6 +7635,20 @@ pub fn set_init_from_iterable_impl(
         pyre_object::gc_roots::shadow_stack_get(iterable_slot),
         wrap_hash_error,
     )
+}
+
+/// One operand of `setobject.py W_SetObject._descr_update`: a set operand's
+/// storage merges in as it stands, any other iterable is added element by
+/// element.
+pub(crate) fn set_update_from_operand(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<(), crate::PyError> {
+    if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
+        return unsafe { pyre_object::w_set_update_from_set(w_set, w_other) }
+            .map_err(crate::baseobjspace::map_set_update_error);
+    }
+    update_from_iterable(w_set, w_other, true)
 }
 
 /// `set.__init__(self, [iterable])` — PyPy: setobject.py W_SetObject.descr_init.
@@ -33330,11 +33376,9 @@ pub fn set_method_union(
     if args.is_empty() {
         return Ok(pyre_object::w_set_new());
     }
-    // `collect_iterable` runs a user `__iter__`/`__next__` and
-    // `builtin_set_add_items` a user `__hash__`/`__eq__`, so the set being
-    // built stays live across every operand — with two non-set operands it
-    // crosses two full drains. `set_init_from_iterable_impl` pins for the same
-    // reason: the set body relocates, and it still has to be marked live
+    // `update_from_iterable` runs a user `__iter__`/`__next__` and a user
+    // `__hash__`/`__eq__`, so the set being built stays live across every
+    // operand: the set body relocates, and it still has to be marked live
     // instead of swept while Rust holds the only reference.
     // The operands go on in one phase for a second reason: `args` is the stack
     // copy the gateway built, and a minor rewrites the shadow slots rather
@@ -33349,26 +33393,10 @@ pub fn set_method_union(
     let result_slot = pyre_object::gc_roots::publish_roots(&[result]);
     pyre_object::gc_roots::normalize_roots(operand_base, args.len() + 1);
     for index in 1..args.len() {
-        let operand_slot = operand_base + index;
-        if unsafe {
-            pyre_object::is_set_or_frozenset(pyre_object::gc_roots::shadow_stack_get(operand_slot))
-        } {
-            unsafe {
-                pyre_object::w_set_update_from_set(
-                    pyre_object::gc_roots::shadow_stack_get(result_slot),
-                    pyre_object::gc_roots::shadow_stack_get(operand_slot),
-                )
-            }
-            .map_err(crate::baseobjspace::map_set_update_error)?;
-        } else {
-            let other_items = crate::builtins::collect_iterable(
-                pyre_object::gc_roots::shadow_stack_get(operand_slot),
-            )?;
-            crate::builtins::builtin_set_add_items(
-                pyre_object::gc_roots::shadow_stack_get(result_slot),
-                &other_items,
-            )?;
-        }
+        set_update_from_operand(
+            pyre_object::gc_roots::shadow_stack_get(result_slot),
+            pyre_object::gc_roots::shadow_stack_get(operand_base + index),
+        )?;
     }
     Ok(pyre_object::gc_roots::shadow_stack_get(result_slot))
 }
@@ -34011,24 +34039,10 @@ fn set_method_update(
     // as it stands; only another iterable is walked and hashed element by
     // element.
     for index in 0..args.len() - 1 {
-        let operand_slot = operand_base + index;
-        if unsafe {
-            pyre_object::is_set_or_frozenset(pyre_object::gc_roots::shadow_stack_get(operand_slot))
-        } {
-            unsafe {
-                pyre_object::w_set_update_from_set(
-                    pyre_object::gc_roots::shadow_stack_get(set_slot),
-                    pyre_object::gc_roots::shadow_stack_get(operand_slot),
-                )
-            }
-            .map_err(crate::baseobjspace::map_set_update_error)?;
-        } else {
-            crate::objspace::std::setobject::_update_from_iterable(
-                pyre_object::gc_roots::shadow_stack_get(set_slot),
-                pyre_object::gc_roots::shadow_stack_get(operand_slot),
-                true,
-            )?;
-        }
+        set_update_from_operand(
+            pyre_object::gc_roots::shadow_stack_get(set_slot),
+            pyre_object::gc_roots::shadow_stack_get(operand_base + index),
+        )?;
     }
     Ok(pyre_object::w_none())
 }
