@@ -39,7 +39,8 @@ where
         table[jitcode::insns::BC_SETFIELD_GC_F as usize] = Self::opimpl_setfield_gc_i;
         table[jitcode::insns::BC_SETFIELD_RAW_I as usize] = Self::opimpl_setfield_raw_i;
         table[jitcode::insns::BC_SETFIELD_RAW_F as usize] = Self::opimpl_setfield_raw_i;
-        table[jitcode::insns::BC_RAW_STORE_I as usize] = Self::opimpl_raw_store_i;
+        table[jitcode::insns::BC_RAW_STORE_I as usize] = Self::_opimpl_raw_store;
+        table[jitcode::insns::BC_RAW_STORE_F as usize] = Self::_opimpl_raw_store;
         table[jitcode::insns::BC_RAW_LOAD_I as usize] = Self::opimpl_raw_load_i;
         table[jitcode::insns::BC_RAW_LOAD_F as usize] = Self::opimpl_raw_load_f;
         table[jitcode::insns::BC_GC_LOAD_INDEXED_I as usize] = Self::opimpl_gc_load_indexed_i;
@@ -877,6 +878,17 @@ where
         } else {
             self.read_int_reg(ctx, value_reg)
         };
+        if struct_ptr != 0 {
+            let addr = (struct_ptr as usize).wrapping_add(offset);
+            unsafe {
+                match field_size {
+                    1 => core::ptr::write_unaligned(addr as *mut u8, concrete as u8),
+                    2 => core::ptr::write_unaligned(addr as *mut u16, concrete as u16),
+                    4 => core::ptr::write_unaligned(addr as *mut u32, concrete as u32),
+                    _ => core::ptr::write_unaligned(addr as *mut i64, concrete),
+                }
+            }
+        }
         ctx.heapcache_invalidate_caches_varargs(
             OpCode::SetfieldRaw,
             None,
@@ -891,42 +903,30 @@ where
             &[struct_opref, value_opref],
             fielddescr,
         );
-        if struct_ptr != 0 {
-            let addr = (struct_ptr as usize).wrapping_add(offset);
-            unsafe {
-                match field_size {
-                    1 => core::ptr::write_unaligned(addr as *mut u8, concrete as u8),
-                    2 => core::ptr::write_unaligned(addr as *mut u16, concrete as u16),
-                    4 => core::ptr::write_unaligned(addr as *mut u32, concrete as u32),
-                    _ => core::ptr::write_unaligned(addr as *mut i64, concrete),
-                }
-            }
-        }
         TraceAction::Continue
     }
 
     #[inline(never)]
     #[allow(unused_variables)]
-    fn opimpl_raw_store_i(
+    fn _opimpl_raw_store(
         &mut self,
         ctx: &mut TraceCtx,
         sym: &mut S,
         _runtime: &R,
         bytecode: u8,
     ) -> TraceAction {
-        // blackhole.py bhimpl_raw_store_i: store an int
-        // into raw native memory at `base + ea` (byte offset).
+        // pyjitpl.py `_opimpl_raw_store`, bound as `opimpl_raw_store_i` and
+        // `opimpl_raw_store_f`: store an int or a float into raw native
+        // memory at `base + ea` (byte offset).
         // jtransform.py rewrite_op_raw_store lowers a
         // `raw_storage_setitem` to this op with an
-        // `arraydescrof(rffi.CArray(T))` descr. Record RawStore and
-        // perform the concrete store through the live raw address
-        // while tracing (metainterp executes as it records — the
-        // store side effect is the actual write for this iteration,
-        // mirroring BC_GETARRAYITEM_GC_I's concrete read).
+        // `arraydescrof(rffi.CArray(T))` descr. As in
+        // `execute_and_record`, the store runs first, through the live
+        // raw address, and `_record_helper` then records RawStore.
         //
-        // Encoding (`assembler.rs raw_store_i`):
-        //   [BC_RAW_STORE_I][base_reg u8][ea_reg u8][value_reg u8]
-        //   [descr_idx u16]
+        // Encoding (`raw_store_i/iiid`, `raw_store_f/iifd`):
+        //   [opcode][base_reg u8][ea_reg u8][value_reg u8][descr_idx u16]
+        // The value register is in the bank the opcode names.
         let (base_reg, ea_reg, value_reg, descr_idx) = {
             let frame = self.frames.current_mut();
             let base_reg = frame.next_reg() as usize;
@@ -944,11 +944,36 @@ where
         };
         let (base_opref, base_addr) = self.read_int_reg(ctx, base_reg);
         let (ea_opref, ea_value) = self.read_int_reg(ctx, ea_reg);
-        let (value_opref, value) = self.read_int_reg(ctx, value_reg);
-        // pyjitpl.py `_record_helper` invalidates the
-        // heapcache before recording a side-effecting op so a later
-        // `raw_load` at the same `(base, ea)` re-reads instead of
-        // folding a stale cached value.
+        // A float register holds the f64's bits, so the store below writes
+        // either kind as an integer of the item's size.
+        let (value_opref, value) = if bytecode == jitcode::insns::BC_RAW_STORE_F {
+            self.read_float_reg(ctx, value_reg)
+        } else {
+            self.read_int_reg(ctx, value_reg)
+        };
+        // Concrete eval: descriptor-sized store at `base + ea`
+        // (`ea` is already a byte offset — `emit_dynamic_offset_addr`
+        // in the backend adds it to `base` unscaled).
+        //
+        // SAFETY: the kernel clamps `ea` to an in-bounds byte offset
+        // (0 when the access would trap), so `base_addr + ea_value`
+        // is within the outer interpreter's linear-memory allocation.
+        let item_addr = (base_addr as usize).wrapping_add(ea_value as usize);
+        assert!(
+            bytecode != jitcode::insns::BC_RAW_STORE_F || itemsize == 8,
+            "raw_store_f: unsupported itemsize {itemsize}"
+        );
+        unsafe {
+            match itemsize {
+                1 => core::ptr::write_unaligned(item_addr as *mut u8, value as u8),
+                2 => core::ptr::write_unaligned(item_addr as *mut u16, value as u16),
+                4 => core::ptr::write_unaligned(item_addr as *mut u32, value as u32),
+                8 => core::ptr::write_unaligned(item_addr as *mut i64, value),
+                other => {
+                    panic!("raw_store: unsupported itemsize {}", other)
+                }
+            }
+        }
         ctx.heapcache_invalidate_caches_varargs(
             OpCode::RawStore,
             None,
@@ -963,25 +988,6 @@ where
             &[base_opref, ea_opref, value_opref],
             descr,
         );
-        // Concrete eval: descriptor-sized store at `base + ea`
-        // (`ea` is already a byte offset — `emit_dynamic_offset_addr`
-        // in the backend adds it to `base` unscaled).
-        //
-        // SAFETY: the kernel clamps `ea` to an in-bounds byte offset
-        // (0 when the access would trap), so `base_addr + ea_value`
-        // is within the outer interpreter's linear-memory allocation.
-        let item_addr = (base_addr as usize).wrapping_add(ea_value as usize);
-        unsafe {
-            match itemsize {
-                1 => core::ptr::write_unaligned(item_addr as *mut u8, value as u8),
-                2 => core::ptr::write_unaligned(item_addr as *mut u16, value as u16),
-                4 => core::ptr::write_unaligned(item_addr as *mut u32, value as u32),
-                8 => core::ptr::write_unaligned(item_addr as *mut i64, value),
-                other => {
-                    panic!("BC_RAW_STORE_I: unsupported itemsize {}", other)
-                }
-            }
-        }
         TraceAction::Continue
     }
 
@@ -2963,6 +2969,18 @@ where
         } else {
             self.read_int_reg(ctx, value_reg)
         };
+        let item_addr = (array_addr as usize)
+            .wrapping_add(base_size)
+            .wrapping_add((index_value as usize).wrapping_mul(itemsize));
+        unsafe {
+            match itemsize {
+                1 => core::ptr::write_unaligned(item_addr as *mut u8, value_concrete as u8),
+                2 => core::ptr::write_unaligned(item_addr as *mut u16, value_concrete as u16),
+                4 => core::ptr::write_unaligned(item_addr as *mut u32, value_concrete as u32),
+                8 => core::ptr::write_unaligned(item_addr as *mut i64, value_concrete),
+                other => panic!("setarrayitem_raw: unsupported itemsize {other}"),
+            }
+        }
         ctx.heapcache_invalidate_caches_varargs(
             OpCode::SetarrayitemRaw,
             None,
@@ -2977,18 +2995,6 @@ where
             &[array_opref, index_opref, value_opref],
             descr,
         );
-        let item_addr = (array_addr as usize)
-            .wrapping_add(base_size)
-            .wrapping_add((index_value as usize).wrapping_mul(itemsize));
-        unsafe {
-            match itemsize {
-                1 => core::ptr::write_unaligned(item_addr as *mut u8, value_concrete as u8),
-                2 => core::ptr::write_unaligned(item_addr as *mut u16, value_concrete as u16),
-                4 => core::ptr::write_unaligned(item_addr as *mut u32, value_concrete as u32),
-                8 => core::ptr::write_unaligned(item_addr as *mut i64, value_concrete),
-                other => panic!("setarrayitem_raw: unsupported itemsize {other}"),
-            }
-        }
         TraceAction::Continue
     }
 
