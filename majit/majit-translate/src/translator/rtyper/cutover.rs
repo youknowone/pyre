@@ -1456,9 +1456,12 @@ fn collect_rtyped_direct_calls(
     let mut direct_calls = RtypedDirectCalls::new();
     let flow = flow.borrow();
     for op in legacy.blocks.iter().flat_map(|block| &block.operations) {
-        let (OpKind::IndirectCall { .. }, Some(result)) = (&op.kind, &op.result) else {
+        if !matches!(op.kind, OpKind::IndirectCall { .. }) {
             continue;
-        };
+        }
+        // `flowspace/model.py` `SpaceOperation.result` is always a Variable;
+        // `lower_call` binds one for a call whose value is unused or Void.
+        let result = op.result.as_ref().expect("an IndirectCall has a result");
         let typed_call = value_to_var
             .get(result)
             .into_iter()
