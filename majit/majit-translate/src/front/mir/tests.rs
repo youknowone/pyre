@@ -1252,7 +1252,7 @@ fn classed_gc_ptr_as_gcref_emits_cast_instance_to_gcref() {
 /// `*mut (Vec<T>, Vec<T>) as *mut GCREFOpaque` is a raw pointer to GCREF
 /// (`rffi.py` `cast` / `lltype.py` `force_cast`). The tuple pointee is not
 /// `GcType`; `cast_opaque_ptr` / `annlowlevel.py` `cast_instance_to_gcref`
-/// take a GC pointer only. `KwargsDictStorage` is that tuple alias.
+/// take a GC pointer only.
 #[test]
 fn tuple_storage_ptr_as_gcref_emits_rffi_cast() {
     let span = fixture_span();
@@ -44013,7 +44013,7 @@ fn kwargs_storage_unerase_emits_cast_instance() {
         roots
             .iter()
             .any(|root| majit_ir::descr::is_shaped_tuple_name(root)),
-        "kwargs_storage unerase must emit Tuple<Vec,Vec> marker; roots={roots:?}"
+        "kwargs_storage unerase must emit the tuple marker; roots={roots:?}"
     );
 }
 
