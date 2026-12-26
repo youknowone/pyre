@@ -109,7 +109,14 @@ try:
     assert isinstance(guards[0].hash, int), guards[0].hash
     assert isinstance(guards[0].name, str) and guards[0].name.startswith("guard_"), guards[0].name
     assert isinstance(guards[0].offset, int), guards[0].offset
+    assert any(op.offset > 0 for op in li.operations if op.name != "debug_merge_point"), (
+        f"expected non-zero op offsets on dynasm, got {[op.offset for op in li.operations]!r}"
+    )
     assert isinstance(repr(li.operations[0]), str), repr(li.operations[0])
+    assert any(repr(op).startswith("debug_merge_point(") for op in dmps) or not dmps, dmps
+    guard_repr = repr(guards[0])
+    assert guard_repr.startswith("guard_"), guard_repr
+    assert "descr=" in guard_repr and guard_repr.index("descr=") < guard_repr.index(")"), guard_repr
     try:
         _ = li.bridge_no
         assert False, "expected TypeError for loop bridge_no"
@@ -156,6 +163,21 @@ try:
     h1(40)
     h2(40)
     assert len(calls) >= 2, f"expected hook to stay armed after error, got {calls!r}"
+
+    # Hook that clears itself and raises still writes unraisable cleanly.
+    self_clear = []
+    def clearing_hook(info):
+        self_clear.append(info.type)
+        pypyjit.set_compile_hook(None)
+        raise RuntimeError("boom after self-clear")
+    pypyjit.set_compile_hook(clearing_hook)
+    def h3(n):
+        s = 0
+        for i in range(n):
+            s += i + 3
+        return s
+    h3(40)
+    assert len(self_clear) == 1, f"expected single call after self-clear, got {self_clear!r}"
 finally:
     pypyjit.set_compile_hook(None)
     pypyjit.set_param("default")

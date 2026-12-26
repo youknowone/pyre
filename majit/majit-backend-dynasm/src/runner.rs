@@ -3724,6 +3724,7 @@ impl Backend for DynasmBackend {
         // `assembler.py materialize_loop` appends the loop's blocks to
         // `get_asmmemmgr_blocks(looptoken)`: the `CompiledLoopToken` owns the
         // code, and with it the in-code gcref table its tracer names.
+        let ops_offset = compiled.ops_offset.clone();
         let compiled = Arc::new(compiled);
         token.set_compiled(Box::new(Arc::downgrade(&compiled)));
         token
@@ -3735,6 +3736,7 @@ impl Backend for DynasmBackend {
         Ok(AsmInfo {
             code_addr,
             code_size,
+            ops_offset,
         })
     }
 
@@ -4094,6 +4096,7 @@ impl Backend for DynasmBackend {
             });
         }
 
+        let ops_offset = compiled.ops_offset.clone();
         let clt = original_token.compiled_loop_token_expect();
         clt.asmmemmgr_blocks.lock().push(Box::new(compiled));
 
@@ -4121,6 +4124,7 @@ impl Backend for DynasmBackend {
         Ok(AsmInfo {
             code_addr: bridge_addr,
             code_size,
+            ops_offset,
         })
     }
 
