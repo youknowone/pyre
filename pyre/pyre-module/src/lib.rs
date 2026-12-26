@@ -931,6 +931,16 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
                 misc::copy_string_to_raw as *const (),
             ),
             (
+                "pyre_interpreter::module::_cffi_backend::misc::write_string_as_charp",
+                "pyre_module::module::_cffi_backend::misc::write_string_as_charp",
+                misc::write_string_as_charp as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                "pyre_module::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                ctypeptr::process_str_from_offset_in_bytes as *const (),
+            ),
+            (
                 "pyre_interpreter::module::_cffi_backend::misc::write_raw_longdouble_data",
                 "pyre_module::module::_cffi_backend::misc::write_raw_longdouble_data",
                 misc::write_raw_longdouble_data as *const (),
@@ -1015,6 +1025,18 @@ mod tests {
                 "pyre_module::module::_cffi_backend::misc::copy_string_to_raw",
                 "pyre_interpreter::module::_cffi_backend::misc::copy_string_to_raw",
                 crate::module::_cffi_backend::misc::copy_string_to_raw as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::misc::write_string_as_charp",
+                "pyre_interpreter::module::_cffi_backend::misc::write_string_as_charp",
+                crate::module::_cffi_backend::misc::write_string_as_charp as *const () as usize
+                    as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                crate::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes
+                    as *const () as usize as i64,
             ),
             (
                 "pyre_module::module::_cffi_backend::misc::write_raw_longdouble_data",
