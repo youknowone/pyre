@@ -1549,6 +1549,7 @@ pub(in crate::front::mir) fn compute_mir_liveness(
     extra_live: &[Vec<usize>],
     glue_call_drops: &bit_set::BitSet,
     cell_locals: &bit_set::BitSet,
+    gc_cell_locals: &bit_set::BitSet,
 ) -> Vec<LocalSet> {
     let n_blocks = body.body().len();
     let n_locals = body.locals.locals.len();
@@ -1587,13 +1588,13 @@ pub(in crate::front::mir) fn compute_mir_liveness(
                 }
                 StmtKind::StorageLive(local) => {
                     let local = *local as usize;
-                    if cell_locals.contains(local) {
+                    if cell_locals.contains(local) && !gc_cell_locals.contains(local) {
                         mark_local_def(local, &mut defs[bb_idx], n_locals);
                     }
                 }
                 StmtKind::StorageDead(local) => {
                     let local = *local as usize;
-                    if cell_locals.contains(local) {
+                    if cell_locals.contains(local) && !gc_cell_locals.contains(local) {
                         mark_local_use(local, &mut uses[bb_idx], &defs[bb_idx], n_locals);
                     }
                 }
@@ -1715,7 +1716,12 @@ pub(in crate::front::mir) fn push_successor(
     }
 }
 
-fn mark_call_uses(call: &CallPayload, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_call_uses(
+    call: &CallPayload,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     if let CallFunc::Dynamic(op, _) = &call.func {
         mark_operand_use(op, uses, defs, n_locals);
     }
@@ -1724,7 +1730,12 @@ fn mark_call_uses(call: &CallPayload, uses: &mut LocalSet, defs: &LocalSet, n_lo
     }
 }
 
-fn mark_rvalue_uses(rvalue: &Rvalue, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_rvalue_uses(
+    rvalue: &Rvalue,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     match rvalue {
         Rvalue::Use(op, _)
         | Rvalue::UnaryOp(_, op)
@@ -1748,14 +1759,24 @@ fn mark_rvalue_uses(rvalue: &Rvalue, uses: &mut LocalSet, defs: &LocalSet, n_loc
     }
 }
 
-fn mark_operand_use(op: &Operand, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_operand_use(
+    op: &Operand,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     match op {
         Operand::Copy(place) | Operand::Move(place) => mark_place_use(place, uses, defs, n_locals),
         Operand::Const(_) => {}
     }
 }
 
-fn mark_place_use(place: &Place, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_place_use(
+    place: &Place,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     match &place.kind {
         PlaceKind::Local(i) => mark_local_use(*i as usize, uses, defs, n_locals),
         PlaceKind::Projection(inner, elem) => {

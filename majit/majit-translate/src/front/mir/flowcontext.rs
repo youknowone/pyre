@@ -531,7 +531,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
     pub(in crate::front::mir) cell_locals: bit_set::BitSet,
-    pub(in crate::front::mir) cell_descr: Vec<Option<(ValueType, usize, bool)>>,
+    pub(in crate::front::mir) cell_descr: Vec<Option<CellDescr>>,
     pub(in crate::front::mir) cell_has_storage_live: bit_set::BitSet,
     /// Residual `&T` of a parameter or field: extra Char-varsize slots
     /// freed at every modeled function exit (`ScopedAlloc` of caller
@@ -2542,7 +2542,7 @@ impl<'a> Lowering<'a> {
         let lowered = lowered_reachable_mask(llbc, body);
         let block_id = MirBlockMap::from_lowered(&mut graph, &lowered);
         let oopspec_fns = OopspecFns::new(oopspec_fn_paths(llbc), program_oopspec);
-        let cell_plan = collect_cell_scalar_locals(
+        let mut cell_plan = collect_cell_scalar_locals(
             llbc,
             gc_struct_ids,
             body,
@@ -2563,6 +2563,27 @@ impl<'a> Lowering<'a> {
             &cell_plan.locals,
             struct_fields,
         );
+        for (local, root) in
+            compute_gc_cell_locals(llbc, body, &gc_mut_ref_locals, &gc_mut_ref_params, |ty| {
+                mut_ref_cell_root_of(
+                    ty,
+                    llbc,
+                    tombstoned_leaves,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                )
+            })
+        {
+            if cell_plan.locals.contains(local) {
+                continue;
+            }
+            if local >= cell_plan.descr.len() {
+                cell_plan.descr.resize(local + 1, None);
+            }
+            cell_plan.locals.insert(local);
+            cell_plan.descr[local] = Some(CellDescr::GcRef { root });
+        }
         let function_scope_start = n_slots;
         n_slots += function_scope_plan.len();
         local_var.resize(n_slots, None);
@@ -2676,12 +2697,27 @@ impl<'a> Lowering<'a> {
         // flow into the switch that targets them. Only the lowered closure
         // keeps a row; filtering before the extensions below keeps the
         // dropped rows from growing to `n_slots` bits.
-        let mut block_live_in: Vec<(usize, LocalSet)> =
-            compute_mir_liveness(llbc, body, &extra_live, &glue_call_drops, &cell_plan.locals)
-                .into_iter()
-                .enumerate()
-                .filter(|(mir_bb, _)| lowered.get(*mir_bb).copied().unwrap_or(false))
-                .collect();
+        let mut gc_cell_locals = bit_set::BitSet::new();
+        for local in cell_plan.locals.iter() {
+            if matches!(
+                cell_plan.descr.get(local).and_then(Option::as_ref),
+                Some(CellDescr::GcRef { .. })
+            ) {
+                gc_cell_locals.insert(local);
+            }
+        }
+        let mut block_live_in: Vec<(usize, LocalSet)> = compute_mir_liveness(
+            llbc,
+            body,
+            &extra_live,
+            &glue_call_drops,
+            &cell_plan.locals,
+            &gc_cell_locals,
+        )
+        .into_iter()
+        .enumerate()
+        .filter(|(mir_bb, _)| lowered.get(*mir_bb).copied().unwrap_or(false))
+        .collect();
         // Seed live-in ordinary parameters with empty tuple provenance
         // (`SomeTuple.union`): an unused parameter whose entry value is
         // unconditionally overwritten before any read stays `None` so replacing
@@ -2865,29 +2901,50 @@ impl<'a> Lowering<'a> {
             ) {
                 continue;
             }
-            if cell_plan.has_storage_live.contains(local) {
-                continue;
-            }
-            let Some((item_ty, itemsize, is_item_signed)) =
-                cell_plan.descr.get(local).and_then(|d| d.as_ref()).cloned()
-            else {
-                continue;
-            };
-            let start = graph.startblock;
-            let incoming = local_var[local].as_ref().and_then(|value| value.one().ok());
-            let ptr = emit_raw_cell_malloc(&mut graph, start, itemsize);
-            if let Some(incoming) = incoming {
-                emit_raw_cell_store(
-                    &mut graph,
-                    start,
-                    ptr.clone(),
-                    incoming,
+            match cell_plan.descr.get(local).and_then(|d| d.as_ref()).cloned() {
+                Some(CellDescr::GcRef { root }) => {
+                    let start = graph.startblock;
+                    let incoming = local_var[local].as_ref().and_then(|value| value.one().ok());
+                    let cell = emit_mut_ref_cell_ctor(&mut graph, start, &root);
+                    if local >= 1 && local <= arg_count {
+                        if let Some(incoming) = incoming {
+                            emit_mut_ref_cell_store(
+                                &mut graph,
+                                start,
+                                cell.clone(),
+                                &root,
+                                incoming,
+                            );
+                        }
+                    }
+                    local_var[local] = Some(LocalValue::One(cell));
+                }
+                Some(CellDescr::Raw {
                     item_ty,
                     itemsize,
                     is_item_signed,
-                );
+                }) => {
+                    if cell_plan.has_storage_live.contains(local) {
+                        continue;
+                    }
+                    let start = graph.startblock;
+                    let incoming = local_var[local].as_ref().and_then(|value| value.one().ok());
+                    let ptr = emit_raw_cell_malloc(&mut graph, start, itemsize);
+                    if let Some(incoming) = incoming {
+                        emit_raw_cell_store(
+                            &mut graph,
+                            start,
+                            ptr.clone(),
+                            incoming,
+                            item_ty,
+                            itemsize,
+                            is_item_signed,
+                        );
+                    }
+                    local_var[local] = Some(LocalValue::One(ptr));
+                }
+                None => {}
             }
-            local_var[local] = Some(LocalValue::One(ptr));
         }
         let mut function_scope_cells = Vec::with_capacity(function_scope_plan.len());
         for (i, plan) in function_scope_plan.into_iter().enumerate() {
@@ -4911,7 +4968,7 @@ impl<'a> Lowering<'a> {
             // local is `raw_free`'d (`ScopedAlloc.__exit__`).
             StmtKind::StorageLive(local) => {
                 let local = local as usize;
-                if self.is_cell_local(local) && self.cell_has_storage_live.contains(local) {
+                if self.is_raw_cell_local(local) && self.cell_has_storage_live.contains(local) {
                     self.emit_cell_free(mir_bb, local)?;
                     self.emit_cell_malloc_bind(mir_bb, local)?;
                 }
@@ -4919,7 +4976,7 @@ impl<'a> Lowering<'a> {
             }
             StmtKind::StorageDead(local) => {
                 let local = local as usize;
-                if self.is_cell_local(local) {
+                if self.is_raw_cell_local(local) {
                     self.emit_cell_free(mir_bb, local)?;
                 }
                 self.emit_window_owner_keepalive(mir_bb, local);
@@ -5094,10 +5151,14 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn place_is_gc_mut_ref_cell(&self, place: &Place) -> bool {
-        if let PlaceKind::Local(local) = place.kind
-            && self.gc_mut_ref_params.contains(&(local as usize))
-        {
-            return true;
+        if let PlaceKind::Local(local) = place.kind {
+            let local = local as usize;
+            if self.gc_mut_ref_params.contains(&local)
+                || self.gc_mut_ref_cell_root(local).is_some()
+                || self.gc_cell_root(local).is_some()
+            {
+                return true;
+            }
         }
         if let Some(opt_base) = option_some_payload_base(place, self.llbc) {
             let opt_is_cell = match &opt_base.kind {
@@ -6069,6 +6130,11 @@ impl<'a> Lowering<'a> {
         {
             return Ok(!self.reassigned_locals.contains(dest_local)
                 && !self.reassigned_locals.contains(cell));
+        }
+        if let PlaceKind::Local(id) = place.kind
+            && self.gc_cell_root(id as usize).is_some()
+        {
+            return Ok(false);
         }
         Ok(!self.multi_assigned_locals.contains(&dest_local))
     }

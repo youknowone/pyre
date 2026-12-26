@@ -132,6 +132,7 @@ fn liveness_marks_loop_carried_index_local_as_live_in() {
         &[],
         &bit_set::BitSet::new(),
         &no_cells,
+        &bit_set::BitSet::new(),
     );
     assert!(
         live[1].contains(2),
@@ -214,6 +215,7 @@ fn liveness_marks_offset_bytes_local_as_live_in() {
         &[],
         &bit_set::BitSet::new(),
         &no_cells,
+        &bit_set::BitSet::new(),
     );
     assert!(
         live[1].contains(2),
