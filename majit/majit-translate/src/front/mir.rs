@@ -10322,8 +10322,8 @@ pub(in crate::front::mir) fn derive_program_metadata(
                         exact_layout_from_charon(row_fields, &layout, llbc, &[]),
                     );
                 }
-                // `bytecode::CodeObject` is `repr(Rust)` and Charon leaves
-                // its offsets unresolved. A real layout, even an empty
+                // `bytecode::UnverifiedCodeObject` is `repr(Rust)` and Charon
+                // leaves its offsets unresolved. A real layout, even an empty
                 // one from a later extraction, wins; the probe fills only
                 // a missing entry. Host `offset_of` is not applied when
                 // the target word disagrees with this process.

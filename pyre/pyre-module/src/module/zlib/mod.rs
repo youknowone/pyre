@@ -1194,11 +1194,12 @@ pyre_interpreter::py_module! {
             }
             // `zlib_decompress_impl`: `if (bufsize == 0) bufsize = 1;`.
             let bufsize = bufsize.max(1);
+            // `backend::decompress` reports `Memory` only for its output buffer.
             let out = backend::decompress(&data, wbits, bufsize as usize).map_err(|e| {
                 oneshot_init_error(
                     e,
                     "Bad window buffer size",
-                    "Out of memory while decompressing data",
+                    "Unable to allocate output buffer.",
                 )
             })?;
             Ok(bytesobject::w_bytes_from_bytes(&out))
