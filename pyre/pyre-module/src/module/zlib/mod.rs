@@ -1286,6 +1286,26 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     });
 }
 
+/// Host identity of the root cells caching this module's types. A
+/// translated read of the static is this prebuilt address
+/// (`bookkeeper.py` `immutablevalue`), not a nullary Call on its path.
+pub(crate) fn type_cell_addrs() -> [(&'static str, i64); 3] {
+    [
+        (
+            "module::zlib::COMPRESS_RUNTIME_TYPE",
+            &COMPRESS_RUNTIME_TYPE as *const _ as i64,
+        ),
+        (
+            "module::zlib::DECOMPRESS_RUNTIME_TYPE",
+            &DECOMPRESS_RUNTIME_TYPE as *const _ as i64,
+        ),
+        (
+            "module::zlib::ZDECOMPRESS_RUNTIME_TYPE",
+            &ZDECOMPRESS_RUNTIME_TYPE as *const _ as i64,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

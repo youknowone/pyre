@@ -3232,6 +3232,15 @@ pub type RecordDiscardedLevelTraceback = extern "C" fn(i64, i64, i64);
 /// table.  The returned string is static because diagnostics may be emitted
 /// from any tracing thread after the hook is installed.
 pub type SymbolicFnaddrPathResolver = fn(i64) -> Option<&'static str>;
+
+/// Host callback mapping a function address stored in interpreter data to
+/// the address a residual call can branch to.
+///
+/// `getfunctionptr(graph)` is one address upstream: what a table field holds
+/// is what `cpu.bh_call_*` calls. A host whose functions do not take and
+/// return calldescr words publishes a word entry beside each one; this maps
+/// the stored address to it, and returns every other address unchanged.
+pub type CallEntryResolver = fn(i64) -> i64;
 /// Host AssertionError typeptr as `ptr2int(llexception.typeptr)`.
 ///
 /// `pyjitpl.py _create_segmented_trace_and_blackhole` records
@@ -3262,6 +3271,7 @@ pub struct HostHooks {
     pub force_quasi_immutable: Option<crate::quasiimmut::ForceQuasiImmutable>,
     pub get_current_qmut_instance: Option<crate::quasiimmut::GetCurrentQmutInstance>,
     pub symbolic_fnaddr_path_resolver: Option<SymbolicFnaddrPathResolver>,
+    pub call_entry_resolver: Option<CallEntryResolver>,
     pub assertion_error_typeptr: Option<AssertionErrorTypeptr>,
     /// Host builds the `QuasiImmutDescr` a portal `QUASIIMMUT_FIELD` records.
     /// `None` skips the op: the following getfield stays a real load.
@@ -3287,6 +3297,9 @@ static STACK_ALMOST_FULL_INSTALLED: AtomicBool = AtomicBool::new(false);
 static CRITICALCODE_START: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static CRITICALCODE_STOP: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
+/// The blackhole reads this on every indirect residual call.
+static CALL_ENTRY_RESOLVER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
 static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(HostHooks {
     stack_almost_full: None,
     criticalcode_start: None,
@@ -3297,6 +3310,7 @@ static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(Host
     force_quasi_immutable: None,
     get_current_qmut_instance: None,
     symbolic_fnaddr_path_resolver: None,
+    call_entry_resolver: None,
     assertion_error_typeptr: None,
     make_quasi_immut_descr: None,
     jitcode_pc_raise_keeps_existing_traceback: None,
@@ -3326,7 +3340,27 @@ pub fn publish_host_hooks(hooks: HostHooks) {
             .map_or(std::ptr::null_mut(), |f| f as *mut ()),
         Ordering::Release,
     );
+    CALL_ENTRY_RESOLVER.store(
+        hooks
+            .call_entry_resolver
+            .map_or(std::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::Release,
+    );
     *installed = hooks;
+}
+
+/// The address a residual call to `fnaddr` branches to. See
+/// [`CallEntryResolver`].
+#[inline]
+pub(crate) fn call_entry_address(fnaddr: i64) -> i64 {
+    let p = CALL_ENTRY_RESOLVER.load(Ordering::Acquire);
+    if p.is_null() {
+        return fnaddr;
+    }
+    // SAFETY: only `publish_host_hooks` stores here, always a
+    // `CallEntryResolver` or null.
+    let resolver = unsafe { std::mem::transmute::<*mut (), CallEntryResolver>(p) };
+    resolver(fnaddr)
 }
 
 /// The published `criticalcode_start` hook, read without the lock.
@@ -3343,6 +3377,22 @@ pub(crate) fn criticalcode_stop_hook() -> Option<fn()> {
     let p = CRITICALCODE_STOP.load(Ordering::Relaxed);
     // SAFETY: only `publish_host_hooks` stores here, always a static `fn()` or null.
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
+}
+
+/// `HOST_HOOKS` is one process-global slot. Run `f` with `hooks` installed and
+/// put the previous table back, one test at a time.
+#[cfg(test)]
+pub(crate) fn with_host_hooks<T>(hooks: HostHooks, f: impl FnOnce() -> T) -> T {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _guard = LOCK.lock();
+    let saved = host_hooks();
+    publish_host_hooks(hooks);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    publish_host_hooks(saved);
+    match result {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {

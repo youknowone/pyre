@@ -23,7 +23,7 @@
 //!
 //! ## What this module provides
 //!
-//! `with_all_jitcodes(|reg| …)` → closure access to the per-thread
+//! `with_all_jitcodes(error_carrier, |reg| …)` → closure access to the per-thread
 //! pyre-interpreter JitCode registry keyed by `CallPath`. First call on
 //! a thread performs the full pipeline via `analyze_multiple_pipeline_with_modules`;
 //! subsequent calls are O(1) reads of a `thread_local!` `OnceCell`.
@@ -104,6 +104,7 @@
 //!
 use std::cell::OnceCell;
 
+use crate::ErrorCarrierSpec;
 pub use crate::codewriter::AllJitCodes;
 
 /// This is the pyre-side equivalent of upstream's "reachable graph set"
@@ -159,28 +160,48 @@ thread_local! {
     /// `Variable` graphs whose interior `RefCell` / `Cell` cells are
     /// !Sync — matching RPython's single-thread annotator invariant.
     /// All callers below this layer are single-thread test fixtures.
-    static ALL_JITCODES: OnceCell<AllJitCodes> = const { OnceCell::new() };
+    ///
+    /// The carrier the registry was built with is kept beside it, so a call
+    /// that names another one cannot read this registry.
+    static ALL_JITCODES: OnceCell<(ErrorCarrierSpec<'static>, AllJitCodes)> =
+        const { OnceCell::new() };
 }
 
 /// Access the per-thread pyre-interpreter JitCode registry through a
 /// closure.
 ///
+/// `error_carrier` is the interpreter's fallible-return carrier. The caller
+/// names it because this crate ships none ([`ErrorCarrierSpec`]). Without it
+/// the front lowers no `Result` into exception edges, and an exception-class
+/// `match` keeps its `isinstance` tests.
+///
 /// First call on a given thread performs the full pipeline (see
-/// [`build`]). Subsequent calls are O(1). A panic inside `build`
-/// poisons the cell on that thread and every subsequent caller on the
-/// same thread will panic too — by design, since a malformed handler
-/// graph is a hard parity violation that should surface loudly.
+/// [`build`]). Subsequent calls are O(1) and must name the same carrier.
+/// A panic inside `build` poisons the cell on that thread and every
+/// subsequent caller on the same thread will panic too — by design, since
+/// a malformed handler graph is a hard parity violation that should
+/// surface loudly.
 ///
 /// The closure form (rather than `-> &'static AllJitCodes`) avoids the
 /// `T: Sync` requirement that a process-wide static would impose;
 /// `AllJitCodes` carries `Variable` graphs whose interior-mutability
 /// cells are intentionally !Sync to match RPython's single-thread
 /// annotator invariant.
-pub fn with_all_jitcodes<R>(f: impl FnOnce(&AllJitCodes) -> R) -> R {
-    ALL_JITCODES.with(|cell| f(cell.get_or_init(build)))
+pub fn with_all_jitcodes<R>(
+    error_carrier: ErrorCarrierSpec<'static>,
+    f: impl FnOnce(&AllJitCodes) -> R,
+) -> R {
+    ALL_JITCODES.with(|cell| {
+        let (built_with, registry) = cell.get_or_init(|| (error_carrier, build(error_carrier)));
+        assert_eq!(
+            *built_with, error_carrier,
+            "this thread's registry was built with another error carrier",
+        );
+        f(registry)
+    })
 }
 
-fn build() -> AllJitCodes {
+fn build(error_carrier: ErrorCarrierSpec<'static>) -> AllJitCodes {
     // Full canonical pipeline — the same entry point the
     // `test_analyze_pipeline_runs_canonical_graph_path` integration test
     // exercises. Builds a `SemanticProgram` from the LLBC modules
@@ -287,6 +308,7 @@ fn build() -> AllJitCodes {
                 ("interp_exceptions::EXC_OVERFLOW_ERROR_TYPE", 2),
                 ("interp_exceptions::EXC_ZERO_DIVISION_ERROR_TYPE", 3),
             ],
+            error_carrier,
             ..crate::HostStaticAddrs::default()
         },
     );

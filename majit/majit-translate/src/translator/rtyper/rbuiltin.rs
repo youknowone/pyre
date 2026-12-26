@@ -678,7 +678,9 @@ fn lookup_typer_by_qualname(qualname: &str) -> Option<BuiltinTyperFn> {
         | "majit_gc::gc_alloc_failed_pending"
         | "gc_hook::gc_alloc_failed_pending"
         | "pyre_object::gc_hook::gc_alloc_failed_pending" => Some(rtype_gc_alloc_failed_pending),
-        "Box.into_raw" | "boxed.Box.into_raw" => Some(rtype_box_into_raw),
+        "Box.new" => Some(rtype_box_new),
+        "Box.clone" => Some(rtype_box_clone),
+        "Box.into_raw" | "boxed.Box.into_raw" | "Box.from_raw" => Some(rtype_box_into_raw),
         "is_possibly_shadowing"
         | "pyre_interpreter.importing.is_possibly_shadowing"
         | "pyre_interpreter::importing::is_possibly_shadowing" => Some(rtype_is_possibly_shadowing),
@@ -2534,7 +2536,8 @@ pub(super) fn rtype_add_memory_pressure(
     ))
 }
 
-/// `Box::into_raw(b: Box<T>) -> *mut T`. The annotator already returned
+/// `Box::into_raw(b: Box<T>) -> *mut T` and its inverse `Box::from_raw`.
+/// The annotator already returned
 /// the payload instance (`box_into_raw`); rtype is identity of that
 /// instance (`lltype.malloc` flavor='raw' of a classed T).
 pub fn rtype_box_into_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
@@ -2562,6 +2565,22 @@ pub fn rtype_box_into_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -
 /// matching the cold long-box arm whose `BigInt.from` is likewise
 /// infallible.
 pub fn rtype_malloc_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    rtype_raw_alloc_residual(hop, "malloc_raw")
+}
+
+/// `Box::new(value: T) -> Box<T>`: the raw allocation `malloc_raw` wraps,
+/// under its own external name.
+fn rtype_box_new(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    rtype_raw_alloc_residual(hop, "Box.new")
+}
+
+/// `<Box<T> as Clone>::clone`: a second raw allocation of the payload the
+/// argument points at.
+fn rtype_box_clone(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    rtype_raw_alloc_residual(hop, "Box.clone")
+}
+
+fn rtype_raw_alloc_residual(hop: &HighLevelOp, name: &str) -> RTypeResult {
     use crate::translator::rtyper::lltypesystem::lltype::{
         self, FuncType, functionptr_with_external_name,
     };
@@ -2573,15 +2592,13 @@ pub fn rtype_malloc_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> 
         .first()
         .cloned()
         .flatten()
-        .ok_or_else(|| {
-            TyperError::message("rtype_malloc_raw: argument repr missing".to_string())
-        })?;
+        .ok_or_else(|| TyperError::message(format!("{name}: argument repr missing")))?;
     let arg_lltype = r_arg.lowleveltype().clone();
     let r_result = hop
         .r_result
         .borrow()
         .clone()
-        .ok_or_else(|| TyperError::message("rtype_malloc_raw: r_result missing".to_string()))?;
+        .ok_or_else(|| TyperError::message(format!("{name}: r_result missing")))?;
     let result_lltype = r_result.lowleveltype().clone();
 
     let funcptr = functionptr_with_external_name(
@@ -2589,8 +2606,8 @@ pub fn rtype_malloc_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> 
             args: vec![arg_lltype],
             result: result_lltype,
         },
-        "malloc_raw",
-        Some("malloc_raw".to_string()),
+        name,
+        Some(name.to_string()),
     );
     let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
 
@@ -5651,8 +5668,18 @@ fn scale_copy_count(
 /// `convert_const(None)` on the result repr is `null_instance()`
 /// (`rclass.py` `InstanceRepr.convert_const` None arm). A spelling
 /// constant is consumed at annotation; this typer ignores it.
-fn rtype_ptr_null(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+///
+/// A spelled `Ptr(GcArray)` wrapper annotates `SomePtr`
+/// (`Bookkeeper::gcarray_wrapper_ptr_annotation`), so its result repr is
+/// `PtrRepr` and the value is `nullptr(T)` itself (`rptr.py`), not an
+/// instance's `None`.
+fn rtype_ptr_null(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::annotator::model::SomeValue;
     use crate::flowspace::model::Hlvalue;
+
+    if matches!(&*hop.s_result.borrow(), Some(SomeValue::Ptr(_))) {
+        return rtype_null_raw(hop, kwds_i);
+    }
 
     hop.exception_cannot_occur()?;
     let r_result_borrow = hop.r_result.borrow();
@@ -6484,6 +6511,9 @@ pub(crate) mod tests {
     fn lookup_typer_by_qualname_resolves_box_into_raw() {
         assert!(lookup_typer_by_qualname("Box.into_raw").is_some());
         assert!(lookup_typer_by_qualname("boxed.Box.into_raw").is_some());
+        assert!(lookup_typer_by_qualname("Box.from_raw").is_some());
+        assert!(lookup_typer_by_qualname("Box.new").is_some());
+        assert!(lookup_typer_by_qualname("Box.clone").is_some());
         assert!(lookup_typer_by_qualname("is_possibly_shadowing").is_some());
         assert!(lookup_typer_by_qualname("sys_exc_info_code").is_some());
         assert!(lookup_typer_by_qualname("sys_exc_info_direct_fn").is_some());
@@ -6679,6 +6709,32 @@ pub(crate) mod tests {
             other => panic!("expected Ptr to raw struct, got {other:?}"),
         };
         assert_eq!(gckind, GcKind::Raw);
+    }
+
+    /// `ptr::null_mut::<GcEntries>()` of a `Ptr(GcArray)` annotated
+    /// `SomePtr` is `nullptr(GcArray)`: `PtrRepr` has no `None`.
+    #[test]
+    fn rtype_ptr_null_of_a_gcarray_pointer_is_its_nullptr() {
+        use crate::annotator::model::SomePtr;
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, Ptr, PtrTarget};
+
+        let hop = dummy_hop();
+        let ptr = Ptr {
+            TO: PtrTarget::Array(Array::gc(LowLevelType::Signed)),
+        };
+        let s_result = SomeValue::Ptr(SomePtr::new(ptr.clone()));
+        let repr = hop.rtyper.getrepr(&s_result).expect("getrepr");
+        *hop.s_result.borrow_mut() = Some(s_result);
+        *hop.r_result.borrow_mut() = Some(repr);
+        let out = rtype_ptr_null(&hop, &HashMap::new()).expect("rtype_ptr_null");
+        let Some(Hlvalue::Constant(c)) = out else {
+            panic!("expected a constant, got {out:?}");
+        };
+        let ConstValue::LLPtr(value) = &c.value else {
+            panic!("expected LLPtr, got {:?}", c.value);
+        };
+        assert!(!value.nonzero());
+        assert_eq!(c.concretetype, Some(LowLevelType::Ptr(Box::new(ptr))));
     }
 
     /// `simple_call(get_raw_address_of_string, arg)` hop after

@@ -869,6 +869,7 @@ mod tests {
     #[test]
     fn the_len_tail_applies_check_len_result() {
         let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         let answer = bh_len_tail(pyre_object::w_bool_from(true));
@@ -920,6 +921,7 @@ mod tests {
     #[test]
     fn the_truth_bool_tail_requires_a_bool() {
         let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         assert_eq!(bh_truth_bool_tail(pyre_object::w_bool_from(true)), 1);
@@ -941,6 +943,7 @@ mod tests {
     #[test]
     fn the_format_tail_requires_a_str() {
         let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         let receiver = pyre_object::w_int_new(0);

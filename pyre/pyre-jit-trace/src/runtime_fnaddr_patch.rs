@@ -47,11 +47,40 @@ fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
     rows
 }
 
-/// Mirrors `pyre-module`'s `#[::ctor::ctor] register_on_load`, which
-/// installs `set_optional_module_hooks` before any `jit_trace_fnaddrs` call.
 #[::ctor::ctor(unsafe)]
 fn register_generated_fnaddr_rows_on_load() {
     pyre_interpreter::set_generated_fnaddr_rows(generated_fnaddr_rows);
+}
+
+/// `(path, word-ABI adapter, real fn)` rows `rtyper.py` `getfunctionptr`
+/// would publish. ICT keys both addresses onto the same jitcode
+/// (`pyjitpl.py` `setup_indirectcalltargets` / `bytecode_for_address`).
+pub fn generated_fnaddr_adapter_rows() -> Vec<(&'static str, i64, i64)> {
+    let mut rows = Vec::new();
+    rows.extend(majit_rlib::generated_fnaddr_adapter_rows());
+    rows.extend(pyre_object::generated_fnaddr_adapter_rows());
+    rows.extend(pyre_interpreter::generated_fnaddr_adapter_rows());
+    rows
+}
+
+/// The word-ABI adapter published for the function at `fnaddr`, or `fnaddr`
+/// itself when none was (`majit_metainterp::CallEntryResolver`). Interpreter
+/// tables such as `BuiltinCode.fastfunc_1` store the real function, whose
+/// `Result` return is not a calldescr word.
+pub fn call_entry_address(fnaddr: i64) -> i64 {
+    static TABLE: LazyLock<Vec<(i64, i64)>> = LazyLock::new(|| {
+        let mut entries: Vec<(i64, i64)> = generated_fnaddr_adapter_rows()
+            .into_iter()
+            .map(|(_, adapter, real)| (real, adapter))
+            .collect();
+        entries.sort_by_key(|&(real, _)| real);
+        entries.dedup_by_key(|&mut (real, _)| real);
+        entries
+    });
+    match TABLE.binary_search_by_key(&fnaddr, |&(real, _)| real) {
+        Ok(index) => TABLE[index].1,
+        Err(_) => fnaddr,
+    }
 }
 
 /// Path recorded for a `symbolic_fnaddr_for_path` / `symbolic_fnaddr_for_target`
@@ -1475,6 +1504,31 @@ mod tests {
         unicode_const_bytes,
     };
 
+    /// A stored function pointer resolves to its word-ABI adapter; an
+    /// adapter, or an address nothing was published for, is its own entry.
+    #[test]
+    fn call_entry_address_maps_a_stored_function_to_its_adapter() {
+        let rows = generated_fnaddr_adapter_rows();
+        assert!(
+            rows.iter().any(|&(_, adapter, real)| adapter != real),
+            "no adapter is published"
+        );
+        let mut adapters: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+        for &(_, adapter, real) in &rows {
+            adapters.entry(real).or_default().push(adapter);
+        }
+        for &(path, adapter, real) in &rows {
+            // Functions the linker folded share `real`; any of their adapters
+            // enters the same body.
+            assert!(
+                adapters[&real].contains(&call_entry_address(real)),
+                "{path}"
+            );
+            assert_eq!(call_entry_address(adapter), adapter, "{path}");
+        }
+        assert_eq!(call_entry_address(0), 0);
+    }
+
     fn sentinel(ordinal: i64) -> i64 {
         STR_CONST_SENTINEL_BASE | ordinal
     }
@@ -1581,6 +1635,62 @@ mod tests {
                 .expect("a stored message needs no computation") as usize,
             via_adapter as usize
         );
+    }
+
+    /// `error::PyError::normalize_exception` is a generated adapter whose
+    /// receiver is the same `MutRef<PyError>` cell: it loads the handle,
+    /// materializes `w_type(w_value)`, and writes the forwarded carrier back.
+    #[test]
+    fn pyerror_normalize_adapter_takes_the_mutref_cell() {
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        let (_, addr) = generated_fnaddr_rows()
+            .into_iter()
+            .find(|(path, _)| *path == "error::PyError::normalize_exception")
+            .expect("normalize_exception adapter is generated");
+        let adapter: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
+        let err = pyre_interpreter::PyError::new(
+            pyre_interpreter::PyErrorKind::ZeroDivisionError,
+            "division by zero",
+        );
+        let cell = pyre_object::lltype::malloc_typed(TestMutRef {
+            value: err.as_gc_ref(),
+        });
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let cell = roots.pin_root(cell.cast()) as *mut TestMutRef;
+        let via_adapter = adapter(cell as usize as i64, pyre_object::PY_NULL as usize as i64);
+        let cell = roots.get(slot) as *mut TestMutRef;
+        let exc = via_adapter as usize as pyre_object::PyObjectRef;
+        let exc_slot = roots.pin_roots(&[exc]);
+        let exc = roots.get(exc_slot);
+
+        assert_eq!(pyre_interpreter::type_name_str(exc), "ZeroDivisionError");
+        let args = unsafe { pyre_object::interp_exceptions::w_exception_get_args_storage(exc) };
+        assert_eq!(
+            unsafe { pyre_object::interp_exceptions::rlist_len(args) },
+            1
+        );
+        let msg = unsafe { pyre_object::interp_exceptions::rlist_getitem(args, 0) };
+        assert_eq!(
+            unsafe { pyre_object::unicodeobject::w_str_get_value_opt(msg) },
+            Some("division by zero")
+        );
+        let text =
+            unsafe { pyre_interpreter::display::py_str_wtf8(exc) }.expect("str(ZeroDivisionError)");
+        assert_eq!(text.as_str(), Ok("division by zero"));
+
+        let from_cell = unsafe {
+            <pyre_interpreter::PyError as pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg(
+                (*cell).value as usize as i64,
+            )
+        };
+        assert_eq!(
+            from_cell.kind,
+            pyre_interpreter::PyErrorKind::ZeroDivisionError
+        );
+        assert_eq!(from_cell.exc_object, exc);
     }
 
     /// Build a fresh `Arc<JitCode>` whose body carries `descs` plus a
@@ -3062,8 +3172,8 @@ mod tests {
     /// FnAddr / Vtable reloc slots are left to the fnaddr oracle: a patched
     /// function address can equal some other static's build address, and a
     /// value scan would then replace `getfunctionptr(graph)` with that
-    /// static (`EXC_REFERENCE_ERROR_TYPE` colliding with
-    /// `argument::Arguments::freeze_gc_arrays`).
+    /// static (`EXC_REFERENCE_ERROR_TYPE` colliding with a residual
+    /// `Arguments` helper address).
     fn old_value_based_patch_static_addr_constants(jitcodes: &mut [Arc<JitCode>]) {
         let correspondence = &*STATIC_ADDR_CORRESPONDENCE;
         old_value_based_disarm_unpaired_build_addrs(jitcodes);

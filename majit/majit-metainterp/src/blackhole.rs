@@ -4786,26 +4786,15 @@ mod tests {
         assert!(bh.registers_i.is_empty() || bh.registers_i.iter().all(|&v| v == 0));
     }
 
-    /// Process-global `HOST_HOOKS` is one slot; save and restore it under a
-    /// lock so these tests cannot overwrite each other or a sibling.
-    static FORCE_HOOK_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
-
     fn with_force_hook<T>(
         hook: crate::quasiimmut::ForceQuasiImmutable,
         f: impl FnOnce() -> T,
     ) -> T {
-        let _guard = FORCE_HOOK_TEST_LOCK.lock();
-        let saved = crate::host_hooks();
-        crate::publish_host_hooks(crate::HostHooks {
+        let hooks = crate::HostHooks {
             force_quasi_immutable: Some(hook),
             ..crate::HostHooks::default()
-        });
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        crate::publish_host_hooks(saved);
-        match result {
-            Ok(v) => v,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+        };
+        crate::pyjitpl::with_host_hooks(hooks, f)
     }
 
     fn mutate_field_descr(offset: usize) -> BhDescr {
@@ -5961,13 +5950,13 @@ mod tests {
         }
 
         #[test]
-        fn unresolved_call_sets_abort_permanent_bail() {
+        fn unresolved_call_is_not_an_abort_permanent_bail() {
             let _test_gil = crate::test_gil();
             let mut builder = build_test_bh_builder();
             let mut bh = builder.acquire_interp();
             let err = super::super::reject_unresolved_call(&mut bh, 0);
             assert!(matches!(err, DispatchError::LeaveFrame));
-            assert!(bh.aborted && bh.abort_permanent_bail);
+            assert!(bh.aborted && !bh.abort_permanent_bail && bh.bail_residual.is_some());
         }
 
         #[test]
@@ -12183,12 +12172,23 @@ fn reject_unresolved_call(bh: &mut BlackholeInterpreter, func: i64) -> DispatchE
             .map(str::to_owned)
             .unwrap_or_else(|| format!("fnaddr {func:#x}")),
     );
-    // `convert_and_run_from_pyjitpl` turns every abort into one resume.
-    // Consumers accept that resume only when `abort_permanent_bail` is set
-    // (`bhimpl_abort_permanent` is the other producer of this pair).
+    // The bail is not resumable: it stops inside an instruction. Only
+    // `bhimpl_abort_permanent` sets `abort_permanent_bail`.
     bh.aborted = true;
-    bh.abort_permanent_bail = true;
     DispatchError::LeaveFrame
+}
+
+/// The funcptr operand of a call. A constant operand is already the callee's
+/// entry; a working register holds a word the interpreter stored, which
+/// [`crate::CallEntryResolver`] maps to it.
+fn read_call_target(bh: &BlackholeInterpreter, reg: u8) -> i64 {
+    let reg = reg as usize;
+    let func = bh.registers_i[reg];
+    if reg < bh.jitcode.num_regs_i() {
+        crate::pyjitpl::call_entry_address(func)
+    } else {
+        func
+    }
 }
 
 // residual_call_irf_*
@@ -12221,7 +12221,8 @@ fn handler_residual_call_irf_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12240,7 +12241,8 @@ fn handler_residual_call_irf_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12259,7 +12261,8 @@ fn handler_residual_call_irf_f(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12278,7 +12281,8 @@ fn handler_residual_call_irf_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12297,7 +12301,8 @@ fn handler_residual_call_ir_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12316,7 +12321,8 @@ fn handler_residual_call_ir_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12335,7 +12341,8 @@ fn handler_residual_call_ir_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12353,7 +12360,8 @@ fn handler_residual_call_r_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12372,7 +12380,8 @@ fn handler_residual_call_r_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12391,7 +12400,8 @@ fn handler_residual_call_r_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = read_call_target(bh, code[position]);
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -14944,7 +14954,7 @@ fn handler_conditional_call_ir_v(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let condition = bh.registers_i[code[p] as usize];
-    let func = bh.registers_i[code[p + 1] as usize];
+    let func = read_call_target(bh, code[p + 1]);
     let mut lists = read_ir(bh, code, p + 2);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -14963,7 +14973,7 @@ fn handler_conditional_call_value_ir_i(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let mut value = bh.registers_i[code[p] as usize];
-    let func = bh.registers_i[code[p + 1] as usize];
+    let func = read_call_target(bh, code[p + 1]);
     let mut lists = read_ir(bh, code, p + 2);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -14983,7 +14993,7 @@ fn handler_conditional_call_value_ir_r(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let value = bh.registers_r[code[p] as usize];
-    let func = bh.registers_i[code[p + 1] as usize];
+    let func = read_call_target(bh, code[p + 1]);
     // `bhimpl_conditional_call_value_ir_r` takes `value` as a GCREF
     // argument; `framework.py` `push_roots` keeps it live across
     // `_get_list_of_values`.

@@ -525,6 +525,20 @@ macro_rules! py_module {
         $(, extra_init: |$ns:ident| $body:block)?
         $(,)?
     ) => {
+        // `#[pyre_function]` emits `__fastfunc_*` next to the typed fn.
+        // Nested inside `init` those items are not a path, so
+        // `rtyper.py` `getfunctionptr` cannot name them from
+        // pyre-jit-trace. A `pyre_methods` wrapper in the same module
+        // may already own `__fastfunc_{name}` (`struct.unpack`), so the
+        // hoisted fn takes a unique rust name; `init` still stores it
+        // under `$ifn_name`.
+        $($(
+            ::paste::paste! {
+                #[$crate::pyre_function]
+                fn [<__pyre_inline_ $ifn_name>] ( $($ifn_args)* ) $(-> $ifn_ret)? $ifn_body
+            }
+        )*)?
+
         pub fn init(
             ns: ::pyre_object::PyObjectRef,
         ) -> ::std::result::Result<(), $crate::PyError> {
@@ -603,27 +617,27 @@ macro_rules! py_module {
             // separate `#[pyre_function] fn X` + `"X" / N = X` pair.
             $($(
                 {
-                    #[$crate::pyre_function]
-                    fn $ifn_name ( $($ifn_args)* ) $(-> $ifn_ret)? $ifn_body
                     $crate::__pyre_put_new!(
                         ns_slot,
                         stringify!($ifn_name),
                         $crate::gateway::with_module(
                             $name,
-                            ::paste::paste! { [<$ifn_name _pyre_apply_kwonly_defaults>] }(
-                                $crate::gateway::function_set_null_positional_defaults(
-                                    $crate::gateway::function_set_text_signature(
-                                        $crate::make_module_builtin_function_with_arity_and_maybe_sig(
-                                            stringify!($ifn_name),
-                                            $ifn_name,
-                                            ::paste::paste! { [<$ifn_name _pyre_arity>]() },
-                                            ::paste::paste! { [<$ifn_name _pyre_sig>]() },
+                            ::paste::paste! {
+                                [<__pyre_inline_ $ifn_name _pyre_apply_kwonly_defaults>](
+                                    $crate::gateway::function_set_null_positional_defaults(
+                                        $crate::gateway::function_set_text_signature(
+                                            $crate::make_module_builtin_function_with_arity_and_maybe_sig(
+                                                stringify!($ifn_name),
+                                                [<__pyre_inline_ $ifn_name>],
+                                                [<__pyre_inline_ $ifn_name _pyre_arity>](),
+                                                [<__pyre_inline_ $ifn_name _pyre_sig>](),
+                                            ),
+                                            [<__pyre_inline_ $ifn_name _pyre_text_sig>](),
                                         ),
-                                        ::paste::paste! { [<$ifn_name _pyre_text_sig>]() },
+                                        [<__pyre_inline_ $ifn_name _pyre_ndef>](),
                                     ),
-                                    ::paste::paste! { [<$ifn_name _pyre_ndef>]() },
-                                ),
-                            ),
+                                )
+                            },
                         )
                     );
                 }
@@ -1214,24 +1228,24 @@ pub use gateway::{
     BuiltinCodePassThroughFn1, BuiltinFastFn0, BuiltinFastFn1, BuiltinFastFn2, BuiltinFastFn3,
     BuiltinFastFn4, MethodOwner, Signature, SignatureBuilder, builtin_code_call,
     builtin_code_fastcall_0, builtin_code_fastcall_1, builtin_code_fastcall_2,
-    builtin_code_fastcall_3, builtin_code_fastcall_4, builtin_code_get,
+    builtin_code_fastcall_3, builtin_code_fastcall_4, builtin_code_funcrun_obj, builtin_code_get,
     builtin_code_get_fast_natural_arity, builtin_code_get_signature, builtin_code_name,
-    builtin_code_new, builtin_code_new_passthrough_args1, builtin_code_new_passthrough0,
-    builtin_code_new_passthrough1, builtin_code_new_with_arity, builtin_code_new_with_signature,
+    builtin_code_new, builtin_code_new_passthrough0, builtin_code_new_passthrough1,
+    builtin_code_new_with_arity, builtin_code_new_with_signature,
     builtin_code_no_keyword_arguments, builtin_code_passthrough0, builtin_code_passthrough1,
     function_set_kwonly_default_pair, function_set_kwonly_default_pairs,
     function_set_null_positional_defaults, function_set_positional_defaults, is_builtin_code,
     make_builtin_function, make_builtin_function_as_builtin_passthrough1,
     make_builtin_function_as_builtin_with_fast_arity_and_signature,
     make_builtin_function_as_builtin_with_signature, make_builtin_function_maybe_sig,
-    make_builtin_function_passthrough_args1, make_builtin_function_passthrough0,
-    make_builtin_function_passthrough1, make_builtin_function_passthrough1_with_doc,
-    make_builtin_function_with_arity, make_builtin_function_with_arity_and_doc,
-    make_builtin_function_with_arity_and_maybe_sig, make_builtin_function_with_doc,
-    make_builtin_function_with_opt_doc, make_builtin_function_with_signature,
-    make_method_descriptor_with_arity, make_module_builtin_function,
-    make_module_builtin_function_passthrough0, make_module_builtin_function_passthrough0_with_doc,
-    make_module_builtin_function_with_arity, make_module_builtin_function_with_arity_and_maybe_sig,
+    make_builtin_function_passthrough0, make_builtin_function_passthrough1,
+    make_builtin_function_passthrough1_with_doc, make_builtin_function_with_arity,
+    make_builtin_function_with_arity_and_doc, make_builtin_function_with_arity_and_maybe_sig,
+    make_builtin_function_with_doc, make_builtin_function_with_opt_doc,
+    make_builtin_function_with_signature, make_method_descriptor_with_arity,
+    make_module_builtin_function, make_module_builtin_function_passthrough0,
+    make_module_builtin_function_passthrough0_with_doc, make_module_builtin_function_with_arity,
+    make_module_builtin_function_with_arity_and_maybe_sig,
     make_module_builtin_function_with_arity_and_sig, make_module_builtin_function_with_doc,
     make_slot_wrapper, make_slot_wrapper_passthrough1, make_slot_wrapper_with_arity,
 };
@@ -1992,9 +2006,16 @@ pub(crate) mod __majit_fnaddr {
 }
 
 #[cfg(majit_fnaddr_fragments)]
+pub use __majit_fnaddr::generated_fnaddr_adapter_rows;
+#[cfg(majit_fnaddr_fragments)]
 pub use __majit_fnaddr::generated_fnaddr_rows;
 
 #[cfg(not(majit_fnaddr_fragments))]
 pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
+    Vec::new()
+}
+
+#[cfg(not(majit_fnaddr_fragments))]
+pub fn generated_fnaddr_adapter_rows() -> Vec<(&'static str, i64, i64)> {
     Vec::new()
 }

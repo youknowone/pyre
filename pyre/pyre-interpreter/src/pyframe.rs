@@ -6923,23 +6923,15 @@ impl PyFrame {
         } else {
             Some(w_function)
         };
-        // The words of a native Vec are not roots, so the `Arguments` struct
-        // is allocated before the values are peeked. `new` passes it to a
-        // residual call, which keeps a trace from sinking that allocation
-        // below the peek. The value stack roots the arguments until then, and
-        // `freeze_gc_arrays` publishes them before it allocates.
-        let mut arguments = crate::argument::Arguments::new(
-            Vec::new(),
-            None,
-            None,
+        crate::argument::Arguments::new(
+            crate::argument::list_from_slice(&self.peekvalues(nargs))?,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             None,
             None,
             methodcall,
             w_function,
-        )?;
-        arguments.arguments_w = self.peekvalues(nargs);
-        arguments.freeze_gc_arrays()?;
-        Ok(arguments)
+        )
     }
 
     /// PyPy-compatible argument list builder.
@@ -8743,12 +8735,12 @@ x = 7
         frame.push(pyre_object::w_int_new(1));
         let method = frame.make_arguments(1, true, pyre_object::PY_NULL).unwrap();
         assert!(method.methodcall);
-        assert_eq!(method.arguments_w.len(), 1);
+        assert_eq!(method.arguments_w().len(), 1);
         let plain = frame
             .make_arguments(1, false, pyre_object::PY_NULL)
             .unwrap();
         assert!(!plain.methodcall);
-        assert_eq!(plain.arguments_w.len(), 1);
+        assert_eq!(plain.arguments_w().len(), 1);
     }
 
     thread_local! {

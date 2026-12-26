@@ -146,7 +146,7 @@ pub mod opencoder;
 pub mod optimize;
 pub mod optimizeopt;
 mod pyjitpl;
-pub use pyjitpl::{HostHooks, host_hooks, publish_host_hooks};
+pub use pyjitpl::{CallEntryResolver, HostHooks, host_hooks, publish_host_hooks};
 pub use warmstate::GreenRefPin;
 
 /// `#[jit_interp]` green-key construction: pin a Ref green across

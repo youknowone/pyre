@@ -1,8 +1,5 @@
-//! `Arguments::new` after Option::map(fn item) of `copy_object_slice`.
-//!
-//! Overlay `Option<Vec<PyObjectRef>>` dest is the header word (Signed / 0).
-//! A join phi left as GcRef would make flatten emit `ref_copy` from an
-//! arm that only wrote int 0 — walker `read_ref_reg` uninitialized.
+//! `Arguments::new` assigns `*mut FixedObjectArray` list fields.
+//! Overlay joins must stay Signed; `copy_object_slice` is not part of `new`.
 
 use crate::common;
 
@@ -132,13 +129,16 @@ fn arguments_new_option_vec_map_join_is_signed() {
                 _ => None,
             })
             .collect();
-        let combine_args = combine_calls.first().map(|(_, n)| *n);
-        if let Some(n) = combine_args {
-            assert!(
-                n >= 6,
-                "residual tagged Option<*mut T> formals are two words; got {n} calls={combine_calls:?}"
-            );
-        }
+        assert!(
+            !combine_calls.is_empty(),
+            "_combine_wrapped is called from new: {combine_calls:?}"
+        );
+        let combine_args = combine_calls[0].1;
+        assert_eq!(
+            combine_args, 4,
+            "_combine_wrapped is self + two Option<PyObjectRef> + w_function; \
+             got {combine_args} calls={combine_calls:?}"
+        );
         let copy_calls: Vec<_> = graph
             .blocks
             .iter()
@@ -158,11 +158,13 @@ fn arguments_new_option_vec_map_join_is_signed() {
             })
             .collect();
         // argument.py `Arguments.__init__`: `self.arguments_w = args_w`
-        // (and the keywords lists). `Arguments::new` takes owned `Vec`s
-        // and stores them; it does not call `copy_object_slice`.
+        // (and the keywords lists). `Arguments::new` takes the
+        // fixed-size arrays and stores the pointers; it does not call
+        // `copy_object_slice`.
         assert!(
             copy_calls.is_empty(),
-            "Arguments::new does not call copy_object_slice; argument.py Arguments.__init__ assigns the lists"
+            "Arguments::new assigns the list pointers and does not call copy_object_slice; \
+             argument.py Arguments.__init__: {copy_calls:?}"
         );
         let stored_lists: Vec<_> = graph
             .blocks

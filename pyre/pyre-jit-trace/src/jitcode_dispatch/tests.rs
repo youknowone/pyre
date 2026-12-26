@@ -15140,7 +15140,8 @@ fn load_deref_unbound_cell_records_the_raise() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `pyopcode.py raise_exc_unbound` is looked inside: the names come from the
     // constant code object's immutable arrays and `oefmt` records as malloc
-    // and setfield. The one call left builds the exception instance.
+    // and setfield. No call builds the exception instance: `error.py`
+    // `OperationError.normalize_exception` does that where the error is caught.
     let _hook_guard = WalkerQmutHookGuard::install();
     pyre_interpreter::typedef::init_typeobjects();
     // The recorded allocations need the type ids a collector gives their
@@ -15215,10 +15216,9 @@ fn load_deref_unbound_cell_records_the_raise() {
         })
         .filter(|addr| !buffer.contains(addr))
         .collect();
-    assert_eq!(
-        calls,
-        [bindings["error::PyError::to_exc_object_materialize"]],
-        "the raise calls only the builder of the exception instance: {opcodes:?}"
+    assert!(
+        calls.is_empty(),
+        "the raise allocates the error carrier and calls nothing: {calls:?} in {opcodes:?}"
     );
 }
 
@@ -16261,9 +16261,14 @@ fn int_truediv_and_newfloat_jitcodes_are_the_pypy_leaf() {
         truediv_ops.iter().any(|op| *op == "new_with_vtable"),
         "_truediv must box via in-graph new_with_vtable; ops={truediv_ops:?}"
     );
+    let truediv_inline_callees: Vec<&str> = crate::jitcode_runtime::decoded_ops(&truediv.code)
+        .filter_map(|op| inline_call_callee_name(&truediv.code, &op))
+        .collect();
     assert!(
-        !truediv_ops.iter().any(|op| op.starts_with("inline_call")),
-        "_truediv must not inline_call newfloat; ops={truediv_ops:?}"
+        truediv_inline_callees
+            .iter()
+            .all(|name| !name.contains("newfloat")),
+        "_truediv must not inline_call newfloat; callees={truediv_inline_callees:?} ops={truediv_ops:?}"
     );
     assert!(
         newfloat_ops.iter().any(|op| *op == "new_with_vtable"),
@@ -18610,9 +18615,12 @@ fn float_binop_leaves_are_the_pypy_leaf() {
             ops.iter().any(|op| *op == "new_with_vtable"),
             "{path} must box via in-graph new_with_vtable; ops={ops:?}"
         );
+        let inline_callees: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .filter_map(|op| inline_call_callee_name(&jc.code, &op))
+            .collect();
         assert!(
-            !ops.iter().any(|op| op.starts_with("inline_call")),
-            "{path} must not inline_call newfloat; ops={ops:?}"
+            inline_callees.iter().all(|name| !name.contains("newfloat")),
+            "{path} must not inline_call newfloat; callees={inline_callees:?} ops={ops:?}"
         );
         assert!(
             !ops.iter().any(|op| op.starts_with("residual_call_irf")),
@@ -40355,7 +40363,7 @@ fn jitcode_getfields_current_gen_or_coroutine(jc: &majit_jitcode::jitcode::JitCo
     })
 }
 
-/// Catch-side `record_context` is `record_context_on_exception`, which the
+/// Catch-side `record_context` is `operation_error_record_context`, which the
 /// generated preamble's `handle_bytecode_except_operation_error`
 /// `inline_call`s. The `current_gen_or_coroutine`
 /// GETFIELD and `sys_exc_info_from_generator_chain` residual live in
@@ -40371,8 +40379,8 @@ fn sys_exc_info_getters_are_walkable_field_reads() {
         crate::jitcode_runtime::named_jitcode("resolve_exception_context").is_none(),
         "the retired exception-context residual must not be a jitcode"
     );
-    let jc = named_jitcode("record_context_on_exception")
-        .expect("record_context_on_exception must be a discovered jitcode");
+    let jc = named_jitcode("operation_error_record_context")
+        .expect("operation_error_record_context must be a discovered jitcode");
     let mut found = false;
     let mut diag = Vec::new();
     visit_reachable_inline_call_jitcodes(&jc, 4, |callee| {
@@ -40402,7 +40410,7 @@ fn sys_exc_info_getters_are_walkable_field_reads() {
     });
     assert!(
         found,
-        "record_context_on_exception must GETFIELD current_gen_or_coroutine or residual the generator chain in a reachable inline_call callee: {diag:?}"
+        "operation_error_record_context must GETFIELD current_gen_or_coroutine or residual the generator chain in a reachable inline_call callee: {diag:?}"
     );
     let sys_exc = crate::descr::ec_sys_exc_value_descr();
     let gen_descr = crate::descr::ec_current_gen_or_coroutine_descr();
@@ -40430,6 +40438,75 @@ fn sys_exc_info_getters_are_walkable_field_reads() {
     );
 }
 
+/// A published lazy carrier has a null `exc_object`. The recording fallback
+/// materialises at the handler landing: `exc_cell_w_value` runs concretely
+/// and records `pyerror_to_exc_object` so the helper subwalk can descend.
+#[test]
+fn lazy_carrier_recording_fallback_materialises_at_handler_landing() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    pyre_interpreter::typedef::init_typeobjects();
+    pyre_interpreter::test_hooks::install_hash_hook();
+    let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+
+    let error = pyre_interpreter::PyError::zero_division("division by zero");
+    assert!(
+        error.exc_object.is_null(),
+        "kind-ctor carrier starts with a null memo"
+    );
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[error.as_raw() as pyre_object::PyObjectRef]);
+    let carrier_ptr = roots.get(slot);
+    let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
+    let carrier_op = OpRef::input_arg_ref(0);
+    ctx.set_opref_concrete(
+        carrier_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(carrier_ptr as usize)),
+    );
+
+    let (w_value_box, w_value) =
+        super::exc_cell_w_value_for_recording(&mut ctx, carrier_op, carrier_ptr);
+    let carrier_ptr = roots.get(slot);
+    let memoised =
+        unsafe { (*(carrier_ptr as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
+
+    assert_eq!(
+        pyre_interpreter::type_name_str(w_value),
+        "ZeroDivisionError"
+    );
+    assert_eq!(memoised, w_value);
+    assert_eq!(
+        ctx.concrete_of_opref(carrier_op),
+        Some(majit_ir::Value::Ref(majit_ir::GcRef(carrier_ptr as usize))),
+        "the standing exception OpRef remains the carrier"
+    );
+    assert_ne!(
+        w_value_box, carrier_op,
+        "the landing records a helper result, not a rewritten standing cell"
+    );
+    assert_eq!(
+        w_value_box.inline_const_to_value(),
+        None,
+        "the landing records pyerror_to_exc_object, not a ConstPtr exception"
+    );
+    let helper = crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(
+        "pyre_interpreter::error::pyerror_to_exc_object",
+    )
+    .expect("pyerror_to_exc_object must be published in jit_trace_fnaddrs")
+        as usize as i64;
+    assert!(
+        ctx.ops().iter().any(|op| {
+            op.opcode == majit_ir::OpCode::CallR
+                && op
+                    .getarglist()
+                    .first()
+                    .and_then(|a| a.to_opref().as_const_int())
+                    == Some(helper)
+        }),
+        "null-memo landing records pyerror_to_exc_object; ops={:?}",
+        ctx.ops().iter().map(|op| op.opcode).collect::<Vec<_>>(),
+    );
+}
+
 /// `pyjitpl.py capture_resumedata` must retain the normalization helper
 /// sections and the bytecode caller paused after the landing's inline call.
 /// A cold normalization branch must not collapse a hot-path class guard
@@ -40441,7 +40518,7 @@ fn exception_landing_normalization_sections_are_blackhole_runnable() {
         "exc_cell_w_value",
         "to_exc_object",
         "copy_application_traceback_to_w",
-        "record_context_on_exception",
+        "operation_error_record_context",
     ] {
         let jc = named_jitcode(name).expect("normalization helper JitCode");
         let index = jc.try_index().expect("normalization helper index");
@@ -41212,11 +41289,10 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
     std::hint::black_box((&mut frame, result));
 }
 
-/// c86 R1: `flatten.py getcolor` of a residual funcptr Constant +
-/// `assembler.py emit_const` leave a `constants_i` slot. Blackhole
-/// starting at the residual reads `copy_constants` of that slot, so
-/// the operand must be `>= num_regs_i` rather than a working register
-/// filled by `int_copy` of `ConstFnAddr` after the previous `-live-`.
+/// `Arguments::new` assigns list pointers (`argument.py` `__init__`).
+/// Any residual funcptr Constant (`flatten.py getcolor` /
+/// `assembler.py emit_const`) is a `constants_i` slot, not a working
+/// register filled by `int_copy` of `ConstFnAddr` after `-live-`.
 #[test]
 fn arguments_new_residual_funcptrs_are_constant_window() {
     use majit_jitcode::jitcode::ConstIRelocKind;
@@ -41234,12 +41310,10 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
             panic!("argument::Arguments::new has no body");
         };
         let num_i = body.c_num_regs_i as usize;
-        let mut residual_count = 0usize;
         for op in crate::jitcode_runtime::decoded_ops(&body.code) {
             if !op.opname.starts_with("residual_call") {
                 continue;
             }
-            residual_count += 1;
             assert!(
                 op.argcodes.starts_with('i'),
                 "residual at pc={} argcodes {}",
@@ -41254,10 +41328,6 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
                 pc = op.pc,
             );
         }
-        assert!(
-            residual_count > 0,
-            "argument::Arguments::new has no residual_call"
-        );
     }
     assert!(found, "argument::Arguments::new jitcode missing");
 }

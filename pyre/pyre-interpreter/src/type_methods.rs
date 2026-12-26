@@ -2400,9 +2400,8 @@ pub fn descr_format_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_, args);
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
     str_method_format_core(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         &pos,
@@ -7757,6 +7756,18 @@ pub fn dict_init_or_update(
     )
 }
 
+/// Bare `funcname.split('.')[-1]` for the `init_or_update` arity error.
+/// `str.rsplit` is not a registered host call, so this stays out of
+/// [`dict_init_or_update_args`].
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn dict_init_or_update_arity_error(name: &str, nargs: usize) -> crate::PyError {
+    let shortname = name.rsplit('.').next().unwrap_or(name);
+    crate::PyError::type_error(format!(
+        "{shortname} expected at most 1 argument, got {nargs}"
+    ))
+}
+
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 ///
 /// `dictmultiobject.py init_or_update`:
@@ -7767,17 +7778,12 @@ pub fn dict_init_or_update_args(
     args: &crate::argument::Arguments,
     name: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_);
-    let nargs = args.arguments_w.len();
+    let nargs = args.arguments_w().len();
     if nargs > 1 {
-        // `init_or_update`: `shortname = funcname.split('.')[-1]`
-        let shortname = name.rsplit('.').next().unwrap_or(name);
-        return Err(crate::PyError::type_error(format!(
-            "{shortname} expected at most 1 argument, got {nargs}"
-        )));
+        return Err(dict_init_or_update_arity_error(name, nargs));
     }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let (self_slot, args) = crate::root_arguments!(self_, args);
     let signature = dict_init_signature();
     let defaults_w = [pyre_object::PY_NULL];
     let scope = args.parse_obj(
@@ -7834,9 +7840,9 @@ pub fn dict_method_update_args(
 /// `try_walker_inline_builtin_call` with `no jitcode for address`.
 ///
 /// Type-call walks this with `[self]` or `[self, src]`. Keywords stay on
-/// `Arguments` (`dict_descr_init_args` → `parse_obj`). `Arguments::new`'s
-/// `freeze_gc_arrays` is residual, so the length-1/2 body calls `update1`
-/// directly the way `descr_init` does after a no-keyword `parse_obj`.
+/// `Arguments` (`dict_descr_init_args` → `parse_obj`). The length-1/2
+/// body calls `update1` directly the way `descr_init` does after a
+/// no-keyword `parse_obj`.
 pub fn __majit_wrap_dict_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() > 2 || args.is_empty() {
         return dict_init_or_update(args, "dict");

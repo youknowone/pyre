@@ -1631,6 +1631,7 @@ impl<'a> Lowering<'a> {
             self.gc_struct_ids,
             &self.raw_alloc_flavor_structs,
             &self.struct_layouts,
+            self.struct_fields,
         )
     }
 
