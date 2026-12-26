@@ -7567,17 +7567,14 @@ fn update_from_iterable(
     let _roots = pyre_object::gc_roots::push_roots();
     let set_slot = pyre_object::gc_roots::pin_roots(&[w_set, w_iterable]);
     let iterable_slot = set_slot + 1;
-    // `set_update_dict_lock_held`: an exact dict is walked
+    // `set_update_dict_lock_held`: an exact dict or frozendict is walked
     // through its key table and each cached hash is handed directly to the
     // set.  This is observable when a key's `__hash__` has side effects, and
     // it is the cached-hash shape of PyPy's
     // `DictStrategy.getiteritems_with_hash`.  A dict subclass must still use
     // normal iteration because it may override `__iter__`.
     if unsafe {
-        pyre_object::is_exact_type(
-            pyre_object::gc_roots::shadow_stack_get(iterable_slot),
-            &pyre_object::DICT_TYPE,
-        )
+        pyre_object::is_exact_any_dict(pyre_object::gc_roots::shadow_stack_get(iterable_slot))
     } {
         // `index` names an entry slot, and a tombstone sits between the live
         // ones after a delete, so the walk steps to the next live slot rather
@@ -33700,6 +33697,11 @@ pub fn set_method_intersection(
 
 /// `setobject.py W_BaseSetObject.descr_difference` — a copy of self with
 /// `descr_difference_update` run over it.
+///
+/// `descr_difference_update` turns an operand that is no set into one. That
+/// is kept for a first operand that is a dict, whose stored hashes the new
+/// set takes: `set_difference` looks the elements up in such a dict and
+/// hashes no key, unless self is over four times its length.
 pub fn set_method_difference(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
@@ -33716,10 +33718,25 @@ pub fn set_method_difference(
         return Err(crate::runtime_ops::fetch_memory_error());
     }
     let result_slot = pyre_object::gc_roots::shadow_stack_len();
-    let result = pyre_object::gc_roots::pin_root(result);
-    let mut update_args: Vec<pyre_object::PyObjectRef> = vec![result];
+    let _ = pyre_object::gc_roots::pin_root(result);
+    let mut first_slot = base + 1;
+    if args.len() > 1 {
+        let w_first = pyre_object::gc_roots::shadow_stack_get(first_slot);
+        let by_stored_hash = unsafe {
+            pyre_object::is_exact_any_dict(w_first)
+                && pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(result_slot)) >> 2
+                    <= pyre_object::w_dict_len(w_first)
+        };
+        if by_stored_hash {
+            let w_first_as_set = set_newobj(w_first)?;
+            first_slot = pyre_object::gc_roots::pin_roots(&[w_first_as_set]);
+        }
+    }
+    let mut update_args: Vec<pyre_object::PyObjectRef> =
+        vec![pyre_object::gc_roots::shadow_stack_get(result_slot)];
     for i in 1..args.len() {
-        update_args.push(pyre_object::gc_roots::shadow_stack_get(base + i));
+        let slot = if i == 1 { first_slot } else { base + i };
+        update_args.push(pyre_object::gc_roots::shadow_stack_get(slot));
     }
     set_method_difference_update(&update_args)?;
     // The update ran Python, so the copy may have moved: answer the slot.
