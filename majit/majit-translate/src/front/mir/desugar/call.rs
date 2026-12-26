@@ -12041,14 +12041,16 @@ impl<'a> Lowering<'a> {
                     });
             }
         }
-        // Capture `Iterator::any(it, f)` at the construction site, where
+        // Capture `Iterator::any(it, f)` / `Iterator::all(it, f)` at the
+        // construction site, where
         // the closure env is a concrete ADT.  The default body is
         // polymorphic (Charon does not monomorphise per iterator item);
         // the caller is not.  A miss — non-bool dest, or env that does
         // not resolve to a closure ADT — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
-            && crate::front::iter_adapter::is_iterator_any_target(target)
+            && let stop_on = crate::front::iter_adapter::is_iterator_any_target(target)
+            && (stop_on || crate::front::iter_adapter::is_iterator_all_target(target))
             && tyref_to_value_type_with(
                 &call.dest.ty,
                 self.llbc,
@@ -12099,6 +12101,7 @@ impl<'a> Lowering<'a> {
                 self.iterator_any_sites
                     .push(crate::front::iter_adapter::IteratorAnySite {
                         result_var: result_var.clone(),
+                        stop_on,
                         call_once_owner,
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
