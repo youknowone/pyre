@@ -2243,16 +2243,11 @@ fn spelling_reaches_option(spelling: &str) -> bool {
     true
 }
 
-/// The spelling is a raw pointer, or a pointer to one.
-fn spelling_reaches_raw_pointer(spelling: &str) -> bool {
-    let mut t = spelling.trim().to_string();
-    while !(t.starts_with("*mut ") || t.starts_with("*const ")) {
-        let Some(pointee) = peel_one_pointer(&t) else {
-            return false;
-        };
-        t = pointee;
-    }
-    true
+/// The spelling is a raw pointer. A reference or a `Box` of one is not: the
+/// outer word is never null.
+fn is_raw_pointer_spelling(spelling: &str) -> bool {
+    let t = spelling.trim();
+    t.starts_with("*mut ") || t.starts_with("*const ")
 }
 
 /// `Box<[T]>`, `Box<str>`, and `Box<dyn Trait>`: data word then length word
@@ -8483,8 +8478,7 @@ impl Bookkeeper {
             // the tagged ADT the front end lowers
             // (`tyref_is_transparent_string_pointer_wrapper`).
             if matches!(s_inner, SomeValue::String(_) | SomeValue::List(_))
-                && (spelling_reaches_raw_pointer(inner)
-                    || self.is_one_field_raw_pointer_payload(inner))
+                && (is_raw_pointer_spelling(inner) || self.is_one_field_raw_pointer_payload(inner))
             {
                 return self.project_tagged_enum_instantiation(stripped);
             }
@@ -23223,7 +23217,7 @@ mod tests {
         for (ty, tagged) in [
             ("Option<*mut Vec<u8>>", true),
             ("Option<*const Vec<u8>>", true),
-            ("Option<&*mut Vec<u8>>", true),
+            ("Option<&*mut Vec<u8>>", false),
             ("Option<&Vec<u8>>", false),
             ("Option<Box<Vec<u8>>>", false),
         ] {
