@@ -4693,6 +4693,16 @@ impl Object {
             storage: Vec::new(),
         }
     }
+
+    /// `publish_roots` over the storage items. Returns the first slot. It
+    /// queries the GC for nothing, so the caller normalizes the run.
+    fn publish_storage(&self) -> usize {
+        let base = pyre_object::gc_roots::shadow_stack_len();
+        for i in 0..self.storage.len() {
+            pyre_object::gc_roots::publish_roots(&[self.storage[i]]);
+        }
+        base
+    }
 }
 
 impl MapdictObject for Object {
@@ -4735,7 +4745,7 @@ impl MapdictObject for Object {
                 let _roots = pyre_object::gc_roots::push_roots();
                 let n_storage = self.storage.len();
                 let map_slot = pyre_object::gc_roots::publish_roots(&[map as PyObjectRef]);
-                pyre_object::gc_roots::publish_roots(&self.storage);
+                self.publish_storage();
                 pyre_object::gc_roots::normalize_roots(map_slot, 1 + n_storage);
                 let unboxed = erase_unboxed(&new_list);
                 if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
@@ -4781,7 +4791,7 @@ impl MapdictObject for Object {
         // move during erase_unboxed, before the storage-length comparison.
         // Publish every field before normalizing any of them.
         let base = pyre_object::gc_roots::publish_roots(&[self.map as PyObjectRef]);
-        pyre_object::gc_roots::publish_roots(&self.storage);
+        self.publish_storage();
         let n = 1 + self.storage.len();
         pyre_object::gc_roots::normalize_roots(base, n);
         Some((base, n))
@@ -5711,9 +5721,10 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
             // The carrier the recursion returned holds every lower node's value
             // in a plain `Vec` the collector does not update, and nothing
             // touches it here, so the run copies back index for index.
-            let map_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(new_obj.map as PyObjectRef);
-            let storage_slot = pyre_object::gc_roots::pin_roots(&new_obj.storage);
+            // Publish every word before the normalize, which can collect.
+            let map_slot = pyre_object::gc_roots::publish_roots(&[new_obj.map as PyObjectRef]);
+            let storage_slot = new_obj.publish_storage();
+            pyre_object::gc_roots::normalize_roots(map_slot, 1 + new_obj.storage.len());
             let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
             let value_slot =
                 pyre_object::gc_roots::pin_roots(&[unsafe { prim_direct_read(self_node, obj) }]);
