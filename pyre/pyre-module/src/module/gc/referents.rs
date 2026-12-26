@@ -433,7 +433,7 @@ fn typeids_z_bytes() -> Result<Vec<u8>, pyre_interpreter::PyError> {
             pyre_interpreter::PyError::os_error("Invalid initialization option")
         }
         zlib::InitError::Zlib(message) => pyre_interpreter::PyError::os_error(message),
-        zlib::InitError::Memory => pyre_interpreter::PyError::memory_error("out of memory"),
+        zlib::InitError::Memory => pyre_interpreter::PyError::memory_error(""),
     })
 }
 

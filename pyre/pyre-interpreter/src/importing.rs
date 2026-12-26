@@ -136,15 +136,19 @@ pub mod host {
         }
 
         #[cfg(all(unix, not(feature = "sandbox")))]
-        pub fn urandom(buf: &mut [u8]) -> std::io::Result<()> {
-            let bytes = majit_rlib::rurandom::urandom(buf.len(), None)
-                .map_err(std::io::Error::from_raw_os_error)?;
-            buf.copy_from_slice(&bytes);
-            Ok(())
+        pub fn urandom(size: usize) -> std::io::Result<Vec<u8>> {
+            majit_rlib::rurandom::urandom(size, None).map_err(std::io::Error::from_raw_os_error)
         }
 
         #[cfg(any(not(unix), feature = "sandbox"))]
         pub use rustpython_host_env::os::*;
+        /// The host layer fills a buffer; callers here take the bytes.
+        #[cfg(any(not(unix), feature = "sandbox"))]
+        pub fn urandom(size: usize) -> std::io::Result<Vec<u8>> {
+            let mut buf = vec![0u8; size];
+            rustpython_host_env::os::urandom(&mut buf)?;
+            Ok(buf)
+        }
         // `replace` lives in the host layer's `posix`, which is only built for
         // unix, wasi and windows. Unix has no caller; `rposix.replace` serves
         // posix there. Targets without it have no replace-specific platform
@@ -199,11 +203,12 @@ pub mod host {
         ) -> std::io::Result<()> {
             std::fs::rename(from, to)
         }
-        pub fn urandom(buf: &mut [u8]) -> std::io::Result<()> {
+        pub fn urandom(size: usize) -> std::io::Result<Vec<u8>> {
             use std::io::Read;
             let mut f = std::fs::File::open("/dev/urandom")?;
-            f.read_exact(buf)?;
-            Ok(())
+            let mut buf = vec![0u8; size];
+            f.read_exact(&mut buf)?;
+            Ok(buf)
         }
     }
 }
