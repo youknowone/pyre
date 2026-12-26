@@ -9299,8 +9299,7 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
     stb: majit_metainterp::SwitchToBlackhole,
 ) -> majit_metainterp::jitexc::JitException {
     // `pyjitpl.py _create_segmented_trace_and_blackhole` compiles the segment
-    // and then raises. The compile can collect, so it runs before the frame
-    // pointers below are read.
+    // and then raises.
     let stb = if stb.reason == majit_metainterp::counters::ABORT_SEGMENTED_TRACE {
         meta.compile_segment_for_blackhole()
     } else {
@@ -9313,50 +9312,26 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
     let staticdata = std::sync::Arc::clone(&meta.staticdata);
     let mut builder =
         majit_metainterp::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
-    let mut per_frame =
-        pyre_jit_trace::state::per_frame_vables_from_framestack(meta.framestack.get_mut());
-    let mut frame_ptrs: Vec<i64> = per_frame.iter().map(|&(ptr, _)| ptr).collect();
-    let _frame_ptr_roots = pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut frame_ptrs);
-    for (slot, &ptr) in per_frame.iter_mut().zip(frame_ptrs.iter()) {
-        slot.0 = ptr;
-    }
-    // Charge from the live frame GCREF after the publish, stored through
-    // `enter_recursive_frame`'s Ref path (`executioncontext.py` has no
-    // accounted slot; pyre stores the claim like `topframeref`).
     let ec =
         pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
-    let set_topframeref = |frame_ptr: i64| {
-        if frame_ptr != 0 {
-            unsafe {
-                (*ec).set_topframeref(frame_ptr as *mut PyFrame);
-            }
-        }
-    };
-    let level_recursion = std::cell::RefCell::new(
-        per_frame
-            .iter()
-            .skip(1)
-            .filter(|&&(frame_ptr, _)| frame_ptr != 0)
-            .map(|&(frame_ptr, _)| {
-                pyre_interpreter::call::enter_recursive_frame(frame_ptr as *const PyFrame)
-            })
-            .collect::<Vec<_>>(),
-    );
-    let portal_frame = per_frame.first().map(|&(p, _)| p).unwrap_or(0);
-    let finish_level = |frame_ptr: i64, exit: majit_metainterp::blackhole::LevelExit| {
-        let replaced =
-            pyre_jit_trace::state::finish_blackhole_level(frame_ptr, portal_frame, ec, exit);
-        if frame_ptr != 0 {
-            level_recursion.borrow_mut().pop();
-        }
-        replaced
-    };
-    let mut outcome = meta.run_blackhole_interp_to_cancel_tracing(
-        stb,
-        &mut builder,
-        Some(per_frame.as_slice()),
-        Some(&set_topframeref as &dyn Fn(i64)),
-        Some(&finish_level as &dyn Fn(i64, majit_metainterp::blackhole::LevelExit) -> Option<i64>),
+    // `self.aborted_tracing(stb.reason)` comes first: it leaves the value of
+    // every register box in the framestack, and `hooks.on_abort` can move the
+    // frames.
+    meta.abort_tracing_to_blackhole(stb.reason);
+    let per_frame =
+        pyre_jit_trace::state::per_frame_vables_from_framestack(meta.framestack.get_mut());
+    let mut outcome = crate::call_jit::with_python_blackhole_levels(
+        ec,
+        per_frame,
+        |per_frame, on_enter, on_leave| {
+            meta.convert_and_run_from_pyjitpl(
+                stb.raising_exception,
+                &mut builder,
+                Some(per_frame),
+                Some(on_enter),
+                Some(on_leave),
+            )
+        },
     );
     // `reload_live_topframeref_after_blackhole_drive` calls
     // `try_gc_current_object_address`, which may collect. Root the
