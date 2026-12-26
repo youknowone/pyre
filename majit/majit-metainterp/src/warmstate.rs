@@ -716,6 +716,11 @@ impl BaseJitCell {
             token: Self::_makeref(&loop_token),
             invalidated: Arc::clone(&loop_token.invalidated),
         }));
+        // A thread that finds a temporary token has to find the flag too, see
+        // `maybe_compile_and_run_decision`.
+        if tmp {
+            self.flags.insert(JcFlags::JC_TEMPORARY);
+        }
         let old = self.procedure_token.swap(new, Ordering::AcqRel);
         let old = (!old.is_null()).then(|| {
             // SAFETY: the cell owned the box, and the swap took it out.
@@ -726,13 +731,10 @@ impl BaseJitCell {
             replaced.push(old);
             token
         });
-        let old = old.flatten();
-        if tmp {
-            self.flags.insert(JcFlags::JC_TEMPORARY);
-        } else {
+        if !tmp {
             self.flags.remove(JcFlags::JC_TEMPORARY);
         }
-        old
+        old.flatten()
     }
 
     /// warmstate.py `has_seen_a_procedure_token`.
@@ -1437,6 +1439,12 @@ impl WarmEnterState {
             return (HotResult::NotHot, None);
         };
 
+        // Another thread can have attached a `compile_tmp_callback` token since
+        // the flags were read.
+        if cell.flags.get().contains(JcFlags::JC_TEMPORARY) {
+            return (tick_result(self, hash, increment), None);
+        }
+
         // warmstate.py maybe_compile_and_run: confirm_enter_jit before EnterJitAssembler.
         if matches!(confirm_at, ConfirmAt::Here)
             && !self.confirm_enter_jit_if_available(greenargs, green_types, reds)
@@ -1498,6 +1506,10 @@ impl WarmEnterState {
     }
 
     /// Set `JC_TRACING`, for the one thread that finds it clear.
+    ///
+    /// As in `bound_reached`, the token is not looked at again. When another
+    /// thread compiled the cell since the caller's decision, this one compiles
+    /// a second loop, which replaces the first (`redirect_call_assembler`).
     fn claim_cell_for_tracing(&self, cell: &BaseJitCell) -> bool {
         let before = cell
             .flags

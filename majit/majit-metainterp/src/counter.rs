@@ -27,13 +27,17 @@ static DECAY_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// counter.py invoke_after_minor_collection
 ///
-/// This runs inside a minor collection, so it must remain allocation-free and
-/// must not touch the counter table or acquire a lock.
+/// This runs inside a minor collection, so it must not allocate a GC object,
+/// touch the counter table or acquire a lock whose holder can reach a
+/// safepoint.
 fn invoke_after_minor_collection() {
     let step = MINOR_COLLECTION_STEP.fetch_add(1, Ordering::Relaxed) + 1;
     if step == 32 {
         MINOR_COLLECTION_STEP.store(0, Ordering::Relaxed);
         DECAY_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    if majit_gc::rgil::gil_disabled() {
+        crate::memmgr::collect_evicted_loops();
     }
 }
 
