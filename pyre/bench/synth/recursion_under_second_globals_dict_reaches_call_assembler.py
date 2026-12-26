@@ -21,6 +21,15 @@
 # in the measured oracle).
 import types
 
+# decay=0 so that a 200-tick guard window cannot straddle a 32-minor JitCounter
+# decay: with one inside, guard_failures reads up to 1285 instead of 1277.
+try:
+    import pypyjit
+except ImportError:
+    pass
+else:
+    pypyjit.set_param("decay=0")
+
 SRC = """
 def fib(n):
     if n < 2:
