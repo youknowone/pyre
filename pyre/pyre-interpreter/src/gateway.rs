@@ -1543,14 +1543,36 @@ pub unsafe fn builtin_code_fastcall_1(
     }
 }
 
-/// `BuiltinCode2.fastcall_2`.
+/// `BuiltinCode2.fastcall_2`: `self.fastfunc_2(space, w1, w2)`.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
+/// Every `fastfunc_2` is a published `__majit_fastfunc_2_*` body whose
+/// receiver check is its own `unwrap_spec`, so the call through the field is
+/// traced. A builtin without one stays in [`builtin_code_funcrun_2`].
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+pub unsafe fn builtin_code_fastcall_2(
+    code: PyObjectRef,
+    w_func: PyObjectRef,
+    w1: PyObjectRef,
+    w2: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let bc = code as *const BuiltinCode;
+    if unsafe { (*bc).wrapper.is_null() }
+        && let Some(fastfunc) = unsafe { (*bc).fastfunc_2 }
+    {
+        return fastfunc(w1, w2);
+    }
+    unsafe { builtin_code_funcrun_2(code, w_func, w1, w2) }
+}
+
+/// [`builtin_code_fastcall_2`] for a builtin whose only entry is the slice
+/// `func`. Residual for the reason [`builtin_code_fastcall_1`] gives.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
 #[majit_macros::dont_look_inside]
-pub unsafe fn builtin_code_fastcall_2(
+unsafe fn builtin_code_funcrun_2(
     code: PyObjectRef,
     w_func: PyObjectRef,
     w1: PyObjectRef,
@@ -1565,12 +1587,8 @@ pub unsafe fn builtin_code_fastcall_2(
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
     let w2 = roots.get(base + 3);
-    let bc = code as *const BuiltinCode;
     // pyre-only fallback: PyPy `BuiltinCode2` always has `fastfunc_2`.
-    match unsafe { ((*bc).fastfunc_2, (*bc).wrapper.is_null()) } {
-        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc(w1, w2)),
-        _ => unsafe { builtin_code_call(code, &[w1, w2]) },
-    }
+    unsafe { builtin_code_call(code, &[w1, w2]) }
 }
 
 /// `BuiltinCode3.fastcall_3`.

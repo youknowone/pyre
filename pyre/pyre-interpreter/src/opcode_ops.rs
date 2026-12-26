@@ -720,13 +720,10 @@ fn match_class_attr(
             ));
         }
     }
-    match crate::baseobjspace::lookup_attr(
+    crate::baseobjspace::lookup_attr_or_null(
         pyre_object::gc_roots::shadow_stack_get(subject_slot),
         w_name,
-    ) {
-        Err(e) if e.kind == crate::PyErrorKind::AttributeError => Ok(pyre_object::PY_NULL),
-        result => result,
-    }
+    )
 }
 
 /// `MATCH_CLASS count` — return the extracted-attribute tuple when the

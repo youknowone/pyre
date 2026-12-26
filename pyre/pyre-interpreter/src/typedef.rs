@@ -15776,16 +15776,68 @@ pub fn __majit_wrap_type_isinstance(args: &[PyObjectRef]) -> Result<PyObjectRef,
     if args.len() != 2 {
         return type_isinstance(args);
     }
-    let w_type = args[0];
-    let w_inst = args[1];
-    Ok(pyre_object::w_bool_from(unsafe {
-        crate::baseobjspace::p_recursive_isinstance_type_w(w_inst, w_type)?
-    }))
+    __majit_fastfunc_2_type_isinstance(args[0], args[1])
 }
 
 crate::builtin_wrapper_descriptor!(
     __majit_wrap_type_isinstance_target,
     __majit_wrap_type_isinstance
+);
+
+/// `typeobject.py type_isinstance` as `BuiltinCode2.fastfunc_2`.
+pub fn __majit_fastfunc_2_type_isinstance(
+    w_type: PyObjectRef,
+    w_inst: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::is_type(w_type) } {
+        return crate::gateway::receiver_mismatch("type", "__instancecheck__", Some(w_type));
+    }
+    Ok(pyre_object::w_bool_from(unsafe {
+        crate::baseobjspace::p_recursive_isinstance_type_w(w_inst, w_type)?
+    }))
+}
+
+crate::builtin_fastfunc_2_descriptor!(
+    __majit_builtin_fastfunc_2_target_type_isinstance,
+    __majit_fastfunc_2_type_isinstance
+);
+
+/// `typeobject.py type_issubtype` — `interp2app` body for
+/// `type.__subclasscheck__`.
+pub fn __majit_wrap_type_issubtype(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.len() != 2 {
+        return type_issubtype_arity(args);
+    }
+    __majit_fastfunc_2_type_issubtype(args[0], args[1])
+}
+
+#[majit_macros::dont_look_inside]
+fn type_issubtype_arity(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    crate::type_methods::arity_exact(args, "__subclasscheck__", 1)?;
+    __majit_fastfunc_2_type_issubtype(args[0], args[1])
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_wrap_type_issubtype_target,
+    __majit_wrap_type_issubtype
+);
+
+/// `typeobject.py type_issubtype` as `BuiltinCode2.fastfunc_2`.
+pub fn __majit_fastfunc_2_type_issubtype(
+    w_type: PyObjectRef,
+    w_sub: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::is_type(w_type) } {
+        return crate::gateway::receiver_mismatch("type", "__subclasscheck__", Some(w_type));
+    }
+    Ok(pyre_object::w_bool_from(unsafe {
+        crate::baseobjspace::p_recursive_issubclass_w(w_sub, w_type)?
+    }))
+}
+
+crate::builtin_fastfunc_2_descriptor!(
+    __majit_builtin_fastfunc_2_target_type_issubtype,
+    __majit_fastfunc_2_type_issubtype
 );
 
 fn type_weakrefoffset_getter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -16115,6 +16167,10 @@ fn init_type_type(ns: PyObjectRef) {
         make_builtin_function_with_arity("__instancecheck__", __majit_wrap_type_isinstance, 2);
     let instancecheck_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instancecheck);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(instancecheck_slot),
+        __majit_fastfunc_2_type_isinstance,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
@@ -16128,17 +16184,14 @@ fn init_type_type(ns: PyObjectRef) {
             pyre_object::gc_roots::shadow_stack_get(signature_slot),
         );
     }
-    let subclasscheck = make_builtin_function_with_arity(
-        "__subclasscheck__",
-        |args| {
-            Ok(pyre_object::w_bool_from(unsafe {
-                crate::baseobjspace::p_recursive_issubclass_w(args[1], args[0])?
-            }))
-        },
-        2,
-    );
+    let subclasscheck =
+        make_builtin_function_with_arity("__subclasscheck__", __majit_wrap_type_issubtype, 2);
     let subclasscheck_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(subclasscheck);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(subclasscheck_slot),
+        __majit_fastfunc_2_type_issubtype,
+    );
     unsafe {
         // CPython/PyPy expose these method-descriptor signatures to inspect.
         // Keep slot wrappers such as type.__or__ distinct: inspect's PyPy
@@ -16655,19 +16708,22 @@ fn init_type_type(ns: PyObjectRef) {
     );
     let instancecheck_method_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instancecheck_method);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(instancecheck_method_slot),
+        __majit_fastfunc_2_type_isinstance,
+    );
     let subclasscheck_method = crate::gateway::make_builtin_function_with_arity_and_text_signature(
         "__subclasscheck__",
-        |args| {
-            crate::type_methods::arity_exact(args, "__subclasscheck__", 1)?;
-            let matched =
-                unsafe { crate::baseobjspace::p_recursive_issubclass_w(args[1], args[0])? };
-            Ok(pyre_object::w_bool_from(matched))
-        },
+        __majit_wrap_type_issubtype,
         2,
         "($self, sub, /)",
     );
     let subclasscheck_method_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(subclasscheck_method);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(subclasscheck_method_slot),
+        __majit_fastfunc_2_type_issubtype,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
