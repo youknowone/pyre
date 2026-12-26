@@ -12676,23 +12676,6 @@ impl<'a> LowerContext<'a> {
         self.foreign_callables = fields.foreign_callables;
     }
 
-    /// `FORCE_ATTRIBUTES_INTO_CLASSES` from this artefact's field tables
-    /// (`classdesc.py`, `analyze_pipeline` Tier-3). Dual-gate tests that
-    /// look inside a lowered body need the same seed as the production
-    /// annotator so `getattr` of a struct field is not blocked.
-    pub fn seed_force_attributes(&self) {
-        let mut entries: Vec<_> = self.struct_field_attrs.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (qualified, fields) in entries {
-            let layout_pairs = self.struct_fields.get(qualified).cloned();
-            crate::annotator::classdesc::register_struct_fields_with_layout(
-                qualified,
-                fields,
-                layout_pairs.as_deref(),
-            );
-        }
-    }
-
     /// Harvested enum `discriminant → variant` table for this artefact.
     pub fn enum_variant_by_discriminant(
         &self,
