@@ -620,6 +620,12 @@ fn real_main() {
                     "runtime_ops",
                     "load_attr_value",
                 ]),
+                // STORE_SUBSCR the same way (`try_walker_orthodox_setitem`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "store_subscr_value",
+                ]),
                 // `W_FastListIterObject.descr_next` is residual `jit_next`.
                 // The portal never calls this split, so the descent looks the
                 // body up by this one graph key.

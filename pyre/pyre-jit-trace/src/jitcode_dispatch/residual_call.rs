@@ -12542,6 +12542,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if try_walker_orthodox_store_subscr(ctx, op.pc, &r_args)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
         }
+        if let Some(outcome) = try_walker_orthodox_setitem(ctx, op.pc, &r_args, dst, dst_bank)? {
+            fbw_mark_foriter_body_effect_since_consume();
+            fbw_bump_executed_effect("store_subscr_descent");
+            return Ok((outcome, op.next_pc));
+        }
         // #171 setslice inline: `target[const_slice] = source` for a
         // same-length, step-1, Integer↔Integer slice — fold the assignment
         // into per-element getarrayitem/setarrayitem on the int_items blocks so
