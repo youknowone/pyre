@@ -284,10 +284,13 @@ impl Drop for PlainAttribute {
 }
 
 impl PlainAttribute {
-    /// The characters of `name`. They stay valid while the `STR` is reachable,
-    /// from this node or from a root.
+    /// The characters of `name`.
+    ///
+    /// # Safety
+    /// The `STR` must stay reachable, from this node or from a root, for as
+    /// long as the returned borrow is used.
     #[inline]
-    pub fn name_wtf8(&self) -> &'static rustpython_wtf8::Wtf8 {
+    pub unsafe fn name_wtf8<'a>(&self) -> &'a rustpython_wtf8::Wtf8 {
         unsafe { crate::unicodeobject::utf8_payload_wtf8(self.name) }
     }
 

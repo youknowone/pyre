@@ -1157,7 +1157,7 @@ unsafe fn map_node_repr_wtf8(node: &AbstractAttribute) -> rustpython_wtf8::Wtf8B
         if node.is_unboxed_plain() {
             let u = node.as_unboxed_plain();
             out.push_str("<UnboxedPlainAttribute ");
-            out.push_wtf8(p.name_wtf8());
+            out.push_wtf8(unsafe { p.name_wtf8() });
             out.push_str(&format!(
                 " {} {} {}{} ",
                 attrkind_name(p.attrkind),
@@ -1171,7 +1171,7 @@ unsafe fn map_node_repr_wtf8(node: &AbstractAttribute) -> rustpython_wtf8::Wtf8B
             ));
         } else {
             out.push_str("<PlainAttribute ");
-            out.push_wtf8(p.name_wtf8());
+            out.push_wtf8(unsafe { p.name_wtf8() });
             out.push_str(&format!(
                 " {} {}{} ",
                 attrkind_name(p.attrkind),
@@ -1296,7 +1296,7 @@ pub unsafe fn node_search(node: MapRef, attrtype: u16) -> Option<MapRef> {
 pub unsafe fn find_map_attr_chain(mut node: MapRef, name: &Wtf8, attrkind: u16) -> Option<MapRef> {
     while unsafe { (*node).is_plain() } {
         let p = unsafe { (*node).as_plain() };
-        if attrkind == p.attrkind && name == p.name_wtf8() {
+        if attrkind == p.attrkind && name == unsafe { p.name_wtf8() } {
             return Some(node);
         }
         node = p.back;
@@ -5392,7 +5392,7 @@ unsafe fn copy_attr<O: MapdictObject>(
     let (name, attrkind) = {
         let p =
             unsafe { (*(pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef)).as_plain() };
-        (p.name_wtf8(), p.attrkind)
+        (unsafe { p.name_wtf8() }, p.attrkind)
     };
     unsafe {
         add_attr(
@@ -5539,7 +5539,7 @@ unsafe fn node_delete<O: MapdictObject>(
     let self_node = pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef;
     if unsafe { (*self_node).is_plain() } {
         let p = unsafe { (*self_node).as_plain() };
-        if attrkind == p.attrkind && p.name_wtf8() == name {
+        if attrkind == p.attrkind && unsafe { p.name_wtf8() } == name {
             // `PlainAttribute.delete` — attribute found; drop it by rebuilding
             // from `back` (which excludes this node).
             p.set_ever_mutated(true);
@@ -5710,7 +5710,7 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
         let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
         let (attrkind, name) = {
             let p = unsafe { (*self_node).as_plain() };
-            (p.attrkind, p.name_wtf8())
+            (p.attrkind, unsafe { p.name_wtf8() })
         };
         if attrkind == DICT {
             // Move the DICT attribute into the materialised dict
@@ -5726,6 +5726,7 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
             let storage_slot = new_obj.publish_storage();
             pyre_object::gc_roots::normalize_roots(map_slot, 1 + new_obj.storage.len());
             let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+            let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
             let value_slot =
                 pyre_object::gc_roots::pin_roots(&[unsafe { prim_direct_read(self_node, obj) }]);
             let w_attr = pyre_object::unicodeobject::box_str_constant(name);
@@ -6547,7 +6548,7 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         let next_map = pyre_object::gc_roots::shadow_stack_get(next_map_slot) as MapRef;
         let (name, attrkind) = {
             let p = unsafe { (*next_map).as_plain() };
-            (p.name_wtf8(), p.attrkind)
+            (unsafe { p.name_wtf8() }, p.attrkind)
         };
         pyre_object::gc_roots::shadow_stack_set(self_slot, unsafe {
             let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
@@ -6925,6 +6926,7 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
         let mut i: usize = 0;
         while i < node_count {
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+            let inst = mapdict_carrier(roots.get(obj_slot));
             let w_value = prim_direct_read(node, &inst);
             let w_value = roots.pin_root(w_value);
             vals.push(w_value);
@@ -6972,6 +6974,7 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
             let name = (*node).as_plain().name_wtf8();
             let w_key = pyre_object::unicodeobject::box_str_constant(name);
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+            let inst = mapdict_carrier(roots.get(obj_slot));
             let w_value = prim_direct_read(node, &inst);
             let w_value = roots.pin_root(w_value);
             out.push((w_key, w_value));
@@ -7508,15 +7511,26 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             // survival, so the walk's own allocations can sweep one collected
             // earlier.  Pin each value at its read and copy the run back once the
             // walk is over; the names are immortal interned constants.
-            let values_base = pyre_object::gc_roots::shadow_stack_len();
-            let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
+            let mut nodes: Vec<MapRef> = Vec::new();
             let mut curr = node_search(inst._get_mapdict_map(), DICT);
             while let Some(node) = curr {
+                nodes.push(node);
+                curr = node_search((*node).as_plain().back, DICT);
+            }
+            let node_count = nodes.len();
+            let node_base = pin_dict_node_snapshot(&nodes);
+            let values_base = pyre_object::gc_roots::shadow_stack_len();
+            let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
+            let mut i: usize = 0;
+            while i < node_count {
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
                 let w_key = pyre_object::unicodeobject::box_str_constant((*node).as_plain().name_wtf8());
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let inst = mapdict_carrier(roots.get(obj_slot));
                 let w_value = prim_direct_read(node, &inst);
                 let w_value = roots.pin_root(w_value);
                 items.push((w_key, w_value));
-                curr = node_search((*node).as_plain().back, DICT);
+                i += 1;
             }
             for (i, entry) in items.iter_mut().enumerate() {
                 entry.1 = roots.get(values_base + i);
