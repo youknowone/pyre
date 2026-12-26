@@ -32720,23 +32720,37 @@ fn setlike_descr_isdisjoint(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
             args[0], args[1],
         )?));
     }
-    let mut w_self = args[0];
-    let w_other = args[1];
-    let items = pyre_object::with_roots!(w_self => crate::builtins::collect_iterable(w_other))?;
-    // `set_contains_checked` hashes the element, which runs a user `__hash__`
-    // before the unhashable-type error can be raised — so the receiver and the
-    // items still waiting in this native Vec both move under the loop.
+    let found = set_find_membership(args[0], args[1], true)?;
+    Ok(pyre_object::w_bool_from(!found))
+}
+
+/// Iterate `w_iterable` until an element whose membership in `w_set` equals
+/// `wanted`; the answer is whether there was one.
+///
+/// `setobject.py descr_isdisjoint` probes the elements of `space.listview`,
+/// and `descr_issuperset` those of a set built from the operand. Here the
+/// iterator is asked for nothing past the element that settles the answer
+/// (`set_isdisjoint_impl`, `set_issuperset_impl`), so an endless iterable
+/// and one that raises later both give an answer.
+fn set_find_membership(
+    w_set: PyObjectRef,
+    w_iterable: PyObjectRef,
+    wanted: bool,
+) -> Result<bool, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let set_slot = pyre_object::gc_roots::pin_roots(&[w_self]);
-    let item_base = pyre_object::gc_roots::pin_roots(&items);
-    for index in 0..items.len() {
-        let receiver = pyre_object::gc_roots::shadow_stack_get(set_slot);
-        let item = pyre_object::gc_roots::shadow_stack_get(item_base + index);
-        if crate::type_methods::set_contains_checked(receiver, item)? {
-            return Ok(pyre_object::w_bool_from(false));
+    let set_slot = pyre_object::gc_roots::pin_roots(&[w_set, w_iterable]);
+    let iter_slot = pin_iterator_of(pyre_object::gc_roots::shadow_stack_get(set_slot + 1))?;
+    loop {
+        let w_item =
+            crate::baseobjspace::next_or_none(pyre_object::gc_roots::shadow_stack_get(iter_slot))?;
+        if w_item.is_null() {
+            return Ok(false);
+        }
+        let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
+        if crate::type_methods::set_contains_checked(w_set, w_item)? == wanted {
+            return Ok(true);
         }
     }
-    Ok(pyre_object::w_bool_from(true))
 }
 
 fn setlike_descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -34013,13 +34027,65 @@ fn set_method_le(
         "set.issubset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    let mut w_self = args[0];
-    let w_other = args[1];
-    let w_other_as_set = pyre_object::with_roots!(w_self => set_operand_as_set(w_other))?;
-    Ok(pyre_object::w_bool_from(set_is_subset_of(
-        w_self,
-        w_other_as_set,
-    )?))
+    let is_subset = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
+        set_is_subset_of(args[0], args[1])?
+    } else {
+        set_is_subset_of_iterable(args[0], args[1])?
+    };
+    Ok(pyre_object::w_bool_from(is_subset))
+}
+
+/// Whether `w_iterable` gives every element of `w_set`.
+///
+/// `setobject.py descr_issubset` builds a set from the operand. Here the
+/// elements found in `w_set` are gathered until there are as many as it
+/// holds, and the iterator is asked for nothing past that
+/// (`set_issubset_impl` over `set_intersection`). A hash error stays
+/// unwrapped, as in an intersection.
+fn set_is_subset_of_iterable(
+    w_set: PyObjectRef,
+    w_iterable: PyObjectRef,
+) -> Result<bool, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let set_slot = pyre_object::gc_roots::pin_roots(&[w_set, w_iterable]);
+    let found_slot = pyre_object::gc_roots::pin_roots(&[pyre_object::w_set_new()]);
+    let found_all = || unsafe {
+        pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(found_slot))
+            >= pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(set_slot))
+    };
+    let iter_slot = pin_iterator_of(pyre_object::gc_roots::shadow_stack_get(set_slot + 1))?;
+    loop {
+        let w_item =
+            crate::baseobjspace::next_or_none(pyre_object::gc_roots::shadow_stack_get(iter_slot))?;
+        if w_item.is_null() {
+            return Ok(found_all());
+        }
+        let item_roots = pyre_object::gc_roots::push_roots();
+        let item_slot = item_roots.pin_roots(&[w_item]);
+        let hash = crate::builtins::try_hash_value(item_roots.get(item_slot))?;
+        let contained = unsafe {
+            pyre_object::w_set_contains_key_checked(
+                pyre_object::gc_roots::shadow_stack_get(set_slot),
+                pyre_object::dictmultiobject::object_key_hashed(item_roots.get(item_slot)),
+                hash,
+            )
+        }
+        .map_err(|_| crate::baseobjspace::take_pending_hash_error())?;
+        if !contained {
+            continue;
+        }
+        unsafe {
+            pyre_object::w_set_add_hashed_checked(
+                pyre_object::gc_roots::shadow_stack_get(found_slot),
+                item_roots.get(item_slot),
+                hash,
+            )
+        }
+        .map_err(crate::baseobjspace::map_set_update_error)?;
+        if found_all() {
+            return Ok(true);
+        }
+    }
 }
 
 fn set_method_ge(
@@ -34031,15 +34097,14 @@ fn set_method_ge(
         "set.issuperset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    // `setobject.py descr_issuperset` — the operand becomes a set and
-    // the subset test runs the other way round.
-    let mut w_self = args[0];
-    let w_other = args[1];
-    let w_other_as_set = pyre_object::with_roots!(w_self => set_operand_as_set(w_other))?;
-    Ok(pyre_object::w_bool_from(set_is_subset_of(
-        w_other_as_set,
-        w_self,
-    )?))
+    let contains_all = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
+        // `setobject.py descr_issuperset` — the subset test runs the other
+        // way round.
+        set_is_subset_of(args[1], args[0])?
+    } else {
+        !set_find_membership(args[0], args[1], false)?
+    };
+    Ok(pyre_object::w_bool_from(contains_all))
 }
 
 // `setobject.py` W_BaseSetObject mutating helpers — shared by the
@@ -34068,31 +34133,46 @@ fn set_method_update(
     Ok(pyre_object::w_none())
 }
 
-/// `setobject.py W_BaseSetObject.descr_difference_update` — a non-set
-/// operand is turned into a set first, so it is hashed and deduped before
-/// anything is removed and a later unhashable element leaves self untouched.
-/// A set operand is used as it stands (`:392-393`).
+/// Remove each element `w_iterable` gives from `w_set`.
+fn set_discard_each(w_set: PyObjectRef, w_iterable: PyObjectRef) -> Result<(), crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let set_slot = pyre_object::gc_roots::pin_roots(&[w_set, w_iterable]);
+    let iter_slot = pin_iterator_of(pyre_object::gc_roots::shadow_stack_get(set_slot + 1))?;
+    loop {
+        let w_item =
+            crate::baseobjspace::next_or_none(pyre_object::gc_roots::shadow_stack_get(iter_slot))?;
+        if w_item.is_null() {
+            return Ok(());
+        }
+        let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
+        crate::type_methods::set_discard_checked(w_set, w_item)?;
+    }
+}
+
+/// `setobject.py W_BaseSetObject.descr_difference_update` — a set operand is
+/// used as it stands. `descr_difference_update` turns any other operand into
+/// a set first; here its elements are removed as the iterator gives them
+/// (`set_difference_update_internal`), so an iterator that raises leaves the
+/// earlier removals in place.
 fn set_method_difference_update(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
     if args.is_empty() {
         return Ok(pyre_object::w_none());
     }
-    // Rooted as `set_method_update`: turning an operand into a set hashes its
-    // elements, so `args` is read once here and every later use comes off the
-    // root stack.
+    // Rooted as `set_method_update`: iterating an operand runs Python, so
+    // `args` is read once here and every later use comes off the root stack.
     let _roots = pyre_object::gc_roots::push_roots();
     let set_slot = pyre_object::gc_roots::pin_roots(args);
     for index in 1..args.len() {
-        let w_other_as_set =
-            set_operand_as_set(pyre_object::gc_roots::shadow_stack_get(set_slot + index))?;
-        unsafe {
-            pyre_object::w_set_difference_update_from_set(
-                pyre_object::gc_roots::shadow_stack_get(set_slot),
-                w_other_as_set,
-            )
+        let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
+        let w_other = pyre_object::gc_roots::shadow_stack_get(set_slot + index);
+        if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
+            unsafe { pyre_object::w_set_difference_update_from_set(w_set, w_other) }
+                .map_err(crate::baseobjspace::map_set_update_error)?;
+        } else {
+            set_discard_each(w_set, w_other)?;
         }
-        .map_err(crate::baseobjspace::map_set_update_error)?;
     }
     Ok(pyre_object::w_none())
 }
