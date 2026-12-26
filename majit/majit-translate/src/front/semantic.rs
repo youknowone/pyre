@@ -1696,6 +1696,9 @@ impl StructFieldRegistry {
             let mut ambiguous = false;
             if let Some(bucket) = index.by_last.get(leaf) {
                 for key in bucket {
+                    if !(is_path_suffix(owner, key) || is_path_suffix(key, owner)) {
+                        continue;
+                    }
                     if owner.contains("::") && !key.contains("::") {
                         let canonical = majit_ir::descr::canonical_struct_name(key);
                         if !canonical.contains("::")
@@ -1704,10 +1707,6 @@ impl StructFieldRegistry {
                         {
                             continue;
                         }
-                    }
-                    let matches = is_path_suffix(owner, key) || is_path_suffix(key, owner);
-                    if !matches {
-                        continue;
                     }
                     if found.is_some() {
                         ambiguous = true;
