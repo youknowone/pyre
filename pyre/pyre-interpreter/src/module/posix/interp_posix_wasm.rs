@@ -2033,7 +2033,8 @@ pub fn urandom(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         usize::try_from(n).map_err(|_| crate::PyError::overflow_error("argument out of range"))?;
     // Reporting an entropy failure rather than absorbing it: the alternative
     // is handing a caller who asked for unpredictable bytes a buffer of zeros.
-    let buf = crate::importing::host::os::urandom(n).map_err(|e| {
+    let mut buf = vec![0u8; n];
+    crate::importing::host::os::urandom(&mut buf).map_err(|e| {
         crate::PyError::os_error_syscall(
             crate::builtins::io_error_posix_errno(&e, crate::builtins::wasm_errno::ENOTSUP),
             pyre_object::w_none(),

@@ -136,8 +136,11 @@ pub mod host {
         }
 
         #[cfg(all(unix, not(feature = "sandbox")))]
-        pub fn urandom(size: usize) -> std::io::Result<Vec<u8>> {
-            majit_rlib::rurandom::urandom(size, None).map_err(std::io::Error::from_raw_os_error)
+        pub fn urandom(buf: &mut [u8]) -> std::io::Result<()> {
+            let bytes = majit_rlib::rurandom::urandom(buf.len(), None)
+                .map_err(std::io::Error::from_raw_os_error)?;
+            buf.copy_from_slice(&bytes);
+            Ok(())
         }
 
         #[cfg(any(not(unix), feature = "sandbox"))]
@@ -196,12 +199,11 @@ pub mod host {
         ) -> std::io::Result<()> {
             std::fs::rename(from, to)
         }
-        pub fn urandom(size: usize) -> std::io::Result<Vec<u8>> {
+        pub fn urandom(buf: &mut [u8]) -> std::io::Result<()> {
             use std::io::Read;
             let mut f = std::fs::File::open("/dev/urandom")?;
-            let mut buf = vec![0u8; size];
-            f.read_exact(&mut buf)?;
-            Ok(buf)
+            f.read_exact(buf)?;
+            Ok(())
         }
     }
 }

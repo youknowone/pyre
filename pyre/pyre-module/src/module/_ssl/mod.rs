@@ -3306,7 +3306,8 @@ fn rand_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyE
     }
     let size = usize::try_from(size)
         .map_err(|_| pyre_interpreter::PyError::overflow_error("RAND_bytes size out of range"))?;
-    let bytes = pyre_interpreter::importing::host::os::urandom(size)
+    let mut bytes = vec![0u8; size];
+    pyre_interpreter::importing::host::os::urandom(&mut bytes)
         .map_err(|err| ssl_error(format!("RAND_bytes failed: {err}")))?;
     Ok(w_bytes_from_bytes(&bytes))
 }

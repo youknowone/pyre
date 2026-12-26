@@ -1538,7 +1538,7 @@ fn abort_latch_image_after_a_pop_publishes_the_vable_depth() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -10306,7 +10306,7 @@ fn setarrayitem_vable_r_unreconstructable(own_frame: bool) {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -10943,7 +10943,7 @@ fn null_live_vable_slot_reads_null_not_the_shadow() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -15181,7 +15181,9 @@ fn load_deref_unbound_cell_records_the_raise() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            pyre_interpreter::ConstantData::Code { code } => Some((**code).clone()),
+            pyre_interpreter::ConstantData::Code { code } => {
+                Some(pyre_interpreter::nested_code(code).clone())
+            }
             _ => None,
         })
         .expect("code of f");
@@ -32346,7 +32348,7 @@ fn with_carrier_abort_ctx<R>(
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -32498,7 +32500,7 @@ fn carrier_abort_tail_publishes_shadow_when_a_helper_image_is_latched() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -32853,7 +32855,7 @@ fn carrier_abort_tail_declines_a_clean_rewind_refuse() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -36135,7 +36137,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
             .constants
             .iter()
             .find_map(|c| match c {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
                 _ => None,
             })
             .expect("source should contain a function")
@@ -37647,7 +37649,7 @@ fn publish_callee_locals_region_accepts_an_alias_register_of_the_same_frame() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -37715,7 +37717,7 @@ fn residual_preflight_declines_when_callee_locals_cannot_publish() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39488,7 +39490,7 @@ fn setfield_and_setarrayitem_vable_land_on_heap_ptr_without_flush() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39626,7 +39628,7 @@ fn setarrayitem_vable_standard_writes_heap_ptr_once() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39786,7 +39788,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39857,7 +39859,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39936,7 +39938,7 @@ fn walk_start_undo_restores_value_stack_slot_above_nlocals() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -40872,7 +40874,7 @@ fn helper_reached_funccall_ignores_function_first_ref_on_non_funccall_jitcode() 
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41073,7 +41075,7 @@ fn helper_reached_get_and_call_function_nonempty_args_w_declines_1param() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41181,7 +41183,7 @@ fn helper_reached_get_and_call_function_empty_args_w_admits_1param() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41267,7 +41269,7 @@ fn helper_reached_get_and_call_function_zero_word_args_w_admits_1param() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41343,7 +41345,7 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");

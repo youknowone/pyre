@@ -117,6 +117,7 @@ fn init_error(error: backend::InitError) -> pyre_interpreter::PyError {
             pyre_interpreter::PyError::value_error("Invalid initialization option")
         }
         backend::InitError::Zlib(message) => zlib_error(message),
+        backend::InitError::Memory => pyre_interpreter::PyError::memory_error("out of memory"),
     }
 }
 
@@ -125,11 +126,11 @@ fn init_error(error: backend::InitError) -> pyre_interpreter::PyError {
 /// carrying their own message; the object constructors let the `ValueError`
 /// through instead.
 fn oneshot_init_error(error: backend::InitError, bad_option: &str) -> pyre_interpreter::PyError {
-    let message = match error {
-        backend::InitError::InvalidOption => bad_option.to_owned(),
-        backend::InitError::Zlib(message) => message,
-    };
-    zlib_error(message)
+    match error {
+        backend::InitError::InvalidOption => zlib_error(bad_option.to_owned()),
+        backend::InitError::Zlib(message) => zlib_error(message),
+        backend::InitError::Memory => pyre_interpreter::PyError::memory_error("out of memory"),
+    }
 }
 
 fn eof_error(msg: &str) -> pyre_interpreter::PyError {
@@ -653,7 +654,16 @@ fn decompress_decompress(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inter
         return Err(zlib_error("Error -2: inconsistent stream state"));
     }
     let mut d = unsafe { &*this.backend }.lock();
-    let out = d.decompress(&data, max_length).map_err(zlib_error)?;
+    let out = match d.decompress(&data, max_length) {
+        Ok(out) => out,
+        Err(backend::DecompressError::Zlib(m)) => return Err(zlib_error(m)),
+        Err(backend::DecompressError::Memory) => {
+            return Err(pyre_interpreter::PyError::memory_error("out of memory"));
+        }
+        Err(backend::DecompressError::Eof) => {
+            return Err(eof_error("End of stream already reached"));
+        }
+    };
     Ok(bytesobject::w_bytes_from_bytes(&out))
 }
 
@@ -747,7 +757,13 @@ fn init_decompress_type(ns: PyObjectRef) {
                 if d.is_finished() {
                     return Ok(bytesobject::w_bytes_from_bytes(b""));
                 }
-                let out = d.flush(length).unwrap_or_default();
+                let out = match d.flush(length) {
+                    Ok(out) => out,
+                    Err(backend::DecompressError::Memory) => {
+                        return Err(pyre_interpreter::PyError::memory_error("out of memory"));
+                    }
+                    Err(_) => Vec::new(),
+                };
                 Ok(bytesobject::w_bytes_from_bytes(&out))
             })
         )
@@ -993,6 +1009,9 @@ fn zdecompress_decompress(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inte
     match d.decompress(&data, max_length) {
         Ok(out) => Ok(bytesobject::w_bytes_from_bytes(&out)),
         Err(backend::DecompressError::Zlib(m)) => Err(zlib_error(m)),
+        Err(backend::DecompressError::Memory) => {
+            Err(pyre_interpreter::PyError::memory_error("out of memory"))
+        }
         Err(backend::DecompressError::Eof) => Err(eof_error("End of stream already reached")),
     }
 }

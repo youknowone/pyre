@@ -6403,7 +6403,7 @@ mod pack_varargs_tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(crate::nested_code(code).clone()),
                 _ => None,
             })
             .expect("nested function code")
@@ -6490,7 +6490,7 @@ mod pack_varargs_tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(crate::nested_code(code).clone()),
                 _ => None,
             })
             .expect("nested function code");
@@ -6946,9 +6946,9 @@ except TypeError as e:
                 .iter()
                 .find_map(|constant| match constant {
                     rustpython_compiler_core::bytecode::ConstantData::Code { code }
-                        if code.obj_name == want =>
+                        if crate::nested_code(code).obj_name == want =>
                     {
-                        Some((**code).clone())
+                        Some(crate::nested_code(code).clone())
                     }
                     _ => None,
                 })
