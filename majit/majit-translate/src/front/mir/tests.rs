@@ -65480,7 +65480,7 @@ fn look_inside_unit_signature_stamps_void_result() {
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = super::lower_function(&llbc, "_setitem_str_cell_known")
+    let graph = crate::test_support::lower_function(llbc, "_setitem_str_cell_known")
         .expect("lower _setitem_str_cell_known");
     assert_eq!(graph.return_type.as_deref(), Some("()"));
 
@@ -70610,7 +70610,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     let _lock = specialize_test_lock();
     let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
     let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-    let (mut struct_fields, enum_variant, raw_alloc_flavor_structs) =
+    let (struct_fields, enum_variant, raw_alloc_flavor_structs) =
         crate::test_support::with_shared_lowering(llbc, |field_ctx| {
             (
                 field_ctx.struct_field_registry(),
@@ -70618,27 +70618,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                 field_ctx.raw_alloc_flavor_structs.clone(),
             )
         });
-    // Production `CrateLoweringState::new` (no function filter) walks
-    // `ObjSpace.fromcache` and `register_ref_enum_instantiation_rows`
-    // of that crate's instantiations. `LowerContext::new` does not;
-    // leftover MixLevel of `InternalSpaceCache.getorbuild` getattr's
-    // the memo `getorbuild` Result dest.
-    let tombstones = super::tombstoned_leaves_of(llbc);
-    let ref_enum_insts = super::collect_ref_enum_instantiations(llbc, &gc, None, None, tombstones);
-    let mut struct_ids = std::collections::HashMap::new();
-    super::register_ref_enum_instantiation_rows(
-        llbc,
-        &ref_enum_insts,
-        &enum_variant,
-        &mut struct_fields,
-        &mut struct_ids,
-        &gc,
-        super::lltype::llbc_exception_class_hints(llbc),
-        &mut std::collections::HashMap::new(),
-        &mut Vec::new(),
-        tombstones,
-        &raw_alloc_flavor_structs,
-    );
     let struct_fields = std::rc::Rc::new(struct_fields);
     ann.bookkeeper.set_struct_fields(struct_fields.clone());
     ann.bookkeeper

@@ -9987,8 +9987,19 @@ fn module_dict_strategy_getitem_str_self_names_class_root() {
         !fds.is_empty(),
         "celldict getitem_str FunDecls in pyre-object LLBC"
     );
-    let context = super::LowerContext::new(&llbc);
-    let registry = context.struct_field_registry();
+    let (registry, graphs): (_, Vec<_>) =
+        crate::test_support::with_shared_lowering(llbc, |context| {
+            let graphs = fds
+                .iter()
+                .map(|fd| {
+                    let path = fd.item_meta.name_path();
+                    let graph = super::lower_fun_decl(context, fd)
+                        .unwrap_or_else(|err| panic!("lower {path}: {err}"));
+                    (path, graph)
+                })
+                .collect();
+            (context.struct_field_registry(), graphs)
+        });
     let keys: Vec<_> = registry
         .fields
         .keys()
@@ -10003,10 +10014,7 @@ fn module_dict_strategy_getitem_str_self_names_class_root() {
     );
     let bk = Rc::new(Bookkeeper::new());
     bk.set_struct_fields(Rc::new(registry));
-    for fd in fds {
-        let path = fd.item_meta.name_path();
-        let graph =
-            super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
+    for (path, graph) in graphs {
         let inputs: Vec<_> = graph
             .blocks
             .iter()
@@ -10069,11 +10077,17 @@ fn w_module_dict_get_strategy_names_return_class_root() {
         !fds.is_empty(),
         "w_module_dict_get_strategy FunDecl in pyre-object LLBC"
     );
-    let context = super::LowerContext::new(&llbc);
-    for fd in fds {
-        let path = fd.item_meta.name_path();
-        let graph =
-            super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
+    let graphs: Vec<_> = crate::test_support::with_shared_lowering(llbc, |context| {
+        fds.iter()
+            .map(|fd| {
+                let path = fd.item_meta.name_path();
+                let graph = super::lower_fun_decl(context, fd)
+                    .unwrap_or_else(|err| panic!("lower {path}: {err}"));
+                (path, graph)
+            })
+            .collect()
+    });
+    for (path, graph) in graphs {
         eprintln!(
             "get_strategy path={path} return_type={:?} return_class_root={:?} return_can_be_none={}",
             graph.return_type, graph.return_class_root, graph.return_can_be_none
@@ -10103,7 +10117,7 @@ fn executioncontext_clone_for_thread_cell_set_is_field_write() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_interpreter::executioncontext::<Impl>::clone_for_thread",
     )
@@ -10136,7 +10150,7 @@ fn cellfamily_set_ever_mutated_writes_the_cell_field() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_object::nestedscope::<Impl>::set_ever_mutated",
     )
@@ -10179,7 +10193,7 @@ fn cell_set_of_a_call_result_writes_the_cell_field() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_module::module::_ssl::ssl_socket_methods::<Impl>::set_owner",
     )
@@ -10215,7 +10229,7 @@ fn binary_value_from_tag_inner_add_is_not_direct_ptradd() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_interpreter::opcode_ops::binary_value_from_tag_inner",
     )
@@ -10278,15 +10292,21 @@ fn liveiter_entry_at_lowers_ptr_add_as_interior_ptr() {
         !fds.is_empty(),
         "rordereddict entry_at FunDecls in pyre-object LLBC"
     );
-    let context = super::LowerContext::new(&llbc);
+    let graphs: Vec<_> = crate::test_support::with_shared_lowering(llbc, |context| {
+        fds.iter()
+            .map(|fd| {
+                let path = fd.item_meta.name_path();
+                let graph = super::lower_fun_decl(context, fd)
+                    .unwrap_or_else(|err| panic!("lower {path}: {err}"));
+                (path, graph)
+            })
+            .collect()
+    });
     let mut saw_f_valid = false;
     let mut saw_key = false;
     let mut saw_value = false;
     let mut reports = Vec::new();
-    for fd in fds {
-        let path = fd.item_meta.name_path();
-        let graph =
-            super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
+    for (path, graph) in graphs {
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(
             !calls_leaf(&graph, "add"),
