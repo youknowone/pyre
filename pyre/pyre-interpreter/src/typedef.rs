@@ -34006,7 +34006,10 @@ fn set_method_le(
     };
     crate::type_methods::arity_exact(args, name, 1)?;
     let is_subset = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
-        set_is_subset_of(args[0], args[1])?
+        // `setobject.py descr_issubset` — a longer set is no subset, and no
+        // element is compared to find that out.
+        let fits = unsafe { pyre_object::w_set_len(args[0]) <= pyre_object::w_set_len(args[1]) };
+        fits && set_is_subset_of(args[0], args[1])?
     } else {
         set_is_subset_of_iterable(args[0], args[1])?
     };
@@ -34076,9 +34079,10 @@ fn set_method_ge(
     };
     crate::type_methods::arity_exact(args, name, 1)?;
     let contains_all = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
-        // `setobject.py descr_issuperset` — the subset test runs the other
-        // way round.
-        set_is_subset_of(args[1], args[0])?
+        // `setobject.py descr_issuperset` — the lengths are compared first,
+        // then the subset test runs the other way round.
+        let fits = unsafe { pyre_object::w_set_len(args[0]) >= pyre_object::w_set_len(args[1]) };
+        fits && set_is_subset_of(args[1], args[0])?
     } else {
         !set_find_membership(args[0], args[1], false)?
     };

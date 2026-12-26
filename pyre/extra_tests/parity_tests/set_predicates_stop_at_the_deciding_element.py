@@ -47,6 +47,23 @@ for name, operand in [(name, [i, []]) for name in names for i in (5, 6)]:
         print(name, error)
 
 
+class Colliding:
+    compared = 0
+
+    def __hash__(self):
+        return 7
+
+    def __eq__(self, other):
+        Colliding.compared += 1
+        return False
+
+
+# The lengths alone decide these, so no element is compared.
+longer, shorter = {Colliding(), Colliding()}, {Colliding()}
+Colliding.compared = 0
+print(longer.issubset(shorter), shorter.issuperset(longer), Colliding.compared)
+
+
 def hot(rounds):
     total = 0
     for i in range(rounds):
