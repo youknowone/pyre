@@ -1407,7 +1407,8 @@ enum TupleAggregateItem {
 /// before its `__pos_i` write, so `newtuple` takes the place of the last
 /// write.  The front skips the write of a zero-sized `()` item, whose value
 /// is `None`, and stores a two-word item as the halves paired in
-/// `window_pairs`; any other missing or repeated position declines.
+/// `window_pairs`; a half without its partner and any other missing or
+/// repeated position decline.
 fn tuple_aggregate_items(
     operations: &[SpaceOperation],
     window_pairs: &[WindowFieldWritePair],
@@ -1438,6 +1439,8 @@ fn tuple_aggregate_items(
             }
             *slot = Some(match window {
                 Some(pair) => TupleAggregateItem::Window(pair),
+                // One word of an item is not the item.
+                None if field.vec_part.is_some() => return None,
                 None => TupleAggregateItem::Value(value.clone()),
             });
             at = at.max(op_index);
