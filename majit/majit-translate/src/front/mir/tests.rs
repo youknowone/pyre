@@ -12323,19 +12323,21 @@ fn a_caller_of_a_callee_that_never_stores_the_length_is_not_looked_inside() {
     }
 }
 
-/// `align_to` returns a tuple of slices. A residual call returns one word,
-/// so the lengths have nowhere to go and the policy does not look inside.
+/// `align_to` returns a tuple of slices. Only the byte view is lowered: the
+/// split of any other item depends on the address. A residual call returns
+/// one word, so the lengths have nowhere to go and the policy does not look
+/// inside.
 #[test]
 fn f1_slice_align_to_is_not_looked_inside() {
     use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
     let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
-    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
     let slice = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
     let output = serde_json::json!({"Adt": {
         "builtin": "Tuple",
         "generics": {
             "regions": [],
-            "types": [slice(u32_ty.clone()), slice(u8_ty.clone()), slice(u32_ty.clone())],
+            "types": [slice(u32_ty.clone()), slice(u64_ty.clone()), slice(u32_ty.clone())],
             "const_generics": [],
             "trait_refs": []
         }
@@ -12344,7 +12346,7 @@ fn f1_slice_align_to_is_not_looked_inside() {
         vec![],
         vec![slice(u32_ty.clone())],
         vec![slice(serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
-        vec![u32_ty, u8_ty],
+        vec![u32_ty, u64_ty],
         "align_to",
         output,
     )

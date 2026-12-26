@@ -427,6 +427,9 @@ impl<'a> Lowering<'a> {
         if self.try_lower_as_chunks(mir_bb, &call, dest_local, target)? {
             return Ok(());
         }
+        if self.try_lower_align_to_bytes(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
         if self.try_lower_slice_iter_enumerate_alias(mir_bb, &call, dest_local, target)? {
             return Ok(());
         }

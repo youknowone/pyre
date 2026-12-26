@@ -7659,21 +7659,32 @@ impl<'a> Lowering<'a> {
         } else {
             (ptr, start, end)
         };
-        let bb_id = self.emit_bb(mir_bb);
-        let item = item_lltype_for_size(item_bytes);
-        // The data word is an address (`f1_stored_data_value_type`):
-        // `direct_ptradd` takes the array pointer, and the sum is stored back
-        // as the same word.
-        let array_ty = lltype_for_direct_ptradd_pointer(None, &item);
-        let array = emit_rffi_cast(&mut self.graph, bb_id, ptr, array_ty);
-        let moved = push_direct_ptradd(&mut self.graph, bb_id, array, start.clone(), &item);
-        let (retype, ptr) = push_ptr_to_unsigned_cast(&mut self.graph, bb_id, moved);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(ptr.clone()),
-            kind: retype,
-        });
+        let ptr = self.f1_data_word_add(mir_bb, ptr, start.clone(), item_bytes);
         let len = self.emit_uint_binop(mir_bb, "sub", end, start);
         Ok((ptr, len))
+    }
+
+    /// The data word of an F1 `&[T]` moved by `count` items. The word is an
+    /// address (`f1_stored_data_value_type`): `direct_ptradd` takes the array
+    /// pointer, and the sum is stored back as the same word.
+    fn f1_data_word_add(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+        count: Variable,
+        item_bytes: i64,
+    ) -> Variable {
+        let bb_id = self.emit_bb(mir_bb);
+        let item = item_lltype_for_size(item_bytes);
+        let array_ty = lltype_for_direct_ptradd_pointer(None, &item);
+        let array = emit_rffi_cast(&mut self.graph, bb_id, ptr, array_ty);
+        let moved = push_direct_ptradd(&mut self.graph, bb_id, array, count, &item);
+        let (retype, word) = push_ptr_to_unsigned_cast(&mut self.graph, bb_id, moved);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(word.clone()),
+            kind: retype,
+        });
+        word
     }
 
     /// True when `range` is a `Range` / `RangeFrom` / `RangeTo` this
@@ -10747,6 +10758,74 @@ impl<'a> Lowering<'a> {
         // Owner of the ctor just emitted: later `.0` / `.1` reads are
         // `FieldRead __pos_N` of this class, including in the successor
         // block of the `as_chunks` Call.
+        self.positional_aggregate_locals
+            .insert(dest_local, ctor.result_owner.clone());
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `[T]::align_to::<u8>()` is `(prefix, bytes, suffix)`: `bytes` is
+    /// `rffi.cast` of the item pointer with a length of `len * sizeof(T)`.
+    /// Every address is aligned for `u8` and every item is a whole number
+    /// of bytes, so `prefix` and `suffix` are empty: one at the first item,
+    /// the other after the last. The helper is Opaque. A zero-sized item
+    /// keeps the call: its slice is all `prefix`. So does a `&[u8]`: that
+    /// window has a GC owner, and the tuple has no field for it.
+    pub(in crate::front::mir) fn try_lower_align_to_bytes(
+        &mut self,
+        mir_bb: usize,
+        call: &CallPayload,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return Ok(false);
+        };
+        let Some(path) = regular_call_name_path(reg, self.llbc) else {
+            return Ok(false);
+        };
+        if core_slice_inherent_leaf(&path) != Some("align_to")
+            || call.args.len() != 1
+            || tyref_tuple_arity(&call.dest.ty, self.llbc) != 3
+            || !tyref_tuple_element(&call.dest.ty, 1, self.llbc)
+                .is_some_and(|ty| tyref_is_u8_window(&ty, self.llbc))
+        {
+            return Ok(false);
+        }
+        let Some(item_bytes) = operand_tyref(&call.args[0])
+            .filter(|ty| tyref_is_f1_shared_fat_slice(ty, self.llbc))
+            .and_then(|ty| tyref_f1_shared_slice_item_bytes(ty, self.llbc))
+            .filter(|bytes| *bytes > 0)
+        else {
+            return Ok(false);
+        };
+        let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, &call.args[0])? else {
+            return Ok(false);
+        };
+        let tuple_kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let AggregateShape::Ctor(ctor) = self.aggregate_shape(&tuple_kind, &call.dest.ty, 3)?
+        else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: align_to dest is not a tuple"
+            )));
+        };
+        let item_size = self.emit_const_uint(mir_bb, item_bytes as u64);
+        let byte_len = self.emit_uint_binop(mir_bb, "mul", len.clone(), item_size);
+        let bytes = self.ensure_window_ccharp(mir_bb, ptr.clone());
+        let end = self.f1_data_word_add(mir_bb, ptr.clone(), len, item_bytes);
+        let empty = self.emit_const_uint(mir_bb, 0);
+        let bb_id = self.emit_bb(mir_bb);
+        let tuple = emit_aggregate_ctor_with_pairs(
+            &mut self.graph,
+            bb_id,
+            &ctor,
+            &[ptr, bytes, end],
+            &[Some(empty.clone()), Some(byte_len), Some(empty)],
+            false,
+        )?;
+        self.local_var[dest_local] = Some(LocalValue::One(tuple));
         self.positional_aggregate_locals
             .insert(dest_local, ctor.result_owner.clone());
         let target_bb = self.block_id[target];
