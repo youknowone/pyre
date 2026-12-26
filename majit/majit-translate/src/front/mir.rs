@@ -26,7 +26,7 @@
 //! ## Scope — production coverage
 //!
 //! The driver lowers the entire 4-function corpus end-to-end (see
-//! `tests/test_mir_frontend.rs`) and achieves ≥ 99.9% coverage on the
+//! `tests/interpreter_lowering/test_mir_frontend.rs`) and achieves ≥ 99.9% coverage on the
 //! real `pyre-interpreter.ullbc` (5434 / 5435 functions) and
 //! `pyre-object.ullbc` (1717 / 1718) snapshots.
 //! Surfaces handled:
