@@ -2879,18 +2879,30 @@ fn nursery_headerless_overflow_only(op: &Op, nursery: bool) -> bool {
 /// inlined-region start ends the scope (the region move writes locals
 /// only). A conditional site may skip a home already clean from an
 /// earlier unconditional site and never makes a home clean.
+///
+/// The second list is per exit, in `fail_index` order: the homed fail args
+/// whose home is not clean when the guard fails. `regalloc.py`
+/// `locs_for_fail` names a spilled value by its frame location, so a
+/// failing guard writes only the others.
 fn build_site_store_homes(
     ops: &[Op],
     site_homes: &[Vec<(u32, u32)>],
     regions: &[InlinedRegionSpan],
+    ref_homes: &RefHomes,
     value_types: &ValueLocals,
     nursery: bool,
-) -> Vec<Vec<(u32, u32)>> {
+) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
     let mut clean: Vec<(u32, u32)> = Vec::new();
     let mut out = Vec::with_capacity(ops.len());
+    let mut exits = Vec::new();
     for (at, op) in ops.iter().enumerate() {
         if op.opcode == OpCode::Label || regions.iter().any(|region| region.ops_start == at) {
             clean.clear();
+        }
+        if op.opcode.is_guard() || op.opcode == OpCode::Finish {
+            let mut homes = live_failarg_homes(op, ref_homes);
+            homes.retain(|home| !clean.contains(home));
+            exits.push(homes);
         }
         if collecting_site(op) {
             let live = site_homes.get(at).map(Vec::as_slice).unwrap_or(&[]);
@@ -2930,7 +2942,7 @@ fn build_site_store_homes(
             clean.retain(|&(raw, _)| raw == id || value_types.mapped_local(raw) != Some(local));
         }
     }
-    out
+    (out, exits)
 }
 
 /// assembler.py `push_gcmap(..., store=True)`: one `i32.store`/`i64.store`
@@ -7663,6 +7675,7 @@ fn build_function(
         closed_body_regions: 0,
         closed_outside_regions: 0,
         ref_homes,
+        exit_store_homes: &[],
         frame,
         counter_slot: counter_slot(entry_inputargs, ops).map(|slot| slot as u64),
         spill_helpers: spill_helper_indices,
@@ -7775,10 +7788,11 @@ fn build_function(
         ca.resources_sink,
         ca.compute_home_gcmap,
     );
-    let site_store_homes = build_site_store_homes(
+    let (site_store_homes, exit_store_homes) = build_site_store_homes(
         ops,
         &site_homes,
         &region_spans,
+        ref_homes,
         value_types,
         nursery.is_some(),
     );
@@ -8190,6 +8204,7 @@ fn build_function(
                 gc_table_base,
                 op_idx,
             ),
+            exit_store_homes: &exit_store_homes,
             ..guard_dispatch
         };
         // The guard whose condition the previous op already pushed and tested.
@@ -12930,6 +12945,9 @@ struct BridgeDispatch<'a> {
     closed_body_regions: u32,
     closed_outside_regions: u32,
     ref_homes: &'a RefHomes,
+    /// Per exit, the homed fail args the fail edge writes to their homes
+    /// (`build_site_store_homes`). Indexed like `cell_addrs`.
+    exit_store_homes: &'a [Vec<(u32, u32)>],
     frame: FrameGeometry,
     /// The trace's one GUARD_VALUE counter slot (`counter_slot`), or `None`
     /// when no guard needs one.
@@ -13506,10 +13524,16 @@ fn emit_outlined_guard_exit(
         return false;
     }
     // The helper copies home → spill and cannot see wasm locals. A homed
-    // failarg is current in its local; the home may still hold a previous
-    // occupant. Publish it from the local first (`regalloc.py` `locs_for_fail`).
-    let homes = live_failarg_homes(op, dispatch.ref_homes);
-    emit_store_site_homes(sink, value_types, &homes, None, dispatch.frame);
+    // failarg is current in its local; unless a collecting site already
+    // stored it on this path, the home may still hold a previous occupant.
+    // Publish those from the local first (`regalloc.py` `locs_for_fail`).
+    emit_store_site_homes(
+        sink,
+        value_types,
+        &dispatch.exit_store_homes[local],
+        None,
+        dispatch.frame,
+    );
     sink.local_get(0);
     sink.i32_const(addr as i32);
     if let Some(operand) = counter_value_spill(op, &exit_fail_args(op))
@@ -14973,6 +14997,20 @@ mod tests {
         regions: &[InlinedRegionSpan],
         nursery: bool,
     ) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
+        let (live, store, _) = live_store_and_exit_homes(inputargs, ops, regions, nursery);
+        (live, store)
+    }
+
+    fn live_store_and_exit_homes(
+        inputargs: &[InputArgRc],
+        ops: &[Op],
+        regions: &[InlinedRegionSpan],
+        nursery: bool,
+    ) -> (
+        Vec<Vec<(u32, u32)>>,
+        Vec<Vec<(u32, u32)>>,
+        Vec<Vec<(u32, u32)>>,
+    ) {
         let liveness = HomeLiveness::collect_with_regions(inputargs, ops, regions);
         let store_at = HomeStoreAt::build(inputargs, ops, regions);
         let ref_homes = RefHomes::collect(inputargs, ops, true, &[], regions);
@@ -14988,8 +15026,43 @@ mod tests {
         }
         let num_vars = collect_guards_and_vars(inputargs, ops).1;
         let value_types = ValueLocals::collect(inputargs, ops, num_vars, 1);
-        let store = build_site_store_homes(ops, &site_homes, regions, &value_types, nursery);
-        (site_homes, store)
+        let (store, exits) =
+            build_site_store_homes(ops, &site_homes, regions, &ref_homes, &value_types, nursery);
+        (site_homes, store, exits)
+    }
+
+    #[test]
+    fn exit_store_homes_skips_a_fail_arg_already_in_its_home() {
+        // Guard, call, guard, LABEL, guard. p0's home is written at the call
+        // only, and a LABEL ends the scope.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let guard = || {
+            let guard = Op::new(OpCode::GuardNonnull, &[rb(p0)]);
+            guard.setfailargs(vec![rb(p0)].into());
+            guard
+        };
+        let ops = vec![
+            guard(),
+            force_call_op(1, &arena),
+            guard(),
+            malloc_op(2, &arena),
+            guard(),
+            Op::new(OpCode::Label, &[]),
+            guard(),
+            force_call_op(3, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let (live, _, exits) = live_store_and_exit_homes(&inputargs, &ops, &[], true);
+        let home = live[1].clone();
+        assert_eq!(home.len(), 1, "p0 is site-live at the call");
+        let none = Vec::new();
+        assert_eq!(exits[..4], [home.clone(), none.clone(), none, home]);
+        assert_eq!(exits.len(), 5, "one entry per exit, the FINISH included");
     }
 
     #[test]
@@ -15116,7 +15189,9 @@ mod tests {
         let value_types = ValueLocals::collect(&inputargs, &ops, num_vars, 1);
         let pair = (0, 0);
         let site_homes = vec![vec![pair], vec![pair], Vec::new()];
-        let without = build_site_store_homes(&ops, &site_homes, &[], &value_types, false);
+        let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
+        let (without, _) =
+            build_site_store_homes(&ops, &site_homes, &[], &ref_homes, &value_types, false);
         assert_eq!(without[0], vec![pair]);
         assert!(
             without[1].is_empty(),
@@ -15128,7 +15203,8 @@ mod tests {
             ops_start: 1,
             inputarg_ids: vec![0],
         }];
-        let with = build_site_store_homes(&ops, &site_homes, &regions, &value_types, false);
+        let (with, _) =
+            build_site_store_homes(&ops, &site_homes, &regions, &ref_homes, &value_types, false);
         assert_eq!(with[0], vec![pair]);
         assert_eq!(
             with[1],
@@ -15870,6 +15946,7 @@ mod tests {
             closed_body_regions: 0,
             closed_outside_regions: 0,
             ref_homes: &ref_homes,
+            exit_store_homes: &[],
             frame: FrameGeometry::compact(1, 0, 0, 0),
             counter_slot: None,
             spill_helpers: &spill_helpers,
