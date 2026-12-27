@@ -102,7 +102,8 @@ pub struct UnpackJitState {
 /// because `pin_roots` runs immediately after `push_roots`. Call this only
 /// while those three pins are still the top of the stack.
 /// `drive_unpack_iterable_trace` captures the value before
-/// `ResidualExceptionScope::park` can push exception roots on top.
+/// `ResidualExceptionScope::park`; park roots a standing exception off
+/// the LIFO stack, as [`majit_metainterp::blackhole::GuardExcRoot`] does.
 pub fn jd1_root_base() -> (i64, i64, i64) {
     let root_base = pyre_object::gc_roots::shadow_stack_len().saturating_sub(3) as i64;
     (root_base, root_base, root_base + 1)
@@ -144,14 +145,16 @@ pub fn unpackiterable_green_hash(greenkey: PyObjectRef) -> u64 {
 /// `warmstate.py JitCell.get_jitcell`: resolve the cell once for the door.
 ///
 /// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
-/// this builds no [`GreenKey`].
+/// this builds no [`GreenKey`]. The caller hashes first and passes the greens
+/// re-read from their pin, because hashing a ref can collect
+/// (`incminimark.py _find_shadow`).
 #[inline]
 pub fn unpackiterable_resolve_jit_cell(
     warm: &majit_metainterp::warmstate::WarmEnterState,
+    hash: u64,
     greenkey: PyObjectRef,
 ) -> majit_metainterp::warmstate::ResolvedJitCell {
     let greenargs = [greenkey as i64];
-    let hash = unpackiterable_green_hash(greenkey);
     warm.resolve_jit_cell(hash, &greenargs, &UNPACKITERABLE_GREEN_TYPES)
 }
 
@@ -288,12 +291,12 @@ mod tests {
             "the squatter keeps the raw hash; the typed cell is minted"
         );
         assert_eq!(
-            unpackiterable_resolve_jit_cell(&jd1, greenkey).cell_key(),
+            unpackiterable_resolve_jit_cell(&jd1, hash, greenkey).cell_key(),
             Some(minted),
             "jd1 comparekey walks to the typed cell"
         );
         assert_eq!(
-            unpackiterable_resolve_jit_cell(&portal, greenkey).cell_key(),
+            unpackiterable_resolve_jit_cell(&portal, hash, greenkey).cell_key(),
             None,
             "portal slot 0 has no unpackiterable cell for these greens"
         );

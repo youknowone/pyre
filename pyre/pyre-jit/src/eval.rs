@@ -9590,6 +9590,7 @@ fn jd1_trace_threshold() -> u32 {
 
 /// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[UNPACKITERABLE_JD_INDEX]`.
 fn unpackiterable_resolve_jit_cell(
+    hash: u64,
     greenkey: pyre_object::PyObjectRef,
 ) -> majit_metainterp::warmstate::ResolvedJitCell {
     let (driver, _) = driver_pair();
@@ -9597,6 +9598,7 @@ fn unpackiterable_resolve_jit_cell(
         &driver
             .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX),
+        hash,
         greenkey,
     )
 }
@@ -9641,7 +9643,10 @@ fn unpack_merge_point_jit(
         return None;
     }
     let pin = majit_metainterp::GreenRefPin::pin_one(greenkey as usize);
-    let resolved = unpackiterable_resolve_jit_cell(pin.get() as pyre_object::PyObjectRef);
+    let hash = pyre_jit_trace::unpack_state::unpackiterable_green_hash(
+        pin.get() as pyre_object::PyObjectRef
+    );
+    let resolved = unpackiterable_resolve_jit_cell(hash, pin.get() as pyre_object::PyObjectRef);
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
     let (hot, compiled_key, procedure_token) = {
@@ -9711,6 +9716,7 @@ fn get_printable_location_list_extend(
 
 /// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[LIST_EXTEND_JD_INDEX]`.
 fn list_extend_resolve_jit_cell(
+    hash: u64,
     strategy_type: i64,
     greenkey: pyre_object::PyObjectRef,
 ) -> majit_metainterp::warmstate::ResolvedJitCell {
@@ -9719,6 +9725,7 @@ fn list_extend_resolve_jit_cell(
         &driver
             .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::extend_state::LIST_EXTEND_JD_INDEX),
+        hash,
         strategy_type,
         greenkey,
     )
@@ -9803,8 +9810,12 @@ fn list_extend_maybe_compile_and_run(
         "jd3 root_base must name the pinned iterator"
     );
     let pin = majit_metainterp::GreenRefPin::pin_one(greenkey as usize);
+    let hash = pyre_jit_trace::extend_state::list_extend_green_hash(
+        strategy_type,
+        pin.get() as pyre_object::PyObjectRef,
+    );
     let resolved =
-        list_extend_resolve_jit_cell(strategy_type, pin.get() as pyre_object::PyObjectRef);
+        list_extend_resolve_jit_cell(hash, strategy_type, pin.get() as pyre_object::PyObjectRef);
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
     let (hot, compiled_key, procedure_token) = {
@@ -9872,6 +9883,7 @@ fn get_printable_location_filter(reverse: i64, greenkey: pyre_object::PyObjectRe
 
 /// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[FILTER_JD_INDEX]`.
 fn filter_resolve_jit_cell(
+    hash: u64,
     reverse: i64,
     callable_greenkey: pyre_object::PyObjectRef,
     greenkey: pyre_object::PyObjectRef,
@@ -9881,6 +9893,7 @@ fn filter_resolve_jit_cell(
         &driver
             .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::filter_state::FILTER_JD_INDEX),
+        hash,
         reverse,
         callable_greenkey,
         greenkey,
@@ -9921,7 +9934,14 @@ fn filter_merge_point_jit(
         pyre_jit_trace::filter_state::FILTER_GREEN_TYPES.to_vec(),
     );
     pin.reload(&mut live);
+    let hash = pyre_jit_trace::filter_state::filter_green_hash(
+        live.values[0],
+        live.values[1] as pyre_object::PyObjectRef,
+        live.values[2] as pyre_object::PyObjectRef,
+    );
+    pin.reload(&mut live);
     let resolved = filter_resolve_jit_cell(
+        hash,
         live.values[0],
         live.values[1] as pyre_object::PyObjectRef,
         live.values[2] as pyre_object::PyObjectRef,
@@ -9983,6 +10003,7 @@ fn filter_merge_point_jit(
 
 /// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[UNPACK_INTO_JD_INDEX]`.
 fn unpack_into_resolve_jit_cell(
+    hash: u64,
     pycode: pyre_object::PyObjectRef,
 ) -> majit_metainterp::warmstate::ResolvedJitCell {
     let (driver, _) = driver_pair();
@@ -9990,6 +10011,7 @@ fn unpack_into_resolve_jit_cell(
         &driver
             .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::unpack_into_state::UNPACK_INTO_JD_INDEX),
+        hash,
         pycode,
     )
 }
@@ -10016,7 +10038,10 @@ fn unpack_into_merge_point_jit(
         "jd6 root_base must name the pinned generator"
     );
     let pin = majit_metainterp::GreenRefPin::pin_one(pycode as usize);
-    let resolved = unpack_into_resolve_jit_cell(pin.get() as pyre_object::PyObjectRef);
+    let hash = pyre_jit_trace::unpack_into_state::unpack_into_green_hash(
+        pin.get() as pyre_object::PyObjectRef
+    );
+    let resolved = unpack_into_resolve_jit_cell(hash, pin.get() as pyre_object::PyObjectRef);
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
     let (hot, compiled_key, procedure_token) = {
@@ -12312,9 +12337,9 @@ fn drive_unpack_iterable_trace(
 
     let dbg = std::env::var_os("PYRE_JD1_DEBUG").is_some();
     // Portal pins three objects (w_iterator, items, greenkey) under this hook.
-    // Capture them before ResidualExceptionScope::park can pin a standing
-    // exception on top; otherwise jd1_root_base's `len - 3` names those
-    // parked roots.
+    // Capture them before ResidualExceptionScope::park so jd1_root_base's
+    // `len - 3` names those pins. Park roots a standing exception off the
+    // LIFO stack, as `majit_metainterp::blackhole::GuardExcRoot` does.
     let (save_point, portal_root_base, items_slot) = pyre_jit_trace::unpack_state::jd1_root_base();
     // The walk below executes each residual concretely, so the raise that ends
     // the unpack is recorded into the residual-call exception cells. Those are

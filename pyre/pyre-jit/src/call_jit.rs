@@ -574,6 +574,29 @@ mod tests {
         .join()
         .unwrap();
     }
+
+    /// A parked residual exception lives in `OwnerRootGuard`, so closing the
+    /// enclosing `RootScope` cannot drop it, as
+    /// `majit_metainterp::blackhole::GuardExcRoot` does.
+    #[test]
+    fn parked_exception_survives_the_enclosing_root_scope() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let pinned = pyre_object::intobject::w_int_new(10001);
+        let exc = pyre_object::intobject::w_int_new(10002);
+        let overlay = pyre_object::intobject::w_int_new(10003);
+        let outer = pyre_object::gc_roots::push_roots();
+        let _ = outer.pin_roots(&[pinned]);
+        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc as i64));
+        let parked = super::ResidualExceptionScope::park(false);
+        drop(outer);
+        let overlay_scope = pyre_object::gc_roots::push_roots();
+        let _ = overlay_scope.pin_roots(&[overlay]);
+        drop(parked);
+        let restored = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.get());
+        assert_eq!(restored, exc as i64);
+        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
+        drop(overlay_scope);
+    }
 }
 
 #[cfg(feature = "cranelift")]
@@ -879,16 +902,14 @@ pub(crate) fn publish_residual_call_error(error: pyre_interpreter::PyError) {
 /// span of a nested JIT re-entry by [`park_residual_call_exception`].
 ///
 /// A cell is the only root its exception has (`walk_bh_last_exc_value` /
-/// `walk_jit_exc_value`), so a value taken out of one is pinned on the shadow
-/// stack for the span and read back relocated: an RPython local holding a GC
-/// object is a shadow-stack root, a Rust local is not.
+/// `walk_jit_exc_value`). The value lives in an `OwnerRootGuard` for the
+/// span, as [`majit_metainterp::blackhole::GuardExcRoot`] does, off the
+/// LIFO shadow stack, so a portal `RootScope` finish cannot truncate it.
+/// Upstream's `metainterp.last_exc_value` is a field of the MetaInterp
+/// instance, so no root bracket contains it.
 struct ParkedResidualException {
-    /// `None` when both cells were empty — the ordinary case, since a
-    /// residual call is reached with no exception in flight.
-    scope: Option<pyre_object::gc_roots::RootScope>,
-    save: usize,
-    bh_pinned: bool,
-    backend_pinned: bool,
+    bh: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    backend: Option<majit_gc::shadow_stack::OwnerRootGuard>,
 }
 
 /// Take the caller's `BH_LAST_EXC_VALUE` / backend `_store_exception` pair out
@@ -904,40 +925,19 @@ fn park_residual_call_exception() -> ParkedResidualException {
     let backend = crate::eval::jit_exc_value_peek_backend();
     if bh == 0 && backend == 0 {
         return ParkedResidualException {
-            scope: None,
-            save: 0,
-            bh_pinned: false,
-            backend_pinned: false,
+            bh: None,
+            backend: None,
         };
     }
-    let scope = pyre_object::gc_roots::push_roots();
-    let save = pyre_object::gc_roots::shadow_stack_len();
-    let bh_pinned = bh != 0;
-    let backend_pinned = backend != 0;
-    // Publish both cells before any normalize: `pin_root` queries after the
-    // first write and a collection there would move the still-unrooted one.
-    let mut parked = [pyre_object::PY_NULL; 2];
-    let mut n = 0;
-    if bh_pinned {
-        parked[n] = bh as pyre_object::PyObjectRef;
-        n += 1;
-    }
-    if backend_pinned {
-        parked[n] = backend as pyre_object::PyObjectRef;
-        n += 1;
-    }
-    if n > 0 {
-        let base = scope.publish(&parked[..n]);
-        scope.normalize(base, n);
-    }
+    // OwnerRootGuard::new writes OWNER_ROOTS only; acquire_owner_root_in does not collect.
+    let parked = ParkedResidualException {
+        bh: (bh != 0).then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(bh as usize))),
+        backend: (backend != 0)
+            .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(backend as usize))),
+    };
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     drain_backend_jit_exc();
-    ParkedResidualException {
-        scope: Some(scope),
-        save,
-        bh_pinned,
-        backend_pinned,
-    }
+    parked
 }
 
 /// Restore what [`park_residual_call_exception`] took, discarding whatever the
@@ -948,17 +948,11 @@ fn park_residual_call_exception() -> ParkedResidualException {
 fn unpark_residual_call_exception(parked: ParkedResidualException) {
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     drain_backend_jit_exc();
-    if parked.scope.is_none() {
-        return;
+    if let Some(ref guard) = parked.bh {
+        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(guard.get().0 as i64));
     }
-    let mut index = parked.save;
-    if parked.bh_pinned {
-        let bh = pyre_object::gc_roots::shadow_stack_get(index) as i64;
-        index += 1;
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(bh));
-    }
-    if parked.backend_pinned {
-        store_jit_exception(pyre_object::gc_roots::shadow_stack_get(index) as i64);
+    if let Some(ref guard) = parked.backend {
+        store_jit_exception(guard.get().0 as i64);
     }
 }
 
@@ -974,9 +968,8 @@ fn unpark_residual_call_exception(parked: ParkedResidualException) {
 /// value visible to whatever runs next, and the next guard failure's blackhole
 /// resume reads it as its own pending raise.
 ///
-/// Declare the guard before anything else in the scope so it drops last, after
-/// every inner [`pyre_object::gc_roots::RootScope`] has unwound and the shadow
-/// stack is back to the depth [`park_residual_call_exception`] recorded.
+/// Declare the guard before anything else in the scope so it drops last and
+/// restores the caller's pair after every inner region has finished.
 pub(crate) struct ResidualExceptionScope {
     parked: Option<ParkedResidualException>,
     dbg: bool,
