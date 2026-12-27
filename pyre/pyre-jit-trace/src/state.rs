@@ -6293,12 +6293,27 @@ pub(crate) fn trace_items_block_getitem_value(
 /// codewriter, which reaches `getarrayitem_gc_*_pure` through the
 /// oopspec lowering of an immutable/foldable read (`jtransform.py:1891`);
 /// the opcode-level effect is identical.
+///
+/// `pyjitpl.py` `opimpl_getarrayitem_gc_r_pure` returns the constant when
+/// array and index are constants, and otherwise `_do_getarrayitem_gc_any`,
+/// which reads and fills the heapcache like the plain read.
 pub(crate) fn trace_items_block_getitem_value_pure(
     ctx: &mut TraceCtx,
     block: OpRef,
     index: OpRef,
 ) -> OpRef {
     let descr = pyobject_gcarray_descr();
+    let descr_idx = descr.index();
+    if block.is_constant()
+        && index.is_constant()
+        && let Some(majit_ir::Value::Ref(item)) =
+            array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Ref)
+    {
+        return ctx.const_ref(item.0 as i64);
+    }
+    if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
+        return cached;
+    }
     // Pure jitcode spellings alias the plain opimpl for profiling.
     ctx.profiler()
         .count_ops(OpCode::GetarrayitemGcR, majit_metainterp::counters::OPS);
@@ -6311,6 +6326,7 @@ pub(crate) fn trace_items_block_getitem_value_pure(
     if let Some(live_value) = array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Ref) {
         ctx.set_opref_concrete(result, live_value);
     }
+    ctx.heapcache_getarrayitem_now_known(block, index, descr_idx, result);
     result
 }
 
@@ -14920,6 +14936,23 @@ mod tests {
                 pointer != 0
             );
         }
+    }
+
+    /// `opimpl_getarrayitem_gc_r_pure` fills the heapcache via
+    /// `_do_getarrayitem_gc_any`, so a later plain read of the same item
+    /// is the same box.
+    #[test]
+    fn getitem_value_pure_fills_heapcache_for_later_plain_read() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        let block = OpRef::input_arg_ref(0);
+        let index = ctx.const_int(0);
+        let first = trace_items_block_getitem_value_pure(&mut ctx, block, index);
+        let second = trace_items_block_getitem_value_pure(&mut ctx, block, index);
+        let plain = trace_items_block_getitem_value(&mut ctx, block, index);
+        assert_eq!(first, second);
+        assert_eq!(first, plain);
+        assert_eq!(ctx.num_recorded_ops(), 1);
     }
 
     struct QmutHookGuard {

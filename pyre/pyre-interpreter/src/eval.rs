@@ -3044,7 +3044,13 @@ pub fn eval_loop(
     // `gct_direct_call`, `shadowstack.py` `push_roots` / `pop_roots`).
     // No-op when the flag is off.
     let _eval_activation = pyre_object::gc_interp::EvalActivationGuard::enter();
-    if _eval_activation.armed() {
+    // Process setup, done by the activation that ran before any trace.
+    let arm_gc_poll = if majit_metainterp::jit::we_are_jitted() {
+        false
+    } else {
+        _eval_activation.armed()
+    };
+    if arm_gc_poll {
         // Publish the process-stable configuration in the breaker word once
         // per activation, before the first dispatch. Compiled back-edges mask
         // this bit out.

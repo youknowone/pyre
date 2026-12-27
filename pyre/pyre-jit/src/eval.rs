@@ -4516,8 +4516,8 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::pyobject::TUPLE_USER_TYPE as *const _ as usize,
         tuple_user_tid,
     );
-    // `int_object_custom_trace` walks `w_class` plus mapdict `storage`
-    // through `MapdictCarrier`, so the same trace covers every
+    // `int_object_custom_trace` walks `w_class` plus the mapdict `map` and
+    // `storage` fields, so the same trace covers every
     // `_getusercls` layout whose only extra edge is that storage.
     let float_user_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::floatobject::W_FLOAT_USER_GC_TYPE_ID_CELL),
@@ -5139,13 +5139,38 @@ fn build_gc() -> Box<MiniMarkGC> {
         proxy_tid,
     );
 
-    // `_sre.SRE_Template` — last unconditional interpreter class (tid 219),
-    // before the cfg-gated posix / console tail.
+    // `_sre.SRE_Template` — unconditional interpreter class (tid 219),
+    // followed by Layout (tid 220), then the cfg-gated posix / console tail.
     register_pyre_class(
         &mut gc,
         &mut pytype_to_tid,
         <pyre_object::interp_sre::W_SRE_Template
             as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR,
+    );
+    // `typeobject.py class Layout(object)` — internal, `_immutable_ = True`.
+    // Registered immediately after `_sre.SRE_Template` (tid 219) so it takes
+    // tid 220. Layouts are built while the builtin types are set up, before
+    // the collector registers its types. Internal: `without_app_level_typedef`,
+    // matching `VersionTag`.
+    let w_layout_tid = gc.get_type_id(
+        GcTypeKey::of(&pyre_object::typeobject::LAYOUT_GC_TYPE_ID_CELL),
+        || {
+            TypeInfo::object_subclass(
+                std::mem::size_of::<pyre_object::typeobject::Layout>(),
+                object_tid,
+            )
+            .without_app_level_typedef()
+        },
+    );
+    assert_eq!(w_layout_tid, pyre_object::typeobject::LAYOUT_GC_TYPE_ID,);
+    majit_gc::GcAllocator::register_vtable_for_type(
+        &mut gc,
+        &pyre_object::typeobject::LAYOUT_TYPE as *const _ as usize,
+        w_layout_tid,
+    );
+    pytype_to_tid.insert(
+        &pyre_object::typeobject::LAYOUT_TYPE as *const _ as usize,
+        w_layout_tid,
     );
     // Register `posix.DirEntry`'s four inline GC edges and
     // `posix.ScandirIterator`'s entries-list edge. The entries in
@@ -18882,7 +18907,13 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
     // `BaseFrameworkGCTransformer.gct_direct_call`, `shadowstack.py`
     // `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots`).
     let _eval_activation = pyre_object::gc_interp::EvalActivationGuard::enter();
-    if _eval_activation.armed() {
+    // Process setup, done by the activation that ran before any trace.
+    let arm_gc_poll = if majit_metainterp::jit::we_are_jitted() {
+        false
+    } else {
+        _eval_activation.armed()
+    };
+    if arm_gc_poll {
         // Share the interpreter-path GC configuration through the dispatch
         // breaker load; the compiled back-edge mask deliberately excludes it.
         majit_ir::eval_breaker_word::set_gc_interp();

@@ -655,6 +655,10 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `fbw_rolled_back_with_effects=0` (a `JITSTATS_BADNESS_FIELDS`
     // member, gated corpus-wide).
     (
+        "_orig_reorder_and_add",
+        "mapdict.py AbstractAttribute._reorder_and_add",
+    ),
+    (
         "_orig__set_mapdict_increase_storage1",
         "mapdict.py _set_mapdict_increase_storage1",
     ),

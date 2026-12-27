@@ -641,7 +641,11 @@ impl W_StringIO {
                 )));
             }
             let own_dict = crate::baseobjspace::getdict_native(this.self_obj());
-            super::call_method_result(own_dict, "update", &[w_dict])?;
+            super::call_method_result(
+                own_dict,
+                "update",
+                &[pyre_object::gc_roots::shadow_stack_get(slot + 4)],
+            )?;
         }
         Ok(())
     }

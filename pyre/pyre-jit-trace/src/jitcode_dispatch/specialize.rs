@@ -2132,7 +2132,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
 /// what re-proves it on every execution.  One variant per layout whose
 /// non-allocating dictionary peek that predicate covers.
 enum ShadowGuard {
-    /// A `W_ObjectObject` receiver: pin the mapdict map, so adding
+    /// A receiver whose map holds its dictionary: pin the map, so adding
     /// `obj.<name>` grows the map chain and side-exits.
     InstanceMap(pyre_object::mapdict::MapRef),
     /// A `W_BaseException` receiver: pin `w_dict` at null, so the lazy
@@ -2152,8 +2152,10 @@ unsafe fn walker_classify_shadow_guard(
     concrete_obj: pyre_object::PyObjectRef,
 ) -> Option<ShadowGuard> {
     unsafe {
-        if pyre_object::is_instance(concrete_obj) {
-            let map = (*(concrete_obj as *const pyre_object::W_ObjectObject)).map;
+        if pyre_object::is_instance(concrete_obj)
+            || pyre_interpreter::objspace::std::mapdict::has_mapdict_dict_support(concrete_obj)
+        {
+            let map = pyre_interpreter::objspace::std::mapdict::instance_map_word(concrete_obj);
             if map.is_null() {
                 return None;
             }
@@ -5838,15 +5840,16 @@ const BINARY_SLICE_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "BINARY-SLICE-SUBWALK",
 };
 
-/// STORE_ATTR residual: walk `baseobjspace::setattr`.
+/// STORE_ATTR residual: walk `runtime_ops::store_attr_value`, the opcode's
+/// own frame above `space.setattr`.
 ///
 /// Flatten lowers the opcode to `bh_store_attr_fn`, a MayForce pointer
-/// with no jitcode of its own. The portal never calls `space.setattr`;
-/// the descent looks the body up by this graph key. `w_name` is the
+/// with no jitcode of its own. The portal never calls that body;
+/// the descent looks it up by this graph key. `w_name` is the
 /// interned `co_names_w[namei]` (`pyopcode.py getname_w`), a trace
 /// constant. Not a spec-fold row.
 const SETATTR_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_interpreter::baseobjspace::setattr",
+    path: "pyre_interpreter::runtime_ops::store_attr_value",
     decline_tag: "SETATTR-SUBWALK",
 };
 
@@ -6010,7 +6013,8 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
-    // STORE_ATTR has nothing left to do once `space.setattr` returns, so the
+    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
+    // `STORE_ATTR` has nothing left to do once `space.setattr` returns, so the
     // helper is its own `MIFrame` (`pyjitpl.py` `perform_call` / `newframe`)
     // and `capture_resumedata` numbers it. `UnboxedPlainAttribute.
     // _switch_map_and_write_increase_storage1` (`mapdict.py`) sets the map
@@ -6025,7 +6029,6 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     ) else {
         return Ok(None);
     };
-    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
     run_prepared_orthodox_descent(
         ctx,
         op_pc,
@@ -6036,6 +6039,71 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
         dst,
         dst_bank,
         &SETATTR_DESCENT,
+        None,
+    )
+}
+
+/// STORE_SUBSCR residual: walk `runtime_ops::store_subscr_value`, the opcode's
+/// own frame above `space.setitem`. The graph key follows [`SETATTR_DESCENT`].
+/// Not a spec-fold row.
+const SETITEM_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::runtime_ops::store_subscr_value",
+    decline_tag: "SETITEM-SUBWALK",
+};
+
+/// Walk `space.setitem` for a STORE_SUBSCR into an instance `__dict__` that
+/// still reads and writes the map (`mapdict.py MapDictStrategy.setitem`) with
+/// an exact `str` key. Declines when the body is missing or the walk does not
+/// finish; the residual stays.
+pub(crate) fn try_walker_orthodox_setitem<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'v' {
+        return Ok(None);
+    }
+    let &[obj_op, key_op, value_op] = r_args else {
+        return Ok(None);
+    };
+    let (Some(obj), Some(key), Some(value)) = (
+        walker_concrete_ref_object(ctx, obj_op),
+        walker_concrete_ref_object(ctx, key_op),
+        walker_concrete_ref_object(ctx, value_op),
+    ) else {
+        return Ok(None);
+    };
+    let writes_map = unsafe {
+        pyre_object::is_exact_type(obj, &pyre_object::DICT_TYPE)
+            && pyre_object::is_exact_type(key, &pyre_object::STR_TYPE)
+            && pyre_object::w_dict_get_strategy(obj).strategy_kind()
+                == pyre_object::dictmultiobject::StrategyKind::Map
+    };
+    if !writes_map || take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    // The store lands in the instance behind the dict, not in an operand.
+    fbw_binop_rewind_refuse_commit(ctx, op_pc, None)?;
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &SETITEM_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[(obj_op, obj), (key_op, key), (value_op, value)],
+        &[],
+        dst,
+        dst_bank,
+        &SETITEM_DESCENT,
         None,
     )
 }
@@ -6681,6 +6749,17 @@ const FUNCCALL_FLAT_FROM_ARGS_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "HELPER-REACHED-FUNCCALL-FLAT",
 };
 
+/// `function.py Function.funccall` FLATPYCALL arm of the graphs whose
+/// `*args_w` is one or two words.
+const FUNCCALL_FLAT_1_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_flat_1",
+    decline_tag: "HELPER-REACHED-FUNCCALL-FLAT-1",
+};
+const FUNCCALL_FLAT_2_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_flat_2",
+    decline_tag: "HELPER-REACHED-FUNCCALL-FLAT-2",
+};
+
 /// `descroperation.py get_and_call_function`.
 const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::get_and_call_function",
@@ -6693,6 +6772,8 @@ const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
 pub(crate) enum HelperReachedFunccallBody {
     FunccallResult,
     FunccallFlatFromArgs,
+    /// The arguments are separate words, not a `GcArray`.
+    FunccallFlatWords,
     GetAndCallFunction,
 }
 
@@ -6753,6 +6834,24 @@ pub(crate) fn jitcode_is_funccall_flat_from_args(
     )
 }
 
+/// True when `sub_body` is `funccall_flat_1` or `funccall_flat_2`.
+pub(crate) fn jitcode_is_funccall_flat_words(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    static CACHE_1: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    static CACHE_2: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    [
+        (&CACHE_1, FUNCCALL_FLAT_1_DESCENT.path),
+        (&CACHE_2, FUNCCALL_FLAT_2_DESCENT.path),
+    ]
+    .into_iter()
+    .any(|(cache, path)| {
+        jitcode_matches_pathed_descent_cached(pool, sub_index, sub_body, cache, path)
+    })
+}
+
 /// True when `sub_body` is `descroperation.py get_and_call_function`.
 pub(crate) fn jitcode_is_get_and_call_function(
     pool: super::RawDescrPool<'_>,
@@ -6783,6 +6882,8 @@ pub(crate) fn helper_reached_funccall_body(
         Some(HelperReachedFunccallBody::FunccallResult)
     } else if jitcode_is_funccall_flat_from_args(pool, sub_index, sub_body) {
         Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
+    } else if jitcode_is_funccall_flat_words(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::FunccallFlatWords)
     } else if jitcode_is_get_and_call_function(pool, sub_index, sub_body) {
         Some(HelperReachedFunccallBody::GetAndCallFunction)
     } else {

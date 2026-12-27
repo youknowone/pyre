@@ -6147,7 +6147,9 @@ fn make_mapdict_quasi_descr_group(
     )
 }
 
-/// `mapdict.py AbstractAttribute._immutable_fields_ = ['terminator']`.
+/// `mapdict.py AbstractAttribute._immutable_fields_ = ['terminator']`, plus
+/// the `class` word that stands for `rclass.py OBJECT.typeptr`, which is
+/// immutable too.
 /// Never allocated on its own. A map node read through it carries the
 /// type id of its own struct, so the group is headerless like those of
 /// the nodes.
@@ -6163,7 +6165,7 @@ static ABSTRACT_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGrou
                 offset: core::mem::offset_of!(AbstractAttribute, class),
                 field_size: core::mem::size_of::<pyre_object::mapdict::MapClass>(),
                 field_type: Type::Int,
-                is_immutable: false,
+                is_immutable: true,
                 is_quasi_immutable: false,
                 flag: ArrayFlag::Unsigned,
                 virtualizable: false,
@@ -6324,7 +6326,7 @@ pub fn cell_family_mutate_ever_mutated_descr() -> DescrRef {
 // `field_sanity_load` / `bh_getfield_gc_i` only handle power-of-two widths;
 // `typ` is a class pointer, so its size must be exactly the word size.
 const _: () = assert!(
-    core::mem::size_of::<std::cell::Cell<pyre_interpreter::objspace::std::mapdict::UnboxType>>()
+    core::mem::size_of::<std::cell::Cell<pyre_object::mapdict::UnboxType>>()
         == core::mem::size_of::<usize>()
 );
 
@@ -13477,7 +13479,7 @@ mod tests {
     fn mapdict_mutate_descr_for_field_is_the_group_mutate_row() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
-            CachedAttributeHolder, PlainAttribute, Terminator, UnboxType, UnboxedPlainAttribute,
+            CachedAttributeHolder, PlainAttribute, Terminator, UnboxedPlainAttribute,
         };
         let cases: &[(
             DescrRef,
@@ -13530,7 +13532,7 @@ mod tests {
                 holder_mutate_typ_descr(),
                 "typ",
                 core::mem::offset_of!(CachedAttributeHolder, typ),
-                core::mem::size_of::<std::cell::Cell<UnboxType>>(),
+                core::mem::size_of::<std::cell::Cell<pyre_object::mapdict::UnboxType>>(),
                 Type::Ref,
                 &*HOLDER_DESCR_GROUP,
             ),
@@ -13601,6 +13603,13 @@ mod tests {
             let slot = descr.as_field_descr().unwrap().index_in_parent();
             assert!(slot >= prefix, "slot {slot} aliases an inherited field");
         }
+        for descr in &ABSTRACT_ATTRIBUTE_DESCR_GROUP.field_descrs {
+            let sd = descr.get_parent_descr().expect("parent");
+            let sd = sd.as_size_descr().expect("headerless SizeDescr");
+            assert!(sd.headerless() && !sd.is_gc_managed());
+            assert!(descr.is_immutable() && !descr.is_quasi_immutable());
+        }
+        assert!(mapdict_group_for_owner("mapdict::AbstractAttribute").is_some());
         assert!(mapdict_group_for_owner("Terminator").is_none());
         assert!(mapdict_group_for_owner("ullbc::Terminator").is_none());
         assert!(mapdict_group_for_owner("mapdict::Terminator").is_some());
@@ -13635,7 +13644,7 @@ mod tests {
         assert_eq!(terminator_sd.type_id(), 0);
         assert!(terminator_fd.is_immutable());
         assert!(!terminator.is_quasi_immutable());
-        assert!(!class_fd.is_immutable());
+        assert!(class_fd.is_immutable());
         assert!(!class.is_quasi_immutable());
         assert!(std::ptr::eq(
             mapdict_group_for_owner("mapdict::AbstractAttribute").expect("owner"),
@@ -17417,7 +17426,7 @@ mod tests {
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
         use pyre_object::mapdict::{
-            CachedAttributeHolder, PlainAttribute, Terminator, UnboxType, UnboxedPlainAttribute,
+            CachedAttributeHolder, PlainAttribute, Terminator, UnboxedPlainAttribute,
         };
 
         let cases: &[(&[&str], &str, usize, usize, Type, bool, DescrRef)] = &[
@@ -17528,7 +17537,7 @@ mod tests {
                 ],
                 "typ",
                 core::mem::offset_of!(CachedAttributeHolder, typ),
-                core::mem::size_of::<std::cell::Cell<UnboxType>>(),
+                core::mem::size_of::<std::cell::Cell<pyre_object::mapdict::UnboxType>>(),
                 Type::Ref,
                 true,
                 holder_typ_descr(),
@@ -19507,6 +19516,20 @@ fn publish_pyre_class_vtables_inner() {
         "pyre_object::weakref::GcWeakrefBox",
         &pyre_object::weakref::GC_WEAKREF_BOX_TYPE as *const _ as usize,
         &pyre_object::weakref::GC_WEAKREF_BOX_GC_TYPE_ID_CELL,
+    );
+    // `typeobject.py class Layout(object)` is internal too, and
+    // `W_TypeObject.layout?` folds to a constant Layout.
+    publish(
+        "pyre_object::typeobject::Layout",
+        &pyre_object::typeobject::LAYOUT_TYPE as *const _ as usize,
+        &pyre_object::typeobject::LAYOUT_GC_TYPE_ID_CELL,
+    );
+    // `dictproxyobject.py class W_DictProxyObject(W_Root)` declares its layout
+    // by hand, without `#[pyre_class]`.
+    publish(
+        "pyre_object::dictproxyobject::W_DictProxyObject",
+        &pyre_object::pyobject::MAPPING_PROXY_TYPE as *const _ as usize,
+        &pyre_object::dictproxyobject::W_DICT_PROXY_GC_TYPE_ID_CELL,
     );
     let mut gc = majit_ir::descr::gc_cache().lock();
     for (hash, vtable, tid) in rows {

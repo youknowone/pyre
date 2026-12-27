@@ -12917,6 +12917,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if try_walker_orthodox_store_subscr(ctx, op.pc, &r_args)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
         }
+        if let Some(outcome) = try_walker_orthodox_setitem(ctx, op.pc, &r_args, dst, dst_bank)? {
+            fbw_mark_foriter_body_effect_since_consume();
+            fbw_bump_executed_effect("store_subscr_descent");
+            return Ok((outcome, op.next_pc));
+        }
         if let Some(outcome) = try_walker_orthodox_setslice(ctx, op.pc, &r_args, dst, dst_bank)? {
             fbw_mark_foriter_body_effect_since_consume();
             fbw_bump_executed_effect("setslice_descent");
@@ -14602,6 +14607,14 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 .is_some()
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
+                }
+                // `callmethod.py LOAD_METHOD`'s fallback is
+                // `space.getattr(w_obj, w_name)` with an empty self slot,
+                // which the paired `load_method_self` computes.
+                if let Some(outcome) =
+                    try_walker_orthodox_getattr(ctx, op.pc, &r_args, &i_args, dst, dst_bank)?
+                {
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }

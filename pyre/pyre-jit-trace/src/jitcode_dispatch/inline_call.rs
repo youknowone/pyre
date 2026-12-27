@@ -71,6 +71,17 @@ enum DefaultsRepr {
     PairObject,
 }
 
+/// Whether the guard operand is a live function other than the resolved
+/// callee. Its class and code are what the trace pins, so its defaults are not
+/// the callee's.
+fn guard_operand_is_another_function(
+    guards_the_callee_function: bool,
+    guard_value: pyre_object::PyObjectRef,
+    callable: pyre_object::PyObjectRef,
+) -> bool {
+    guards_the_callee_function && !std::ptr::eq(guard_value, callable)
+}
+
 struct PositionalDefaultsInline {
     tuple: pyre_object::PyObjectRef,
     /// Shadow slot of the `defs_w?[*]` list on the caller's long-lived
@@ -12785,6 +12796,18 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     {
         return Ok(None);
     }
+    // `getattr_surrogate`, the arm a name with a lone surrogate takes, is
+    // `dont_look_inside`. The attribute reads consulted after this descent
+    // key on the WTF-8 name and record the lookup.
+    if !is_call_kw
+        && pyre_interpreter::builtins::is_builtin_getattr_function(callable_operand)
+        && let Some(&ConcreteValue::Ref(w_name)) = arg_concretes.get(3)
+        && !w_name.is_null()
+        && unsafe { pyre_object::is_exact_type(w_name, &pyre_object::pyobject::STR_TYPE) }
+        && !unsafe { pyre_object::unicodeobject::w_str_is_utf8(w_name) }
+    {
+        return Ok(None);
+    }
     // `try_walker_trace_exception_new` turns `Exc(args)` into a virtual
     // instance the raise fold can chain, which an instance built by a descent
     // of `type.__call__` is not.  A keyword call is not that CallFn
@@ -17745,19 +17768,15 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     let positional_defaults = if scope_already_bound || missing.is_empty() {
         None
     } else {
-        // The defaults are read live off `callable_guard_op` below, while the
-        // tuple they are checked against comes from `callable`.  Those are the
-        // same object for an ordinary call, but not for a specializer that
-        // resolves an app-level method behind a builtin: `str(e)` reaching an
-        // exception subclass's `__str__` passes the CALL's own operand — the
-        // `str` builtin — as the guard operand while `callable` is the resolved
-        // `Function`.  Reading `Function.defs_w` off that operand loads
-        // whatever sits at the same offset in another type, so decline the
-        // inline rather than emit the load.  Measured on a `__str__(self,
-        // value=7)` of an `Exception` subclass: 122 bridges and 24480 guard
-        // failures over 50000 iterations, against 0 and 1 for the same loop
-        // with no defaulted parameter.
-        if pinned_obj(&guard_value_pin, callable_guard_value) != live_callable() {
+        // The defaults are read live off `function_box_op` below, while the
+        // tuple they are checked against comes from `callable`. A guard
+        // operand that is another function carrying this code (two closures
+        // minted from one `def`) holds its own `defs_w`, so decline it.
+        if guard_operand_is_another_function(
+            guards_the_callee_function,
+            pinned_obj(&guard_value_pin, callable_guard_value),
+            live_callable(),
+        ) {
             return Ok(None);
         }
         let Some(defaults) = (unsafe {
@@ -17788,15 +17807,13 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     let kwonly_defaults = if scope_already_bound || kwonly_count == 0 {
         None
     } else {
-        // The dict is read off `callable_guard_op` while the resolve below
-        // reads it off `callable`, so unless the two name the same object the
-        // walk would stamp one function's defaults onto the other's live
-        // reads.  `guards_the_callee_function` is not that test: it proves the
-        // pinned object is *a* function carrying this code, which two closures
-        // minted from one `def` both are.  It is also not the test to gate on
-        // — a module-level callee reaches here with its function baked, which
-        // clears the flag and is the ordinary shape, not a corner.
-        if pinned_obj(&guard_value_pin, callable_guard_value) != live_callable() {
+        // The dict is read off `function_box_op` while the resolve below
+        // reads it off `callable`; the positional arm above states the rule.
+        if guard_operand_is_another_function(
+            guards_the_callee_function,
+            pinned_obj(&guard_value_pin, callable_guard_value),
+            live_callable(),
+        ) {
             return resolved_inline_decline(op.pc, line!());
         }
         // Seeding from baked cells stands on a `GuardValue` that `w_kw_defs`
@@ -18422,7 +18439,17 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
         }
     }
-    let function_box_op = cell_callee_op.unwrap_or(callable_guard_op);
+    // The box naming the callee `Function`. A specializer that resolves an
+    // app-level method behind another operand (`C(...)` reaching `__init__`,
+    // `str(e)` reaching an exception subclass's `__str__`) guards that operand,
+    // and its own type-version pin makes the resolved function a constant.
+    let function_box_op = match cell_callee_op {
+        Some(cell_callee_op) => cell_callee_op,
+        None if pinned_obj(callable_guard_value_pin, callable_guard_value) == live_callable() => {
+            callable_guard_op
+        }
+        None => ctx.trace_ctx.const_ref(live_callable() as i64),
+    };
     let pin_function_typ =
         |ctx: &mut WalkContext<'_, '_, Sym>, fn_op: OpRef| -> Result<(), DispatchError> {
             if !pin_function_class {
@@ -21779,7 +21806,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(concrete_super) = walker_concrete_ref_object(ctx, global_super) else {
@@ -21833,9 +21860,6 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     };
     if nparams != 1 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21966,7 +21990,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(concrete_proxy) = walker_concrete_ref_object(ctx, proxy) else {
@@ -22002,9 +22026,6 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     };
     if nparams != 1 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22209,7 +22230,7 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         pyre_object::PyObjectRef,
     )>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -22237,15 +22258,22 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     else {
         return Ok(None);
     };
-    let Some((w_code, nparams, has_closure)) = (unsafe { resolve_inlinable_callee(fget) }) else {
-        return Ok(None);
-    };
-    if nparams != 1 {
-        return Ok(None);
-    }
-    // Decided once per callee on its jitcode payload; `None` means no body or
-    // descr pool, which this route declines on either way.
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
+    // `W_Property.get` runs `space.call_function(self.w_fget, w_obj)`. An `fget`
+    // that is an instance answers it with its class's `__call__`
+    // (`descroperation.py call_args`), so it is that function's first argument.
+    let mut instance_call = None;
+    let (callee, w_code, nparams, has_closure) =
+        if let Some((w_code, nparams, has_closure)) = unsafe { resolve_inlinable_callee(fget) } {
+            (fget, w_code, nparams, has_closure)
+        } else if let Some((method, w_class, _, w_code, nparams, has_closure)) =
+            unsafe { resolve_instance_dunder_call(fget) }
+        {
+            instance_call = Some(w_class);
+            (method, w_code, nparams, has_closure)
+        } else {
+            return Ok(None);
+        };
+    if nparams != 1 + usize::from(instance_call.is_some()) {
         return Ok(None);
     }
     // Every guard and the slot pin below can minor-collect.
@@ -22254,6 +22282,9 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let descr_pin = residual_call::owner_root_if_gc(w_descr as usize);
     let fget_pin = residual_call::owner_root_if_gc(fget as usize);
     let code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let callee_pin = residual_call::owner_root_if_gc(callee as usize);
+    let call_class_pin =
+        instance_call.and_then(|w_class| residual_call::owner_root_if_gc(w_class as usize));
     let name_pin = builtin_guards
         .and_then(|(.., concrete_name)| residual_call::owner_root_if_gc(concrete_name as usize));
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
@@ -22300,6 +22331,24 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         pinned_obj(&descr_pin, w_descr),
         crate::descr::property_fget_descr(),
     )?;
+    if let Some(w_class) = instance_call {
+        // `space.lookup(w_fget, '__call__')` promotes the callable's type; an
+        // `ObjectMutableCell` entry changes without a new version tag, so its
+        // payload is read and promoted.
+        walker_guard_exception_attr_slot(
+            ctx,
+            op.pc,
+            fget_const,
+            pinned_obj(&fget_pin, fget),
+            pinned_obj(&call_class_pin, w_class),
+        )?;
+        let w_class = pinned_obj(&call_class_pin, w_class);
+        if let Some((cell, expected)) =
+            unsafe { inline_attr_cell_guard(w_class, "__call__", pinned_obj(&callee_pin, callee)) }
+        {
+            walker_promote_object_mutable_cell(ctx, op.pc, cell, expected)?;
+        }
+    }
     // Reading the hook can collect, so it comes before the re-reads.
     let hook = if instance_receiver {
         walker_read_getattr_hook(ctx, pinned_obj(&type_pin, w_type))
@@ -22310,15 +22359,20 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
     let w_type = pinned_obj(&type_pin, w_type);
     let fget = pinned_obj(&fget_pin, fget);
+    let callee = pinned_obj(&callee_pin, callee);
     let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let hook = hook.map(|(hook_op, w_hook)| (hook_op, pinned_obj(&hook_pin, w_hook)));
-    // `[fget, <self-placeholder>, obj]`: the method-form call header the inline
-    // plumbing expects (`callable`, unused self slot, then the receiver).
-    let arg_concretes = vec![
-        ConcreteValue::Ref(fget),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_obj),
-    ];
+    let mut callee_args = vec![obj];
+    let mut callee_arg_concretes = vec![ConcreteValue::Ref(concrete_obj)];
+    if instance_call.is_some() {
+        callee_args.insert(0, fget_const);
+        callee_arg_concretes.insert(0, ConcreteValue::Ref(fget));
+    }
+    // `[callee, <self-placeholder>, args...]`: the method-form call header the
+    // inline plumbing expects (`callable`, unused self slot, the arguments).
+    let mut arg_concretes = vec![ConcreteValue::Ref(callee), ConcreteValue::Null];
+    arg_concretes.extend_from_slice(&callee_arg_concretes);
+    let callee_const = ctx.trace_ctx.const_ref(callee as i64);
     let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
     let inlined = try_walker_inline_accessor_call(
         ctx,
@@ -22326,12 +22380,12 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         code,
         'r',
         dst,
-        fget,
-        fget_const,
-        fget,
+        callee,
+        callee_const,
+        callee,
         arg_concretes,
-        vec![obj],
-        vec![ConcreteValue::Ref(concrete_obj)],
+        callee_args,
+        callee_arg_concretes,
         None,
         w_code,
         nparams,
@@ -22377,7 +22431,7 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
@@ -22398,9 +22452,6 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     // `get_and_call_function`'s exact-Function arm supplies precisely the
     // descriptor, receiver and receiver type.
     if nparams != 3 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22553,7 +22604,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
@@ -22581,9 +22632,6 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     };
     // `DescrOperation.get` calls `__get__(descr, obj, type)`.
     if nparams != 3 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22981,7 +23029,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(mut concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -23212,7 +23260,7 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(mut concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -23739,7 +23787,7 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor {
         return Ok(None);
     }
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -23760,20 +23808,6 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
         return Ok(None);
     };
     if nparams != 2 {
-        return Ok(None);
-    }
-    let Some(_) = crate::state::sub_jitcode_body_for_code(w_code) else {
-        return Ok(None);
-    };
-    // Decided once per callee on its jitcode payload; `None` means no body or
-    // descr pool, which this route declines on either way.
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    let Some(_) = crate::state::sub_jitcode_descr_pool_for_code(w_code) else {
-        return Ok(None);
-    };
-    if body_facts.exc_override_has_nested_call {
         return Ok(None);
     }
 
@@ -23907,10 +23941,7 @@ pub(crate) fn prepare_walker_inline_index<Sym: WalkSym>(
     // `[obj, start, stop]`, so a guard in the inlined body resumes in the
     // helper section rather than re-entering a CALL that would run
     // `__index__` twice. `index_inline_sample_safe` is the remaining re-run
-    // predicate. Other specializers (`try_walker_inline_type_call`,
-    // `..._property_get`, `..._property_set`) still
-    // decline `inline_subwalk`; this one is the nested `_index` those
-    // CallStack arms exist for.
+    // predicate.
     if !ctx.is_authoritative_executor {
         index_prepare_diag("not-authoritative");
         return None;
@@ -24419,7 +24450,9 @@ pub(crate) fn try_walker_inline_truth_bool<Sym: WalkSym>(
     else {
         decline!("no __bool__");
     };
-    let base = unsafe { pyre_object::get_instantiate(&*(*concrete_receiver).ob_type) };
+    let base = unsafe {
+        pyre_object::get_instantiate(&*pyre_object::layout_base((*concrete_receiver).ob_type))
+    };
     if !base.is_null()
         && let Some(inherited) =
             (unsafe { pyre_interpreter::baseobjspace::lookup_in_type(base, "__bool__") })
@@ -37601,6 +37634,24 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
                 return None;
             }
             unpack_helper_funccall_gcarray(ctx, array_op, nparams)
+        }
+        super::specialize::HelperReachedFunccallBody::FunccallFlatWords => {
+            // `funccall_flat_1(func, code, w0)` / `funccall_flat_2(func,
+            // code, w0, w1)`: the positionals follow the matching `PyCode`.
+            let (skipped_code, rest) = skip_matching_funccall_pycode(ctx, w_code, rest);
+            if !skipped_code || rest.len() != nparams {
+                return None;
+            }
+            let concretes = rest
+                .iter()
+                .map(|&arg| {
+                    let obj = walker_concrete_ref_object(ctx, arg)?;
+                    Some(ConcreteValue::Ref(super::specialize::live_box_ref(
+                        ctx, arg, obj,
+                    )))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((rest.to_vec(), concretes))
         }
         super::specialize::HelperReachedFunccallBody::GetAndCallFunction => {
             // `descroperation.py get_and_call_function(w_descr, w_obj, w_type,

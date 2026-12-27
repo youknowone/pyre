@@ -41865,6 +41865,23 @@ fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
         Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
     );
 
+    for (path, arg_classes) in [
+        ("pyre_interpreter::function::funccall_flat_1", "rrr"),
+        ("pyre_interpreter::function::funccall_flat_2", "rrrr"),
+    ] {
+        let words = crate::jitcode_runtime::pathed_jitcode(path)
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
+        assert!(words.try_body().is_some(), "{path} body must be assembled");
+        assert_eq!(words.calldescr().arg_classes, arg_classes);
+        assert_eq!(words.calldescr().result_type, 'r');
+        let sub = super::sub_jitcode_body_by_index(words.index())
+            .unwrap_or_else(|| panic!("{path} sub-body must assemble"));
+        assert_eq!(
+            helper_reached_funccall_body(RawDescrPool::Global, words.index(), &sub),
+            Some(HelperReachedFunccallBody::FunccallFlatWords)
+        );
+    }
+
     let get = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::get_and_call_function",
     )
