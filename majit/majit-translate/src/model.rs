@@ -3415,7 +3415,7 @@ pub struct Block {
     /// that block boundary; pyre stores the analogous "exit-time"
     /// snapshot here so cross-block reads in successors can derive
     /// `Link.args` retroactively.
-    pub framestate: Option<FrameState>,
+    pub framestate: Option<Box<FrameState>>,
 }
 
 /// Locals snapshot captured at a block boundary — see `Block.framestate`
@@ -10846,7 +10846,35 @@ impl FuncEffects {
 /// is the `specialize.py default_specialize` cache key: `AccessDirect` is
 /// `(AccessDirect, None)`, `Regular` is every other graph. Alias spellings
 /// of one source funcobj resolve to the same `GraphKey`.
-pub type GraphKey = (Option<String>, String, crate::parse::GraphSpecialization);
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct GraphKey {
+    parts: std::rc::Rc<(Option<String>, String, crate::parse::GraphSpecialization)>,
+}
+
+impl GraphKey {
+    pub fn new(
+        identity: Option<String>,
+        name: String,
+        specialization: crate::parse::GraphSpecialization,
+    ) -> Self {
+        Self {
+            parts: std::rc::Rc::new((identity, name, specialization)),
+        }
+    }
+}
+
+impl std::ops::Deref for GraphKey {
+    type Target = (Option<String>, String, crate::parse::GraphSpecialization);
+    fn deref(&self) -> &Self::Target {
+        self.parts.as_ref()
+    }
+}
+
+impl std::fmt::Debug for GraphKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
 
 /// [`GraphKey`] of a funcobj from the same components `FunctionGraph::graph_key`
 /// and `semantic_function_dedup_key` read: identity (`Bookkeeper.getdesc`),
@@ -10871,7 +10899,7 @@ pub(crate) fn graph_key_of(
     } else {
         display_name.to_string()
     };
-    (identity.map(str::to_string), name, specialization)
+    GraphKey::new(identity.map(str::to_string), name, specialization)
 }
 
 /// A funcobj's flow graph, built on first demand
@@ -11815,8 +11843,12 @@ impl FunctionGraph {
             .funcobj_identity
             .as_deref()
             .or(self.source_identity.as_deref());
-        let (id, name, spec) = graph_key_of(identity, &self.name, self.specialization);
-        (id.or_else(|| self.owner_root.clone()), name, spec)
+        let key = graph_key_of(identity, &self.name, self.specialization);
+        if key.0.is_some() || self.owner_root.is_none() {
+            key
+        } else {
+            GraphKey::new(self.owner_root.clone(), key.1.clone(), key.2)
+        }
     }
 
     /// Append one hint token and project a policy token onto `func`.
@@ -11964,7 +11996,7 @@ impl FunctionGraph {
             operations: Vec::new(),
             exitswitch: None,
             exits: Vec::new(),
-            framestate: Some(fs.clone()),
+            framestate: Some(Box::new(fs.clone())),
             dead: false,
         });
         id
