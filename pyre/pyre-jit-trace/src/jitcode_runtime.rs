@@ -6246,8 +6246,10 @@ mod tests {
     /// `0` if `err` is `None` after `return_trace`, and `1` otherwise; it is
     /// never `None` when `return_trace` raised. The test follows the jumps,
     /// because `constfold.py` puts the constants on the links and the order
-    /// of the blocks says nothing. `err` is what a path tests last before
-    /// `return_trace`, and is followed from there to its next test.
+    /// of the blocks says nothing. `err` is the error a path makes before
+    /// `return_trace`, or else what it tests last there unless
+    /// `return_trace` takes that value, and is followed from there to its
+    /// next test.
     ///
     /// `ExecutionContext.leave` has no `@jit.dont_look_inside`;
     /// `policy.look_inside_graph` looks inside it, so the call is an
@@ -6525,6 +6527,19 @@ mod tests {
             }
             let mut next = state;
             next.returned |= is_return_trace;
+            // The value tested last was `w_exitvalue`, which `return_trace`
+            // takes. A path with one has no error.
+            if is_return_trace
+                && op.operands.iter().any(|operand| {
+                    matches!(operand, ResolvedOperand::RefList(refs)
+                        if refs.iter().any(|(reg, _)| next.err.contains(reg)))
+                })
+            {
+                next.err.clear();
+                next.err_fields.clear();
+                next.err_slots.clear();
+                next.err_is_none = Some(true);
+            }
             let callee = by_pc_callee(pc).unwrap_or_default();
             let int_arg = op.operands.iter().find_map(|operand| match operand {
                 ResolvedOperand::IntList(ints) => Some(ints.first()?.0),
@@ -6562,13 +6577,25 @@ mod tests {
                     }
                 }
                 Some(ResolvedResult::Ref { reg }) => {
+                    // `PyError::raw` and `PyError::from_raw` hand the word on.
+                    let is_rewrap =
+                        callee.ends_with("PyError::raw") || callee.ends_with("PyError::from_raw");
                     let source = match op.operands.first() {
                         Some(ResolvedOperand::RefReg { reg, .. }) => Some(*reg),
+                        _ if is_rewrap => ref_arg,
                         _ => None,
                     };
                     // It returns a `PyError`, not an `Option`.
                     let is_new_error = callee.ends_with("PyError::from_exc_object");
+                    // The error of a handler in front of `return_trace`.
+                    if is_new_error && !next.returned {
+                        next.err.clear();
+                        next.err_fields.clear();
+                        next.err_slots.clear();
+                        next.err_is_none = Some(false);
+                    }
                     let is_err = match opname {
+                        _ if is_rewrap => source.is_some_and(|reg| next.err.contains(&reg)),
                         "ref_copy" => {
                             // A folded `err` is the constant `None`.
                             let is_constant = source.is_some_and(|reg| reg >= n_r);
@@ -6583,10 +6610,14 @@ mod tests {
                         _ if callee.ends_with("gc_roots::shadow_stack_get") => {
                             int_arg.is_some_and(|reg| next.err_slots.contains(&reg))
                         }
-                        _ => is_pin_of_err || is_new_error && next.return_trace_raised,
+                        _ => {
+                            is_pin_of_err
+                                || is_new_error && (!next.returned || next.return_trace_raised)
+                        }
                     };
                     let null = match opname {
                         _ if is_err => next.err_is_none,
+                        _ if is_rewrap => source.and_then(|reg| next.nulls.get(&reg).copied()),
                         "ref_copy" => is_null(&next.nulls, op),
                         "new" => Some(false),
                         _ => is_new_error.then_some(false),

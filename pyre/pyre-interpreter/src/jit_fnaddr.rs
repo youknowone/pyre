@@ -8438,6 +8438,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::operation_error_match_stop_iteration_mro",
         crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::operation_error_match_stop_async_iteration_mro",
+        "pyre_interpreter::operation_error_match_stop_async_iteration_mro",
+        crate::baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi,
+    );
     // `W_Zip.next_w` first/second StopIteration arms. Remaining-body of
     // `zip_two_tuple_next` still `inline_call`s these after the kind
     // `goto_if_not_int_eq`; a symbolic hash interprets the whole body
@@ -9526,20 +9532,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::w_code_get_ptr",
         crate::pycode::w_code_get_ptr,
     );
-    // Portal residual-calls these (no extracted jitcode). i64 return is
-    // one word so interpret can take the handler pc and enter `except`.
-    pa2!(
-        &mut entries,
-        "pyre_interpreter::eval::handle_exception",
-        "pyre_interpreter::handle_exception",
-        crate::eval::handle_exception,
-    );
-    pa3!(
-        &mut entries,
-        "pyre_interpreter::eval::dispatch_exception_handler",
-        "pyre_interpreter::dispatch_exception_handler",
-        crate::eval::dispatch_exception_handler,
-    );
+    // Residual of the portal's `except` matching; it has no extracted jitcode.
     pa1!(
         &mut entries,
         "pyre_interpreter::eval::is_valid_check_exc_match_class",
@@ -15716,6 +15709,17 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::operation_error_match_stop_iteration_mro"],
             match_mro
+        );
+        let match_async_mro: extern "C" fn(i64) -> i64 =
+            crate::baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi;
+        let match_async_mro = match_async_mro as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::operation_error_match_stop_async_iteration_mro"],
+            match_async_mro
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::operation_error_match_stop_async_iteration_mro"],
+            match_async_mro
         );
         let first_stopped: extern "C" fn(i64, i64) -> i64 =
             crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi;

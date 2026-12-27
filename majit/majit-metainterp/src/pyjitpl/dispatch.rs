@@ -2341,7 +2341,7 @@ where
                 ) && ctx.vable_heap_static_diverged(&info, ptr as *const u8)
                 {
                     // Residual wrote vsd/stack without forcing the token
-                    // (`dispatch_exception_handler`). Sync only those
+                    // (`handle_operation_error_unwind`). Sync only those
                     // slots — `load_fields_from_virtualizable` would
                     // replace resume Virtuals with heap ConstPtrs and
                     // fold immutable `intval` to the recording-time

@@ -11185,35 +11185,50 @@ mod tests {
         );
     }
 
-    /// `listobject.py KeyContainer` is an internal `W_Root` without a
-    /// `#[pyre_class]` app-level typedef. `publish_pyre_class_vtables`
-    /// (`heaptracker.py setup_cache_gcstruct2vtable`) must still publish its
-    /// vtable so kind-0 `get_size_descr` for `listobject::KeyContainer` is
-    /// born `is_object()` with `&KEY_CONTAINER_TYPE`.
+    /// `listobject.py KeyContainer`, `gateway.py BuiltinCode`, and `typeobject.py Layout` are
+    /// internal structs without a `#[pyre_class]` app-level typedef.
+    /// `publish_pyre_class_vtables` (`heaptracker.py setup_cache_gcstruct2vtable`)
+    /// must still publish each vtable so kind-0 `get_size_descr` is born
+    /// `is_object()` with the matching typeptr.
     #[test]
-    fn pyre_class_vtable_publish_makes_key_container_an_object() {
+    fn publish_makes_hand_registered_structs_objects() {
         let _test_gil = crate::TestGilGuard::acquire();
         publish_pyre_class_vtables();
-        let key = majit_ir::descr::path_hash("listobject::KeyContainer");
-        let expected_vtable = &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize;
-        let mut gc = majit_ir::descr::gc_cache().lock();
-        assert_eq!(
-            gc._cache_gcstruct2vtable.get(&key).map(|(vt, _)| *vt),
-            Some(expected_vtable),
-        );
-        let parent = gc.get_size_descr_fieldless(
-            majit_ir::descr::LLType::Struct(key),
-            std::mem::size_of::<pyre_object::listobject::KeyContainer>(),
-            0,
-            false,
-            majit_ir::descr::FieldlessShell::HostGroupPending,
-        );
-        let sd = parent.as_size_descr().expect("SizeDescr");
-        assert!(
-            sd.is_object(),
-            "KeyContainer parent must carry the pytype vtable"
-        );
-        assert_eq!(sd.vtable(), expected_vtable);
+        for (path, size, vtable) in [
+            (
+                "listobject::KeyContainer",
+                std::mem::size_of::<pyre_object::listobject::KeyContainer>(),
+                &pyre_object::listobject::KEY_CONTAINER_TYPE,
+            ),
+            (
+                "gateway::BuiltinCode",
+                std::mem::size_of::<pyre_interpreter::gateway::BuiltinCode>(),
+                &pyre_interpreter::gateway::BUILTIN_CODE_TYPE,
+            ),
+            (
+                "typeobject::Layout",
+                std::mem::size_of::<pyre_object::typeobject::Layout>(),
+                &pyre_object::typeobject::LAYOUT_TYPE,
+            ),
+        ] {
+            let key = majit_ir::descr::path_hash(path);
+            let expected_vtable = vtable as *const _ as usize;
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            assert_eq!(
+                gc._cache_gcstruct2vtable.get(&key).map(|(vt, _)| *vt),
+                Some(expected_vtable),
+            );
+            let parent = gc.get_size_descr_fieldless(
+                majit_ir::descr::LLType::Struct(key),
+                size,
+                0,
+                false,
+                majit_ir::descr::FieldlessShell::HostGroupPending,
+            );
+            let sd = parent.as_size_descr().expect("SizeDescr");
+            assert!(sd.is_object(), "{path} parent must carry the pytype vtable");
+            assert_eq!(sd.vtable(), expected_vtable);
+        }
     }
 
     /// `typeobject.py IntMutableCell` / `ObjectMutableCell` are hand
@@ -19516,6 +19531,16 @@ fn publish_pyre_class_vtables_inner() {
         "pyre_object::weakref::GcWeakrefBox",
         &pyre_object::weakref::GC_WEAKREF_BOX_TYPE as *const _ as usize,
         &pyre_object::weakref::GC_WEAKREF_BOX_GC_TYPE_ID_CELL,
+    );
+    // `gateway.py class BuiltinCode(Code)` has no `#[pyre_class]` typedef
+    // either. Without its typeptr and collector tid the translated
+    // `BuiltinCode` field descrs carry a minted tid, and
+    // `optimizer.py protect_speculative_field` rejects every constant
+    // builtin.
+    publish(
+        "pyre_interpreter::gateway::BuiltinCode",
+        &pyre_interpreter::gateway::BUILTIN_CODE_TYPE as *const _ as usize,
+        &pyre_interpreter::gateway::BUILTIN_CODE_GC_TYPE_ID_CELL,
     );
     // `typeobject.py class Layout(object)` is internal too, and
     // `W_TypeObject.layout?` folds to a constant Layout.

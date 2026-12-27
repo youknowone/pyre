@@ -5976,7 +5976,7 @@ impl TraceCtx {
         false
     }
 
-    /// After `dispatch_exception_handler` (`dont_look_inside_cannot_raise`)
+    /// After `handle_operation_error_unwind` (`dont_look_inside_cannot_raise`)
     /// `frame.push`es the caught exception, the heap vsd/stack have moved
     /// and the vable shadow has not. Copy only `valuestackdepth` and the
     /// newly pushed slots (`old_vsd..new_vsd`). Locals stay as the resume

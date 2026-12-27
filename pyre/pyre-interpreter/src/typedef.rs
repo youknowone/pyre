@@ -907,12 +907,6 @@ pub(crate) fn getset_fset_function(
 
 crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FSET_FUNCTION, Set, getset_fset_function);
 
-#[derive(Debug, Default)]
-pub struct Member;
-
-#[derive(Debug, Default)]
-pub struct ClassAttr;
-
 /// `pypy/interpreter/typedef.py default_identity_hash`.
 ///
 /// Exact immutable builtin values use their value-derived unique id; ordinary
@@ -36543,7 +36537,7 @@ fn init_generator_type(ns: PyObjectRef) {
         ),
         (
             "__next__",
-            crate::baseobjspace::generator_next_method,
+            crate::baseobjspace::__majit_wrap_generator_next,
             1,
             "Implement next(self).",
         ),
@@ -36562,7 +36556,7 @@ fn init_generator_type(ns: PyObjectRef) {
             "send",
             crate::gateway::make_method_descriptor_with_arity_and_doc(
                 "send",
-                crate::baseobjspace::generator_send_method,
+                crate::baseobjspace::__majit_wrap_generator_send,
                 2,
                 "send(value) -> send 'value' into generator,\nreturn next yielded value or raise StopIteration.",
             )
@@ -36759,7 +36753,7 @@ fn init_coroutine_type(ns: PyObjectRef) {
             "send",
             crate::gateway::make_method_descriptor_with_arity_and_doc(
                 "send",
-                crate::baseobjspace::generator_send_method,
+                crate::baseobjspace::__majit_wrap_generator_send,
                 2,
                 "send(arg) -> send 'arg' into coroutine,\nreturn next iterated value or raise StopIteration.",
             )

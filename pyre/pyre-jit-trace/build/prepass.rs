@@ -935,6 +935,13 @@ fn real_main() {
                     "baseobjspace",
                     "generator_frame_is_finished",
                 ]),
+                // generator.py GeneratorOrCoroutine._invoke_execute_frame;
+                // upstream looks inside it.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "generator_invoke_execute_frame",
+                ]),
                 // The dispatch jitcode's exception-edge `inline_call` target:
                 // `pyopcode.py PyFrame.handle_bytecode`'s `except
                 // OperationError` body. The portal calls it on its

@@ -7027,6 +7027,15 @@ fn jitcode_is_generatorentry_portal(sub_index: usize) -> bool {
         .is_some_and(|jc| jc.jitdriver_sd() == Some(crate::genentry_state::GENERATORENTRY_JD_INDEX))
 }
 
+/// Codewriter `inline_call` of a portal jitcode: rebuild greens/reds and
+/// enter `_opimpl_recursive_call` (`pyjitpl.py`).
+///
+/// A fresh frame (`next_instr == 0`) was filled by its caller in this
+/// trace, so its greens need no guard. A resumed frame (`next_instr != 0`,
+/// `PyFrame.resume_execute_frame`) still has live `last_instr` / `pycode`
+/// on the box: `promote_greens` (`jtransform.py`) records `int_guard_value`
+/// / `ref_guard_value` on those before the portal walk, matching
+/// `walk_generator_resume`.
 fn try_dispatch_portal_inline_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -7088,6 +7097,52 @@ fn try_dispatch_portal_inline_call<Sym: WalkSym>(
             let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
             let is_being_profiled = unsafe { (*frame).get_is_being_profiled() };
             let next_instr = unsafe { (*frame).next_instr() };
+            let mut frame = frame;
+            // `promote_greens` (`jtransform.py`) on a resumed frame
+            // (`PyFrame.resume_execute_frame`): `int_guard_value` of
+            // `last_instr`, `ref_guard_value` of `pycode`. Skip on replay
+            // (`nested_subwalk_waiting_for`); `is_being_profiled` is the
+            // dispatch-head diamond, not a guard here. A constant frame
+            // box still has a `last_instr` that changes on every resume.
+            if next_instr != 0 && !nested_subwalk_waiting_for::<Sym>(op.pc) {
+                let _roots = pyre_object::gc_roots::push_roots();
+                let frame_root = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(frame as pyre_object::PyObjectRef);
+                let code_root = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(pin.get() as pyre_object::PyObjectRef);
+                let last_instr = unsafe { (*live_generator_frame(frame_root)).last_instr };
+                let last_instr_box = crate::state::opimpl_getfield_gc_i(
+                    ctx.trace_ctx,
+                    frame_box,
+                    crate::descr::pyframe_next_instr_descr(),
+                );
+                ctx.trace_ctx
+                    .set_opref_concrete(last_instr_box, majit_ir::Value::Int(last_instr as i64));
+                if !last_instr_box.is_constant() {
+                    let expected = ctx.trace_ctx.const_int(last_instr as i64);
+                    ctx.trace_ctx
+                        .record_guard(OpCode::GuardValue, &[last_instr_box, expected]);
+                    walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+                }
+                let pycode_op = crate::state::opimpl_getfield_gc_r(
+                    ctx.trace_ctx,
+                    frame_box,
+                    crate::descr::pyframe_code_descr(),
+                );
+                let pycode = pyre_object::gc_roots::shadow_stack_get(code_root);
+                ctx.trace_ctx.set_opref_concrete(
+                    pycode_op,
+                    majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize)),
+                );
+                if !pycode_op.is_constant() {
+                    let pycode = pyre_object::gc_roots::shadow_stack_get(code_root);
+                    let pycode_const = ctx.trace_ctx.const_ref(pycode as i64);
+                    ctx.trace_ctx
+                        .record_guard(OpCode::GuardValue, &[pycode_op, pycode_const]);
+                    walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+                }
+                frame = live_generator_frame(frame_root);
+            }
             let next_instr_box = ctx.trace_ctx.const_int(next_instr as i64);
             let profiled_box = ctx.trace_ctx.const_int(i64::from(is_being_profiled));
             let pycode_box = OpRef::const_ptr(majit_ir::GcRef(pin.get()));
@@ -25224,7 +25279,7 @@ fn generator_resume_op_scan(body_code: &[u8]) -> (usize, usize, usize) {
 ///
 /// A body without a shared dispatch merge keeps the instruction-start first
 /// op (or `derive_resume_marker` at-or-before `-live-`) as the walk entry.
-fn generator_resume_marker_offset(
+pub(crate) fn generator_resume_marker_offset(
     pjc: &crate::pyjitcode::PyJitCode,
     resume_py_pc: usize,
 ) -> Option<usize> {
@@ -27138,7 +27193,7 @@ pub(crate) fn seed_portal_entry_ref_slots<Sym: WalkSym>(
 /// frame. Direct (`run_sub_jitcode_walk_from`) and nested
 /// (`SubWalkDriver::push_frame`) resumes share this so the child bank is
 /// filled once, before either walk.
-fn generator_resume_entry_seeds<Sym: WalkSym>(
+pub(crate) fn generator_resume_entry_seeds<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pjc: &crate::pyjitcode::PyJitCode,
     body: &SubJitCodeBody,
@@ -27581,6 +27636,7 @@ fn walk_generator_resume<Sym: WalkSym>(
         w_pycode: pyre_object::gc_roots::shadow_stack_get(code_root) as usize,
         frame_box,
         merge_frame_box: OpRef::NONE,
+        binds_foriter: true,
     };
     // This walk frame's own pycode (`MIFrame.setup(jitcode)`). Nested
     // helper / Python-callee frames do not inherit it: they pass 0 or
@@ -32697,7 +32753,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     let mut generator_resume = self
                         .frames
                         .last()
-                        .and_then(|frame| frame.fbw_mode.generator_resume);
+                        .and_then(|frame| frame.fbw_mode.generator_resume)
+                        .filter(|resume| resume.binds_foriter);
                     let pin_generator = generator_resume.is_some()
                         && matches!(
                             &result,
@@ -35235,7 +35292,7 @@ pub(crate) fn take_completed_nested_subwalk<Sym: WalkSym>(
 
 /// Peek whether this CALL already has a completed nested helper waiting
 /// (`take_completed_nested_subwalk` protocol, without consuming).
-fn nested_subwalk_waiting_for<Sym: WalkSym>(pc: usize) -> bool {
+pub(crate) fn nested_subwalk_waiting_for<Sym: WalkSym>(pc: usize) -> bool {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -36404,7 +36461,19 @@ pub(crate) fn run_recursive_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
     // `sub_jitcode_descr_pool_for_code` compiles (`jitcode_for`). Re-read
     // the nursery `W_Code` before storing it on the walked `InlineFrame`
     // (`gctransform/shadowstack.py` `push_roots`).
+    let incoming_w_code = inline_w_code;
     let inline_w_code = code_pin.get();
+    // Forward this body's `w_pycode` after a collection. A parent resume
+    // latch names a different `W_Code` and must stay put (`run_sub_jitcode_walk_from`
+    // filters on `w_pycode`).
+    if let Some(resume) = ctx.fbw_mode.generator_resume.as_mut()
+        && resume.w_pycode == incoming_w_code
+    {
+        resume.w_pycode = inline_w_code;
+        if !frame_ptr.is_null() {
+            resume.frame = frame_ptr as usize;
+        }
+    }
     let inline_frame = InlineFrameGuard::enter(
         ctx.session,
         inline_w_code,

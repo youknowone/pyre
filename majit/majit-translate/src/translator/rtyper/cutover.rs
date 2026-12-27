@@ -19236,13 +19236,13 @@ mod tests {
         crate::local_crates::with_local_crate_root("pyre_interpreter", || {
             let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
             let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-            let mut graph = empty_return_graph("handle_exception_with_context");
-            graph.source_identity = Some("eval::handle_exception_with_context".into());
+            let mut graph = empty_return_graph("handle_generator_error");
+            graph.source_identity = Some("eval::handle_generator_error".into());
             graph.func.jit_look_inside = Some(false);
             graph.push_hint("dont_look_inside");
             let mut graphs = crate::codewriter::call::GraphStore::default();
             let qualified = crate::parse::CallPath {
-                segments: vec!["eval".into(), "handle_exception_with_context".into()],
+                segments: vec!["eval".into(), "handle_generator_error".into()],
                 specialization: crate::parse::GraphSpecialization::Regular,
             };
             graphs.insert(qualified.clone(), graph);
@@ -19250,7 +19250,7 @@ mod tests {
                 vec![
                     "pyre_interpreter".into(),
                     "eval".into(),
-                    "handle_exception_with_context".into(),
+                    "handle_generator_error".into(),
                 ],
                 Signature::new(vec![], None, None),
                 Some("ref".to_string()),
@@ -19264,14 +19264,14 @@ mod tests {
             let qualified_entry = registry
                 .lookup(&FunctionPathKey::from_segments([
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("GraphStore spelling");
             let stub_entry = registry
                 .lookup(&FunctionPathKey::from_segments([
                     "pyre_interpreter",
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("name_path stub spelling");
             assert!(
@@ -19301,19 +19301,18 @@ mod tests {
 
             let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
             let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-            let mut graph = empty_return_graph("handle_exception_with_context");
-            graph.source_identity =
-                Some("pyre_interpreter::eval::handle_exception_with_context".into());
+            let mut graph = empty_return_graph("handle_generator_error");
+            graph.source_identity = Some("pyre_interpreter::eval::handle_generator_error".into());
             graph.func.jit_look_inside = Some(false);
             graph.push_hint("dont_look_inside");
             let qualified = crate::parse::CallPath {
-                segments: vec!["eval".into(), "handle_exception_with_context".into()],
+                segments: vec!["eval".into(), "handle_generator_error".into()],
                 specialization: crate::parse::GraphSpecialization::Regular,
             };
             let crate_path = crate::parse::CallPath::from_segments([
                 "pyre_interpreter",
                 "eval",
-                "handle_exception_with_context",
+                "handle_generator_error",
             ]);
             let decls = FuncObjDeclarations::default();
             decls.push(DeclaredFuncObj {
@@ -19333,7 +19332,7 @@ mod tests {
                 vec![
                     "pyre_interpreter".into(),
                     "eval".into(),
-                    "handle_exception_with_context".into(),
+                    "handle_generator_error".into(),
                 ],
                 Signature::new(vec![], None, None),
                 Some("ref".to_string()),
@@ -19348,13 +19347,13 @@ mod tests {
                 .lookup(&FunctionPathKey::from_segments([
                     "pyre_interpreter",
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("name_path stub spelling");
             let qualified_entry = registry
                 .lookup(&FunctionPathKey::from_segments([
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("GraphStore spelling");
             assert!(

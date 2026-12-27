@@ -7005,7 +7005,7 @@ where
                 return action;
             }
             // `dont_look_inside_cannot_raise` residuals skip the
-            // may_force finalize. `dispatch_exception_handler`
+            // may_force finalize. `handle_operation_error_unwind`
             // still `frame.push`es the caught exception, so the
             // heap vsd moves while the vable shadow does not.
             // Reload vsd/stack only — a full static reload
@@ -7431,7 +7431,7 @@ where
                 return action;
             }
             // `dont_look_inside_cannot_raise` residuals skip the
-            // may_force finalize. `dispatch_exception_handler`
+            // may_force finalize. `handle_operation_error_unwind`
             // still `frame.push`es the caught exception, so the
             // heap vsd moves while the vable shadow does not.
             // Reload vsd/stack only — a full static reload

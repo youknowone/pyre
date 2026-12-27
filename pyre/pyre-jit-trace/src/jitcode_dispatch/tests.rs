@@ -40531,6 +40531,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
         w_pycode,
         frame_box: box_a,
         merge_frame_box: OpRef::NONE,
+        binds_foriter: true,
     });
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -40605,6 +40606,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
         w_pycode,
         frame_box: box_gen,
         merge_frame_box: box_merge,
+        binds_foriter: true,
     });
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());

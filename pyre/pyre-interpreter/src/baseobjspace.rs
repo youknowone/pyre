@@ -19508,10 +19508,9 @@ pub fn unpack_into_w_portal(
                 break;
             }
             w_generator_set_started(gen_obj);
-            // Same residual `_send_ex` uses: the generator's frame runs
-            // through its own portal activation.
-            match generator_invoke_execute_frame_residual(gen_obj, frame_ptr, pyre_object::w_none())
-            {
+            // `_send_ex` calls `_invoke_execute_frame`: the generator's
+            // frame runs through its own portal activation.
+            match generator_invoke_execute_frame(gen_obj, &mut *frame_ptr, pyre_object::w_none()) {
                 Err(e) => {
                     let (stop, e) = e.matches_stop_iteration_keep();
                     if stop {
@@ -21987,6 +21986,30 @@ pub(crate) fn operation_error_match_stop_iteration_mro(
 pub extern "C" fn operation_error_match_stop_iteration_mro_jit_abi(err: i64) -> i64 {
     majit_ir::icf_identity!("baseobjspace::operation_error_match_stop_iteration_mro_jit_abi");
     operation_error_match_stop_iteration_mro(err as *mut crate::error::PyErrorObject) as i64
+}
+
+/// Twin of [`operation_error_match_stop_iteration_mro`] for
+/// `ExcKind::StopAsyncIteration`.
+#[inline(never)]
+fn operation_error_match_stop_async_iteration_mro(err: *mut crate::error::PyErrorObject) -> bool {
+    let w_type = unsafe { (*err).w_type };
+    if w_type.is_null() {
+        return false;
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    exception_match(
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+        lookup_exc_class_for_kind(ExcKind::StopAsyncIteration),
+    )
+}
+
+/// Word ABI for [`operation_error_match_stop_async_iteration_mro`].
+/// Twin of [`operation_error_match_stop_iteration_mro_jit_abi`].
+pub extern "C" fn operation_error_match_stop_async_iteration_mro_jit_abi(err: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi");
+    operation_error_match_stop_async_iteration_mro(err as *mut crate::error::PyErrorObject) as i64
 }
 
 /// `functional.py` `W_Zip.next_w` recordable leaf. Arm selection is
@@ -25496,134 +25519,99 @@ pub unsafe fn generator_frame_is_finished(
 /// exception state, execute its already-entered frame resume, finish the frame
 /// on errors, and perform the common frame/running/EC cleanup in `finally`.
 pub unsafe fn generator_invoke_execute_frame(
-    gen_obj: PyObjectRef,
+    mut gen_obj: PyObjectRef,
     frame: &mut crate::pyframe::PyFrame,
-    w_arg_or_err: PyObjectRef,
+    mut w_arg_or_err: PyObjectRef,
 ) -> PyResult {
     use pyre_object::generator::*;
-    // Own bracket: a caller that resumes in a loop (`unpack_into`) and
-    // indexes its own pins from a base does not see this call's pins.
-    let _roots = pyre_object::gc_roots::push_roots();
-    // `w_arg_or_err` is one GC local in `_invoke_execute_frame` /
-    // `execute_frame`. Reload it immediately before `execute_frame`.
-    let gen_slot = pyre_object::gc_roots::pin_roots(&[
-        gen_obj,
-        frame as *mut crate::pyframe::PyFrame as PyObjectRef,
-        w_arg_or_err,
-    ]);
-    let arg_slot = gen_slot + 2;
-    // `FrameAnchor::live` residualizes `&self` as a Ref. The anchor is one
-    // word (the depth), so that Ref is the depth itself and the walk
-    // refuses it. `frame_anchor_live` takes the depth as an int.
-    let frame_depth = crate::eval::frame_anchor_push(pyre_object::gc_roots::shadow_stack_get(
-        gen_slot + 1,
-    ) as *mut crate::pyframe::PyFrame);
-    if w_generator_is_running(pyre_object::gc_roots::shadow_stack_get(gen_slot)) {
+    if w_generator_is_running(gen_obj) {
         // generator.py GeneratorOrCoroutine._invoke_execute_frame `oefmt(space.w_ValueError, "%s already executing", self.KIND)`.
-        crate::eval::frame_anchor_release(frame_depth);
-        return Err(PyError::value_error(format!(
-            "{} already executing",
-            generator_kind(pyre_object::gc_roots::shadow_stack_get(gen_slot))
-        )));
+        return genentry_raise_already_executing(gen_obj);
     }
-    w_generator_set_running(pyre_object::gc_roots::shadow_stack_get(gen_slot), true);
+    // `self`, `frame` and `w_arg_or_err` are the GC locals. Each collecting
+    // call below roots the ones read after it.
+    let mut w_frame = frame as *mut crate::pyframe::PyFrame as PyObjectRef;
+    w_generator_set_running(gen_obj, true);
     let ec = crate::call::getexecutioncontext() as *mut crate::executioncontext::ExecutionContext;
     if !ec.is_null() {
-        (*ec).push_gen_or_coroutine(pyre_object::gc_roots::shadow_stack_get(gen_slot));
+        (*ec).push_gen_or_coroutine(gen_obj);
     }
     // generator.py:_invoke_execute_frame uses the execution context of the
     // thread resuming the generator.  Like PyPy, the suspended frame stores no
     // EC of its own; `pyframe.py execute_frame` reads the thread-owned slot at
     // this activation boundary.
-    // generator.py `_invoke_execute_frame` → `frame.execute_frame(w_arg_or_err)`.
-    // Reload `w_arg_or_err` from the shadow-stack slot immediately before
-    // the call; `execute_frame` pins it itself (`pin_resume_args!`).
     // `pyframe.py execute_frame` / `resume_execute_frame` carry no
     // `dont_look_inside`; rewritten `dispatch` is `ll_portal_runner`.
-    let executed = (*crate::eval::frame_anchor_live(frame_depth))
-        .execute_frame(Some(pyre_object::gc_roots::shadow_stack_get(arg_slot)));
-    // `generator.py` `_leak_stopiteration` / `_leak_stopasynciteration`
-    // run before the `finally`. The `Result` shell is built only after
-    // `frame_anchor` is dropped, so the return block forwards the shell
-    // with no destructor between the ctor and `returnblock`.
-    let (mut raised, yielded) = match executed {
-        Err(mut e) => {
-            generator_frame_is_finished(
-                pyre_object::gc_roots::shadow_stack_get(gen_slot),
-                &mut *crate::eval::frame_anchor_live(frame_depth),
-            );
-            let _roots = pyre_object::gc_roots::push_roots();
-            let mut e = e;
-            let slot = e.pin(&_roots);
-            let stop_iter = e.matches_stop_iteration();
-            e.reload(&_roots, slot);
-            let stop_async = if stop_iter {
-                false
-            } else if is_async_generator(pyre_object::gc_roots::shadow_stack_get(gen_slot)) {
-                e.reload(&_roots, slot);
-                let stop_async = e.matches_stop_async_iteration();
-                e.reload(&_roots, slot);
-                stop_async
+    let executed = pyre_object::with_roots!(gen_obj, w_frame, w_arg_or_err => {
+        (*(w_frame as *mut crate::pyframe::PyFrame)).execute_frame(Some(w_arg_or_err))
+    });
+    // `generator.py` `_invoke_execute_frame`: `e.match` then leak only on a
+    // hit; `frame_is_finished` is the except-arm `finally`, then `raise`.
+    let result = match executed {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let mut w_err = err.as_gc_ref();
+            // error.py OperationError.match: the kind getfield first, then the class MRO
+            let kind = (*(w_err as *mut crate::error::PyErrorObject)).kind;
+            let stop = kind == PyErrorKind::StopIteration
+                || pyre_object::with_roots!(gen_obj, w_frame, w_err => {
+                    operation_error_match_stop_iteration_mro(
+                        w_err as *mut crate::error::PyErrorObject,
+                    )
+                });
+            let err = if stop {
+                PyError::from_raw(pyre_object::with_roots!(gen_obj, w_frame, w_err => {
+                    genentry_leak_stopiteration(gen_obj, w_err as *mut crate::error::PyErrorObject)
+                }) as PyObjectRef)
+            } else if is_async_generator(gen_obj)
+                && (kind == PyErrorKind::StopAsyncIteration
+                    || pyre_object::with_roots!(gen_obj, w_frame, w_err => {
+                        operation_error_match_stop_async_iteration_mro(
+                            w_err as *mut crate::error::PyErrorObject,
+                        )
+                    }))
+            {
+                PyError::from_raw(pyre_object::with_roots!(gen_obj, w_frame, w_err => {
+                    genentry_leak_stopasynciteration(w_err as *mut crate::error::PyErrorObject)
+                }) as PyObjectRef)
             } else {
-                false
+                PyError::from_raw(w_err)
             };
-            let leaked = if stop_iter {
-                Some("StopIteration")
-            } else if stop_async {
-                Some("StopAsyncIteration")
-            } else {
-                None
-            };
-            let err = match leaked {
-                Some(leaked) => {
-                    let message = format!(
-                        "{} raised {leaked}",
-                        generator_kind(pyre_object::gc_roots::shadow_stack_get(gen_slot))
-                    );
-                    // `generator_kind` is residual. The word `leak` reads is
-                    // the slot, as `expand_pop_roots` writes it back.
-                    e.reload(&_roots, slot);
-                    leak_generator_iteration(e, &message)
-                }
-                None => e,
-            };
-            (Some(err), None)
+            let mut w_err = err.as_gc_ref();
+            pyre_object::with_roots!(gen_obj, w_frame, w_err => {
+                generator_frame_is_finished(
+                    gen_obj,
+                    &mut *(w_frame as *mut crate::pyframe::PyFrame),
+                )
+            });
+            Err(PyError::from_raw(w_err))
         }
-        Ok(value) => (None, Some(value)),
     };
     // generator.py `_invoke_execute_frame` `finally`.
-    (*crate::eval::frame_anchor_live(frame_depth)).f_backref = std::ptr::null_mut();
-    w_generator_set_running(pyre_object::gc_roots::shadow_stack_get(gen_slot), false);
+    (*(w_frame as *mut crate::pyframe::PyFrame)).f_backref = std::ptr::null_mut();
+    w_generator_set_running(gen_obj, false);
     if !ec.is_null() {
-        (*ec).pop_gen_or_coroutine(pyre_object::gc_roots::shadow_stack_get(gen_slot));
+        (*ec).pop_gen_or_coroutine(gen_obj);
     }
     // The frame body returned. A jd2 walk that aborts after this must not
     // resume the generator again.
-    // `raised` and `yielded` are mutually exclusive: `_invoke_execute_frame`
-    // re-raises or returns `w_result`. Consume them on separate arms so
-    // `to_exc_object` does not hold the other unrooted; pin the live handle
-    // / word and read it back (`gctransform/framework.py push_roots` /
-    // `pop_roots`).
-    let (note_err, note_word, result) = match (raised, yielded) {
-        (Some(mut err), _) => {
-            let slot = err.pin(&_roots);
-            let obj = if err.exc_object.is_null() {
-                err.to_exc_object()
-            } else {
-                err.exc_object
-            };
-            err.reload(&_roots, slot);
-            (true, obj as u64, Err(err))
+    match result {
+        Ok(value) => {
+            crate::call::genentry_resume_note_finish(gen_obj, false, value);
+            Ok(value)
         }
-        (None, y) => {
-            let word = y.unwrap_or(pyre_object::PY_NULL);
-            (false, word as u64, Ok(word))
+        Err(err) => {
+            let mut w_err = err.as_gc_ref();
+            let mut w_value = err.exc_object;
+            if w_value.is_null() {
+                w_value = pyre_object::with_roots!(gen_obj, w_err => {
+                    PyError::from_raw(w_err).to_exc_object()
+                });
+            }
+            crate::call::genentry_resume_note_finish(gen_obj, true, w_value);
+            Err(PyError::from_raw(w_err))
         }
-    };
-    let note_gen = pyre_object::gc_roots::shadow_stack_get(gen_slot);
-    crate::call::genentry_resume_note_finish(note_gen, note_err, note_word);
-    crate::eval::frame_anchor_release(frame_depth);
-    result
+    }
 }
 
 /// `generator.py` `_send_ex`, the `frame is None` arm:
@@ -25664,6 +25652,16 @@ pub fn genentry_raise_finished(gen_obj: PyObjectRef, w_arg_or_err: PyObjectRef) 
 }
 
 /// `generator.py` `_invoke_execute_frame`:
+/// `raise oefmt(space.w_ValueError, "%s already executing", self.KIND)`.
+#[majit_macros::dont_look_inside]
+pub fn genentry_raise_already_executing(gen_obj: PyObjectRef) -> PyResult {
+    Err(PyError::value_error(format!(
+        "{} already executing",
+        unsafe { generator_kind(gen_obj) }
+    )))
+}
+
+/// `generator.py` `_invoke_execute_frame`:
 /// `raise oefmt(space.w_TypeError, "can't send non-None value to a
 /// just-started %s", self.KIND)`.
 #[majit_macros::dont_look_inside]
@@ -25672,6 +25670,36 @@ pub fn genentry_raise_just_started(gen_obj: PyObjectRef) -> PyResult {
         "can't send non-None value to a just-started {}",
         unsafe { generator_kind(gen_obj) }
     )))
+}
+
+/// `generator.py` `_leak_stopiteration`.
+/// The error is returned as its handle and the caller raises it.
+#[majit_macros::dont_look_inside]
+pub fn genentry_leak_stopiteration(
+    gen_obj: PyObjectRef,
+    w_operr: *mut crate::error::PyErrorObject,
+) -> *mut crate::error::PyErrorObject {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let gen_slot = pyre_object::gc_roots::pin_roots(&[gen_obj, w_operr as PyObjectRef]);
+    let mut e = PyError::from_raw(pyre_object::gc_roots::shadow_stack_get(gen_slot + 1));
+    let slot = gen_slot + 1;
+    let message = format!("{} raised StopIteration", unsafe {
+        generator_kind(pyre_object::gc_roots::shadow_stack_get(gen_slot))
+    });
+    // `generator_kind` is residual. The word `leak` reads is
+    // the slot, as `expand_pop_roots` writes it back.
+    e.reload(&_roots, slot);
+    unsafe { leak_generator_iteration(e, &message) }.as_raw()
+}
+
+/// `generator.py` `_leak_stopasynciteration`.
+/// The error is returned as its handle and the caller raises it.
+#[majit_macros::dont_look_inside]
+pub fn genentry_leak_stopasynciteration(
+    w_operr: *mut crate::error::PyErrorObject,
+) -> *mut crate::error::PyErrorObject {
+    let e = PyError::from_raw(w_operr as PyObjectRef);
+    unsafe { leak_generator_iteration(e, "async generator raised StopAsyncIteration") }.as_raw()
 }
 
 /// Raise part of `generator.py` `_send_ex`'s finished arm. The caller has
@@ -25699,23 +25727,6 @@ pub fn genentry_raise_returned(gen_obj: PyObjectRef, w_result: PyObjectRef) -> P
         }
     }
     Err(stop_iteration_with_value(roots.get(gen_slot + 1)))
-}
-
-/// `generator.py` `_invoke_execute_frame(w_arg_or_err)` behind the residual
-/// ABI. The word is the sent value or an `SApplicationException`.
-///
-/// Upstream traces through `_invoke_execute_frame` into
-/// `frame.execute_frame`, where `interp_jit.py dispatch` meets the `pypyjit`
-/// merge point and `pyjitpl.py do_recursive_call` either inlines the frame
-/// or records a call of its portal. This is that call, one level up: the
-/// generator's frame runs through its own portal activation.
-#[majit_macros::dont_look_inside]
-pub fn generator_invoke_execute_frame_residual(
-    gen_obj: PyObjectRef,
-    frame: *mut crate::pyframe::PyFrame,
-    w_arg_or_err: PyObjectRef,
-) -> PyResult {
-    unsafe { generator_invoke_execute_frame(gen_obj, &mut *frame, w_arg_or_err) }
 }
 
 /// `generator.py send_ex(w_arg_or_err)`.
@@ -25908,9 +25919,9 @@ pub fn generator_send_ex_body(gen_obj: PyObjectRef, w_arg_or_err: PyObjectRef) -
         // pinned frame (`_send_ex` `frame = self.frame`).
         let frame_live =
             pyre_object::gc_roots::shadow_stack_get(frame_slot) as *mut crate::pyframe::PyFrame;
-        match generator_invoke_execute_frame_residual(
+        match generator_invoke_execute_frame(
             pyre_object::gc_roots::shadow_stack_get(gen_slot),
-            frame_live,
+            &mut *frame_live,
             pyre_object::gc_roots::shadow_stack_get(arg_slot),
         ) {
             Ok(value) => {
@@ -26391,15 +26402,15 @@ pub(crate) fn generator_next(gen_obj: PyObjectRef) -> PyResult {
     generator_send_ex(gen_obj, w_none())
 }
 
-/// __next__ method wrapper
-pub(crate) fn generator_next_method(args: &[PyObjectRef]) -> PyResult {
-    let gen_obj = if args.is_empty() {
-        pyre_object::PY_NULL
-    } else {
-        args[0]
-    };
-    generator_next(gen_obj)
+/// Gateway for generator `__next__`.
+pub fn __majit_wrap_generator_next(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    generator_send_ex(args[0], w_none())
 }
+
+crate::builtin_wrapper_descriptor!(
+    __majit_wrap_generator_next_target,
+    __majit_wrap_generator_next
+);
 
 fn require_next_receiver(
     args: &[PyObjectRef],
@@ -26713,16 +26724,15 @@ pub(crate) fn reverseseqiter_iter_method(args: &[PyObjectRef]) -> PyResult {
     Ok(unsafe { pyre_object::w_reverseseqiter_iter(obj) })
 }
 
-/// PyPy: GeneratorIterator.descr_send(w_arg)
-pub(crate) fn generator_send_method(args: &[PyObjectRef]) -> PyResult {
-    let gen_obj = if args.is_empty() {
-        pyre_object::PY_NULL
-    } else {
-        args[0]
-    };
-    let value = if args.len() > 1 { args[1] } else { w_none() };
-    generator_send_ex(gen_obj, value)
+/// Gateway for generator `send`.
+pub fn __majit_wrap_generator_send(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    generator_send_ex(args[0], args[1])
 }
+
+crate::builtin_wrapper_descriptor!(
+    __majit_wrap_generator_send_target,
+    __majit_wrap_generator_send
+);
 
 /// PyPy: GeneratorIterator.descr_throw(w_type, w_val=None, w_tb=None)
 pub(crate) fn generator_throw_method(args: &[PyObjectRef]) -> PyResult {
