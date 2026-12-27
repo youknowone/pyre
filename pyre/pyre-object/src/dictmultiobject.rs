@@ -7964,14 +7964,8 @@ pub enum DictViewKind {
 // `W_DictMultiIterValuesObject` / `W_DictMultiIterItemsObject`) line-by-line
 // port. PyPy's iterator captures the source dict + a strategy-specific
 // iterator into the entries; mutation tracking happens via the
-// `len(w_dict) != self.startlen` check inside `next_w` per
-// `:1727-1733`, which raises `RuntimeError("dictionary changed size
-// during iteration")`.
-//
-// Pyre's flat entries Vec lets us index directly; the parity-correct
-// detection compares `dict.version` against the version captured at
-// iter() time, matching PyPy's `dictversion` check in
-// `W_BaseDictMultiIterObject`.
+// `len(w_dict) != self.startlen` check inside `next_w`, which raises
+// `RuntimeError("dictionary changed size during iteration")`.
 
 pub static DICT_KEYITERATOR_TYPE: PyType = crate::pyobject::new_pytype("dict_keyiterator");
 pub static DICT_VALUEITERATOR_TYPE: PyType = crate::pyobject::new_pytype("dict_valueiterator");
@@ -8000,16 +7994,19 @@ pub static DICT_REVERSEITEMITERATOR_TYPE: PyType =
 pub struct W_BaseDictMultiIterObject {
     pub ob_header: PyObject,
     /// `BaseIteratorImplementation.__init__` `self.w_dict` — back-pointer
-    /// to the live source dict.
+    /// to the live source dict. `PY_NULL` once the walk has ended
+    /// (`self.w_dict = None`).
     pub w_dict: PyObjectRef,
     /// `BaseIteratorImplementation.__init__` `self.len = w_dict.length()`
     /// — captures len at iter() time; iterator compares against
-    /// `w_dict.length()` on each `next()` step.
-    pub startlen: usize,
-    /// Key-set state of the live strategy iterator at construction time.
-    /// This is the explicit counterpart of the mutation state retained by
-    /// PyPy's underlying RPython dict iterator.
-    pub start_keys_version: usize,
+    /// `w_dict.length()` on each `next()` step. -1 makes a size-change
+    /// error sticky.
+    pub startlen: isize,
+    /// Key-set state of the source dict at the last step. The entry
+    /// storage drops trailing tombstones, so an entry inserted after the
+    /// last pair was handed out can land in a slot the cursor has passed;
+    /// the state tells that case from a finished walk.
+    pub last_keys_version: usize,
     /// The number of entries already consumed — what `__length_hint__` and
     /// `__reduce__` report, and the bound `startlen` is compared against.
     pub index: usize,
@@ -8119,8 +8116,8 @@ fn w_dict_view_iterator_new_direction(
     let _roots = crate::gc_roots::push_roots();
     let dict_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(w_dict);
-    let startlen = unsafe { w_dict_len(crate::gc_roots::shadow_stack_get(dict_slot)) };
-    let start_keys_version =
+    let startlen = unsafe { w_dict_len(crate::gc_roots::shadow_stack_get(dict_slot)) as isize };
+    let last_keys_version =
         unsafe { w_dict_keys_version(crate::gc_roots::shadow_stack_get(dict_slot)) };
     let strategy = unsafe { w_dict_strategy_ref(crate::gc_roots::shadow_stack_get(dict_slot)) };
     let value = W_BaseDictMultiIterObject {
@@ -8130,7 +8127,7 @@ fn w_dict_view_iterator_new_direction(
         },
         w_dict: crate::gc_roots::shadow_stack_get(dict_slot),
         startlen,
-        start_keys_version,
+        last_keys_version,
         index: 0,
         slot: if reverse { usize::MAX } else { 0 },
         kind,
@@ -8200,17 +8197,48 @@ pub unsafe fn w_dict_view_iterator_get_reverse(obj: PyObjectRef) -> bool {
 /// # Safety
 /// `obj` must point to a valid `W_BaseDictMultiIterObject`.
 #[inline]
-pub unsafe fn w_dict_view_iterator_get_startlen(obj: PyObjectRef) -> usize {
+pub unsafe fn w_dict_view_iterator_get_startlen(obj: PyObjectRef) -> isize {
     unsafe { (*(obj as *const W_BaseDictMultiIterObject)).startlen }
 }
 
-/// Key-set mutation state captured with the source strategy iterator.
+/// Key-set state of the source dict at the last step.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn w_dict_view_iterator_get_start_keys_version(obj: PyObjectRef) -> usize {
-    unsafe { (*(obj as *const W_BaseDictMultiIterObject)).start_keys_version }
+pub unsafe fn w_dict_view_iterator_get_last_keys_version(obj: PyObjectRef) -> usize {
+    unsafe { (*(obj as *const W_BaseDictMultiIterObject)).last_keys_version }
+}
+
+/// # Safety
+/// `obj` must point to a valid `W_BaseDictMultiIterObject`.
+#[inline]
+pub unsafe fn w_dict_view_iterator_set_last_keys_version(obj: PyObjectRef, value: usize) {
+    unsafe {
+        (*(obj as *mut W_BaseDictMultiIterObject)).last_keys_version = value;
+    }
+}
+
+/// `_new_next` `self.len = -1`.
+///
+/// # Safety
+/// `obj` must point to a valid `W_BaseDictMultiIterObject`.
+#[inline]
+pub unsafe fn w_dict_view_iterator_set_error_sticky(obj: PyObjectRef) {
+    unsafe {
+        (*(obj as *mut W_BaseDictMultiIterObject)).startlen = -1;
+    }
+}
+
+/// `_new_next` `self.w_dict = None`.
+///
+/// # Safety
+/// `obj` must point to a valid `W_BaseDictMultiIterObject`.
+#[inline]
+pub unsafe fn w_dict_view_iterator_detach(obj: PyObjectRef) {
+    unsafe {
+        (*(obj as *mut W_BaseDictMultiIterObject)).w_dict = PY_NULL;
+    }
 }
 
 /// # Safety
