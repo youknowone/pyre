@@ -8079,11 +8079,21 @@ pub(crate) fn fielddescrof(
         // out of the other's slot.  `descr.py:228` has no such split because
         // one walker answers both questions upstream; taking the position from
         // the attached list restores that.
+        //
+        // Two leaves can share a field_key at different offsets
+        // (`heaptracker.py get_fielddescr_index_in` / `all_fielddescrs`).
+        // Prefer the row that matches both the key and the resolved offset.
         if let Some(parent_spec) = parent.as_ref()
             && let Some(pos) = parent_spec
                 .all_fielddescrs
                 .iter()
-                .position(|spec| spec.field_key() == field_key)
+                .position(|spec| spec.field_key() == field_key && spec.offset == offset)
+                .or_else(|| {
+                    parent_spec
+                        .all_fielddescrs
+                        .iter()
+                        .position(|spec| spec.field_key() == field_key)
+                })
         {
             index_in_parent = Some(pos);
         } else if !found_parent_field
@@ -10793,6 +10803,62 @@ mod tests {
         assert_eq!(index_in_parent, Some(1));
         assert_eq!(
             parent.as_ref().unwrap().all_fielddescrs[index_in_parent.unwrap()].offset,
+            offset
+        );
+    }
+
+    /// Two `w_class` rows: the descr for the second offset takes that
+    /// row's position (`heaptracker.py get_fielddescr_index_in`).
+    #[test]
+    fn fielddescrof_uses_the_w_class_row_at_the_resolved_offset() {
+        use crate::model::FieldDescriptor;
+
+        let parent = "dup_wclass_Parent";
+        let child = "dup_wclass_Child";
+        let cc = g9s3_layout_cc(&[
+            (parent, &[("w_class", "*mut u8")]),
+            (
+                child,
+                &[
+                    ("base", parent),
+                    ("w_function", "*mut u8"),
+                    ("w_self", "*mut u8"),
+                    ("w_class", "*mut u8"),
+                ],
+            ),
+        ]);
+        let spec = bh_size_spec_from_callcontrol(&cc, child).expect("child size spec");
+        let w_class_rows: Vec<(usize, usize)> = spec
+            .all_fielddescrs
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.field_key() == "w_class")
+            .map(|(i, row)| (i, row.offset))
+            .collect();
+        assert_eq!(
+            w_class_rows.len(),
+            2,
+            "parent list must have two w_class rows"
+        );
+        let (second_pos, second_offset) = w_class_rows[1];
+        let crate::jitcode::BhDescr::Field {
+            offset,
+            index_in_parent,
+            parent: Some(parent_spec),
+            ..
+        } = fielddescrof(
+            &FieldDescriptor::new("w_class", Some(child.to_string())),
+            &crate::model::ValueType::Ref(None),
+            Some(&cc),
+            true,
+        )
+        else {
+            panic!("fielddescrof must produce a field descriptor");
+        };
+        assert_eq!(offset, second_offset);
+        assert_eq!(index_in_parent, Some(second_pos));
+        assert_eq!(
+            parent_spec.all_fielddescrs[index_in_parent.unwrap()].offset,
             offset
         );
     }
