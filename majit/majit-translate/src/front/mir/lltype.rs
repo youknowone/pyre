@@ -1494,6 +1494,26 @@ pub(in crate::front::mir) fn tyref_to_external_lltype(
     }
 }
 
+/// `ty` is a raw pointer, or a reference or `Box` of one: the value the
+/// annotator gives each of them is the raw pointer, which can be null.
+pub(in crate::front::mir) fn tyref_reaches_raw_pointer(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let mut node = std::borrow::Cow::Borrowed(node);
+    for _ in 0..24 {
+        if type_node_peel_aliases(&node, llbc).is_some_and(|peeled| peeled.get("RawPtr").is_some())
+        {
+            return true;
+        }
+        let Some(pointee) = one_level_pointer_pointee(&node, llbc).map(|p| p.into_owned()) else {
+            return false;
+        };
+        node = std::borrow::Cow::Owned(pointee);
+    }
+    false
+}
+
 pub(in crate::front::mir) fn tyref_is_raw_pointer(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_node(ty, llbc)
         .and_then(|node| type_node_peel_aliases(node, llbc))
@@ -17188,7 +17208,7 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
     // `cap` (`tyref_is_option_of_inline_vec`). `tyref_rust_vec_item_kind`
     // peels `Ref`, so it must not veto `Option<&Vec<_>>` — that stays
     // the one-word pointer niche (`is_null` disc).
-    if tyref_is_option_of_inline_vec(ty, llbc) {
+    if tyref_is_option_of_inline_vec(ty, llbc) || tyref_is_option_of_raw_vec_pointer(ty, llbc) {
         return false;
     }
     // Instantiated `Option<T>` whose Charon layout occupies one

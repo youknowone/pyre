@@ -7853,9 +7853,9 @@ impl<'a> Transformer<'a> {
                 // The operand is resolved through `aliases` first because a
                 // preceding identity cast may have renamed it.
                 let operand = resolve_alias(operand, &self.aliases);
-                if let Some(OpKind::FieldRead { field, .. }) =
+                if let Some(OpKind::FieldRead { base, field, .. }) =
                     defining_op(graph, &operand).map(|def| &def.kind)
-                    && let Some(none) = option_niche_none_word(field)
+                    && let Some(none) = self.option_niche_read_none_word(base, field)
                 {
                     if let Some(result) = &op.result {
                         result.set_concretetype(Some(
@@ -12451,17 +12451,15 @@ impl<'a> Transformer<'a> {
         // emits `getfield_raw_i` / `_pure` with an unsigned word-sized
         // descr, then the `is_` rewrite compares it to the None word
         // (`option_niche_none_word`).
-        if option_niche_none_word(field).is_some() {
-            let OpKind::FieldRead { base, pure, .. } = &op.kind else {
-                unreachable!("rewrite_op_getfield called on non-FieldRead op")
-            };
+        //
+        // A virtualizable field is not read from the object: it goes on to
+        // the `getfield_vable_*` arm below, whose result is the field's own
+        // value, and the None test is then the one of that value.
+        if let OpKind::FieldRead { base, pure, .. } = &op.kind
+            && self.option_niche_read_none_word(base, field).is_some()
+        {
             let base = base.clone();
-            let pure = *pure
-                || self
-                    .callcontrol
-                    .as_deref()
-                    .and_then(|cc| cc.field_immutability(field.owner_root.as_deref(), &field.name))
-                    .is_some_and(|rank| rank.is_immutable() || rank.is_quasi_immutable());
+            let pure = *pure;
             self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
@@ -12471,6 +12469,11 @@ impl<'a> Transformer<'a> {
                     name = field.name,
                 ),
             });
+            if let Some(ops) =
+                self.immutability_field_read(op, &base, field, &ValueType::Int, graph_name)
+            {
+                return RewriteResult::Replace(ops);
+            }
             return RewriteResult::Replace(vec![SpaceOperation {
                 result: op.result.clone(),
                 kind: OpKind::FieldRead {
@@ -13056,83 +13059,10 @@ impl<'a> Transformer<'a> {
                 },
             }]);
         }
-        if let Some(rank) = rank {
-            let OpKind::FieldRead {
-                base,
-                field: _,
-                ty: _,
-                pure: _,
-            } = &op.kind
-            else {
-                return RewriteResult::Keep;
-            };
-            let base = base.clone();
-            if rank.is_quasi_immutable() {
-                // TODO: RPython
-                // `quasiimmut.get_mutate_field_name(fieldname)` —
-                // `rpython/jit/metainterp/quasiimmut.py` — strips the
-                // lltype `inst_` prefix before prepending `mutate_`.  Rust
-                // structs carry no such prefix, so we prepend `mutate_`
-                // directly.
-                // `jtransform.py rewrite_op_getfield` calls
-                // `cpu.fielddescrof(STRUCT, get_mutate_field_name(...))`
-                // on the same STRUCT as the watched field; copy `owner_id`.
-                let mutate_field = FieldDescriptor::new(
-                    format!("mutate_{}", field.name),
-                    field.owner_root.clone(),
-                )
-                .with_owner_id(field.owner_id);
-                self.notes.push(GraphTransformNote {
-                    function: graph_name.to_string(),
-                    detail: format!(
-                        "rewrite: getfield({owner}.{name}) → -live- + record_quasiimmut_field + pure read",
-                        owner = field.owner_root.as_deref().unwrap_or("<?>"),
-                        name = field.name,
-                    ),
-                });
-                return RewriteResult::Replace(vec![
-                    SpaceOperation {
-                        result: None,
-                        kind: OpKind::live(),
-                    },
-                    SpaceOperation {
-                        result: None,
-                        kind: OpKind::RecordQuasiImmutField {
-                            base: base.clone(),
-                            field: field.clone(),
-                            mutate_field,
-                        },
-                    },
-                    SpaceOperation {
-                        result: op.result.clone(),
-                        kind: OpKind::FieldRead {
-                            base: base.clone(),
-                            field: field.clone(),
-                            ty: typed_ty.clone(),
-                            pure: true,
-                        },
-                    },
-                ]);
-            }
-            if rank.is_immutable() {
-                self.notes.push(GraphTransformNote {
-                    function: graph_name.to_string(),
-                    detail: format!(
-                        "rewrite: getfield({owner}.{name}) → pure read",
-                        owner = field.owner_root.as_deref().unwrap_or("<?>"),
-                        name = field.name,
-                    ),
-                });
-                return RewriteResult::Replace(vec![SpaceOperation {
-                    result: op.result.clone(),
-                    kind: OpKind::FieldRead {
-                        base: base.clone(),
-                        field: field.clone(),
-                        ty: typed_ty.clone(),
-                        pure: true,
-                    },
-                }]);
-            }
+        if let OpKind::FieldRead { base, .. } = &op.kind
+            && let Some(ops) = self.immutability_field_read(op, base, field, &typed_ty, graph_name)
+        {
+            return RewriteResult::Replace(ops);
         }
         if &typed_ty != ty {
             let OpKind::FieldRead { base, pure, .. } = &op.kind else {
@@ -13157,6 +13087,83 @@ impl<'a> Transformer<'a> {
             }]);
         }
         RewriteResult::Keep
+    }
+
+    /// [`option_niche_none_word`] of a getfield that reads the word from the
+    /// object. A virtualizable field is read as a whole (`getfield_vable_*`).
+    fn option_niche_read_none_word(
+        &self,
+        base: &crate::flowspace::model::Variable,
+        field: &FieldDescriptor,
+    ) -> Option<i64> {
+        option_niche_none_word(field)
+            .filter(|_| self.is_virtualizable_getset(base, field) == VirtualizableGetset::No)
+    }
+
+    /// The immutable and quasi-immutable arms of `jtransform.py
+    /// rewrite_op_getfield`: both read `getfield_*_pure`, and the quasi one
+    /// puts `-live-` + `record_quasiimmut_field` in front of it. `None` when
+    /// the field is mutable.
+    fn immutability_field_read(
+        &mut self,
+        op: &SpaceOperation,
+        base: &crate::flowspace::model::Variable,
+        field: &FieldDescriptor,
+        ty: &ValueType,
+        graph_name: &str,
+    ) -> Option<Vec<SpaceOperation>> {
+        let rank = self
+            .callcontrol
+            .as_deref()
+            .and_then(|cc| cc.field_immutability(field.owner_root.as_deref(), &field.name))?;
+        let read = SpaceOperation {
+            result: op.result.clone(),
+            kind: OpKind::FieldRead {
+                base: base.clone(),
+                field: field.clone(),
+                ty: ty.clone(),
+                pure: true,
+            },
+        };
+        let (shape, ops) = if rank.is_quasi_immutable() {
+            // TODO: `quasiimmut.py get_mutate_field_name` strips the lltype
+            // `inst_` prefix before prepending `mutate_`. Rust structs carry
+            // no such prefix, so `mutate_` is prepended directly.
+            // `cpu.fielddescrof(STRUCT, get_mutate_field_name(...))` is on the
+            // same STRUCT as the watched field; copy `owner_id`.
+            let mutate_field =
+                FieldDescriptor::new(format!("mutate_{}", field.name), field.owner_root.clone())
+                    .with_owner_id(field.owner_id);
+            let ops = vec![
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::live(),
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::RecordQuasiImmutField {
+                        base: base.clone(),
+                        field: field.clone(),
+                        mutate_field,
+                    },
+                },
+                read,
+            ];
+            ("-live- + record_quasiimmut_field + pure read", ops)
+        } else if rank.is_immutable() {
+            ("pure read", vec![read])
+        } else {
+            return None;
+        };
+        self.notes.push(GraphTransformNote {
+            function: graph_name.to_string(),
+            detail: format!(
+                "rewrite: getfield({owner}.{name}) → {shape}",
+                owner = field.owner_root.as_deref().unwrap_or("<?>"),
+                name = field.name,
+            ),
+        });
+        Some(ops)
     }
 
     /// `vec_set_header_word(header, VEC_LEN_WORD, n)` (`rvec.rs`).
@@ -58487,6 +58494,92 @@ mod tests {
             ),
         ] {
             assert_is_none_is_niche_word_eq(part, ty, none_word);
+        }
+    }
+
+    /// The niche word goes through the field's own access protocol
+    /// (`jtransform.py rewrite_op_getfield`): a quasi-immutable field records
+    /// itself before the pure read, and a virtualizable field is read whole,
+    /// so its None test is the one of that value.
+    #[test]
+    fn header_niche_word_read_keeps_the_field_access_protocol() {
+        use crate::call::CallControl;
+        use crate::model::{FieldDescriptor, ImmutableRank, VecFieldPart};
+
+        let none_test_graph = |part, ty| {
+            let mut graph = FunctionGraph::new("niche_field_is_none");
+            let bb = graph.startblock;
+            let base = graph
+                .push_op_var(bb, OpKind::input("holder", ValueType::Ref(None)), true)
+                .unwrap();
+            let kind = OpKind::FieldRead {
+                base,
+                field: FieldDescriptor::new("name", Some("Holder".into())).with_vec_part(part),
+                ty,
+                pure: false,
+            };
+            let field = graph.push_op_var(bb, kind, true).unwrap();
+            let none = graph.push_op_var(bb, OpKind::ConstNone, true).unwrap();
+            FunctionGraph::set_concretetype_of_inline(&none, ConcreteType::Void);
+            let kind = OpKind::BinOp {
+                op: "is_".to_string(),
+                lhs: field,
+                rhs: none,
+                result_ty: ValueType::Int,
+            };
+            let is_none = graph.push_op_var(bb, kind, true);
+            graph.set_return(bb, is_none);
+            graph
+        };
+        for (part, ty) in [
+            (VecFieldPart::HostNicheWord, ValueType::Str),
+            (VecFieldPart::OptionCap, ValueType::Ref(None)),
+        ] {
+            let graph = none_test_graph(part, ty);
+
+            let mut cc = CallControl::new();
+            cc.set_layout_field_rank("Holder", "name", ImmutableRank::QuasiImmutable);
+            let config = GraphTransformConfig::default();
+            let result = Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+            let ops = &result.graph.block(graph.startblock).operations;
+            let live = ops
+                .iter()
+                .position(|op| matches!(op.kind, OpKind::Live { .. }))
+                .unwrap_or_else(|| panic!("{part:?}: no -live-: {ops:?}"));
+            assert!(
+                matches!(&ops[live + 1].kind, OpKind::RecordQuasiImmutField { field, .. }
+                    if field.name == "name"),
+                "{part:?}: {ops:?}"
+            );
+            assert!(
+                matches!(&ops[live + 2].kind, OpKind::FieldRead { field, pure: true, ty: ValueType::Int, .. }
+                    if field.vec_part == Some(part)),
+                "{part:?}: {ops:?}"
+            );
+
+            let config = GraphTransformConfig {
+                vable_fields: vec![VirtualizableFieldDescriptor::new(
+                    "name",
+                    Some("Holder".into()),
+                    0,
+                )],
+                ..Default::default()
+            };
+            let result = Transformer::new(&config).transform(&graph);
+            let ops = &result.graph.block(graph.startblock).operations;
+            assert!(
+                ops.iter()
+                    .any(|op| matches!(op.kind, OpKind::VableFieldRead { field_index: 0, .. })),
+                "{part:?}: {ops:?}"
+            );
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(&op.kind, OpKind::FieldRead { .. })
+                        || matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq")),
+                "{part:?}: the whole field is not compared with the niche word: {ops:?}"
+            );
         }
     }
 

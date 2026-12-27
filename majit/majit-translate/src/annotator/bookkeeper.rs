@@ -2243,11 +2243,18 @@ fn spelling_reaches_option(spelling: &str) -> bool {
     true
 }
 
-/// The spelling is a raw pointer. A reference or a `Box` of one is not: the
-/// outer word is never null.
-fn is_raw_pointer_spelling(spelling: &str) -> bool {
-    let t = spelling.trim();
-    t.starts_with("*mut ") || t.starts_with("*const ")
+/// The spelling is a raw pointer, or a reference or `Box` of one. The value of
+/// the latter is the raw pointer it refers to
+/// ([`Bookkeeper::project_struct_field_type`]), so both can be null.
+fn spelling_reaches_raw_pointer(spelling: &str) -> bool {
+    let mut t = spelling.trim().to_string();
+    while !(t.starts_with("*mut ") || t.starts_with("*const ")) {
+        let Some(pointee) = peel_one_pointer(&t) else {
+            return false;
+        };
+        t = pointee;
+    }
+    true
 }
 
 /// `Box<[T]>`, `Box<str>`, and `Box<dyn Trait>`: data word then length word
@@ -8460,15 +8467,17 @@ impl Bookkeeper {
             {
                 return s_inner;
             }
-            // A raw pointer to a string or a list, or a one-field newtype
-            // of one, annotates as what it points to, but a raw pointer has
-            // no niche: `Some(null)` is not `None`, and `Option` of it is
-            // the tagged ADT the front end lowers
-            // (`tyref_is_transparent_string_pointer_wrapper`).
+            // A raw pointer to a string or a list, a reference to such a
+            // pointer, or a one-field newtype of one, annotates as what it
+            // points to. That value can be null under `Some`, so `None`
+            // needs the tag of the ADT the front end lowers
+            // (`tyref_is_transparent_string_pointer_wrapper`,
+            // `tyref_is_option_of_raw_vec_pointer`).
             if matches!(
                 s_inner,
                 SomeValue::String(_) | SomeValue::List(_) | SomeValue::RustVec(_)
-            ) && (is_raw_pointer_spelling(inner) || self.is_one_field_raw_pointer_payload(inner))
+            ) && (spelling_reaches_raw_pointer(inner)
+                || self.is_one_field_raw_pointer_payload(inner))
             {
                 return self.project_tagged_enum_instantiation(stripped);
             }
@@ -23193,8 +23202,9 @@ mod tests {
         }
     }
 
-    /// A raw pointer can be null under `Some`, so its Option keeps the tag;
-    /// a reference or a `Box` cannot, and its Option is the nullable list.
+    /// A raw pointer can be null under `Some`, and a reference to one is that
+    /// pointer's value, so their Option keeps the tag; a reference or a `Box`
+    /// of the list itself cannot, and its Option is the nullable list.
     #[test]
     fn option_of_a_raw_pointer_to_a_list_keeps_its_tag() {
         let bk = bk();
@@ -23207,13 +23217,20 @@ mod tests {
         for (ty, tagged) in [
             ("Option<*mut Vec<u8>>", true),
             ("Option<*const Vec<u8>>", true),
-            ("Option<&*mut Vec<u8>>", false),
+            ("Option<&*mut Vec<u8>>", true),
             ("Option<&Vec<u8>>", false),
             ("Option<Box<Vec<u8>>>", false),
+            ("Option<*mut Vec<i64>>", true),
+            ("Option<&*mut Vec<i64>>", true),
+            ("Option<&Vec<i64>>", false),
         ] {
             let s = bk.project_struct_field_type(ty);
             assert_eq!(matches!(s, SomeValue::Instance(_)), tagged, "{ty}: {s:?}");
-            assert_eq!(matches!(s, SomeValue::List(_)), !tagged, "{ty}: {s:?}");
+            assert_eq!(
+                matches!(s, SomeValue::List(_) | SomeValue::RustVec(_)),
+                !tagged,
+                "{ty}: {s:?}"
+            );
         }
     }
 

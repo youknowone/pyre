@@ -9789,10 +9789,9 @@ pub(in crate::front::mir) fn tyref_rust_vec_class_root(ty: &TyRef, llbc: &Llbc) 
     // `Option<Vec<T>>`, also behind a shared borrow, is the same nullable
     // header (`SomeList.can_be_none`).
     let borrowed = tyref_shared_borrow_option_pointee(ty, llbc);
-    let payload =
-        crate::front::result_exc::tyref_option_payload(borrowed.as_ref().unwrap_or(ty), llbc);
-    if let Some(payload) = &payload {
-        return tyref_rust_vec_projection(payload, llbc)
+    let option = borrowed.as_ref().unwrap_or(ty);
+    if crate::front::result_exc::tyref_is_option(option, llbc) {
+        return tyref_option_of_rust_vec_projection(option, llbc)
             .map(|proj| format!("Vec<{}>", proj.annotation_item));
     }
     tyref_one_word_vec_ast(ty, llbc)
@@ -9948,7 +9947,18 @@ pub(in crate::front::mir) fn tyref_option_of_rust_vec_projection(
     llbc: &Llbc,
 ) -> Option<RustVecProjection> {
     crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .filter(|payload| !tyref_reaches_raw_pointer(payload, llbc))
         .and_then(|payload| tyref_rust_vec_projection(&payload, llbc))
+}
+
+/// `Option<*mut Vec<T>>` / `Option<&*mut Vec<T>>`. The payload value is a raw
+/// pointer, which can be null under `Some`, so the Option keeps its tag
+/// (`Bookkeeper::project_struct_field_type`).
+pub(in crate::front::mir) fn tyref_is_option_of_raw_vec_pointer(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc).is_some_and(|payload| {
+        tyref_rust_vec_adt_node(&payload, llbc).is_some()
+            && tyref_reaches_raw_pointer(&payload, llbc)
+    })
 }
 
 /// Null `RustVec` header of `Option<Vec<T>>` / `Option<&Vec<T>>` with
