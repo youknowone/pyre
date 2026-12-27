@@ -2008,14 +2008,19 @@ pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) 
     if crate::argument::arguments_keyword_count(args) > 0 {
         return args.call_function_with_kwargs(func);
     }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::publish_roots(&[func, args.arguments_w_gc as PyObjectRef]);
+    pyre_object::gc_roots::normalize_roots(base, 2);
+    let func = pyre_object::gc_roots::shadow_stack_get(base);
+    // The root keeps the array alive while the callee uses the slice.
     let code = unsafe { crate::getcode(func) };
     if unsafe { crate::gateway::is_builtin_code(code as PyObjectRef) } {
-        return call_function_impl_result(func, &args.arguments_w);
+        return call_function_impl_result(func, args.args_slice());
     }
     call_user_function_with_ctx(
         getexecutioncontext(),
         func,
-        &args.arguments_w,
+        args.args_slice(),
         args.methodcall,
     )
 }
@@ -2700,22 +2705,22 @@ fn arguments_from_call_kw(
     Ok(args)
 }
 
-/// Pin the incoming `Arguments` Vecs and read the flags `funcrun_obj`
-/// needs. Residual so the look-inside caller does not getattr the Vec
+/// Pin the incoming `Arguments` arrays and read the flags `funcrun_obj`
+/// needs. Residual so the look-inside caller does not getattr the array
 /// fields (`arguments_keyword_count` is the same split for `call_args`).
 #[majit_macros::dont_look_inside]
 fn pin_funcrun_argument_vecs(
     args: &crate::argument::Arguments,
 ) -> (usize, usize, usize, usize, usize, bool, bool, bool) {
-    let nargs = args.arguments_w.len();
+    let nargs = args.args_slice().len();
     let names_is_some = args.keyword_names_w.is_some();
     let nkw = crate::argument::arguments_keyword_count(args);
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names = args.keyword_names_slice();
+    let values = args.keywords_slice();
     // Three slices, one run: `pin_roots` per slice would query after the
     // positionals and leave the keyword words invisible (`shadowstack.py`
     // `push_roots`).
-    let args_base = pyre_object::gc_roots::publish_roots(&args.arguments_w);
+    let args_base = pyre_object::gc_roots::publish_roots(args.args_slice());
     let names_base = pyre_object::gc_roots::publish_roots(names);
     let values_base = pyre_object::gc_roots::publish_roots(values);
     pyre_object::gc_roots::normalize_roots(args_base, nargs + names.len() + values.len());

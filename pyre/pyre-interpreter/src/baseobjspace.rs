@@ -18086,10 +18086,16 @@ fn call_args_generic(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base =
+        pyre_object::gc_roots::publish_roots(&[callable, args.arguments_w_gc as PyObjectRef]);
+    pyre_object::gc_roots::normalize_roots(base, 2);
+    let callable = pyre_object::gc_roots::shadow_stack_get(base);
+    // The root keeps the array alive while the callee uses the slice.
     crate::call::call_callable_in_ctx(
         crate::call::getexecutioncontext(),
         callable,
-        &args.arguments_w,
+        args.args_slice(),
     )
 }
 
@@ -18104,9 +18110,9 @@ fn call_args_keyword_pairs(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    let keyword_names_w: &[PyObjectRef] = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let keywords_w: &[PyObjectRef] = args.keywords_w.as_deref().unwrap_or(&[]);
-    let pos = args.arguments_w.as_slice();
+    let keyword_names_w: &[PyObjectRef] = args.keyword_names_slice();
+    let keywords_w: &[PyObjectRef] = args.keywords_slice();
+    let pos = args.args_slice();
     debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
     for &name in keyword_names_w {
         if unsafe { !is_str(name) } {
