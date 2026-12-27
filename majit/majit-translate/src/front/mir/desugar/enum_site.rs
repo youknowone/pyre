@@ -850,6 +850,17 @@ impl<'a> Lowering<'a> {
         self.resolve_option_dest_owners(recv_ty)
     }
 
+    /// Whether `Iterator::find_map`'s dest Option can emit `None` and test
+    /// `Some` in one representation. An inline Vec header, a one-word
+    /// `Option<Vec<_>>`, `Option<NonZero*>`, and an `&[u8]` window each
+    /// use a different None / is-some shape, so the residual call stays.
+    pub(in crate::front::mir) fn find_map_dest_has_one_repr(&self, dest_ty: &TyRef) -> bool {
+        tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_none()
+            && option_nonzero_word_kind(dest_ty, self.llbc).is_none()
+            && !tyref_is_option_of_inline_vec(dest_ty, self.llbc)
+            && !tyref_is_option_of_shared_u8_slice(dest_ty, self.llbc)
+    }
+
     /// Resolve a recognized `<[T]>::first(slice)` call into a
     /// [`crate::front::slice_first::SliceFirstSite`] — the `Option` enum root +
     /// `Some` variant owners the length-checked diamond post-pass spells its

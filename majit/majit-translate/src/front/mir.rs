@@ -13289,7 +13289,7 @@ pub(crate) use self::desugar::callee::{
 };
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
-    AggregateCtor, AggregateShape, emit_aggregate_value, f1_len_or_null,
+    AggregateCtor, AggregateShape, emit_aggregate_value, emit_enum_disc_read, f1_len_or_null,
     is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
     operand_is_null_word,
 };

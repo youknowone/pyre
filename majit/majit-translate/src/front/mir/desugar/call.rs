@@ -12172,15 +12172,23 @@ impl<'a> Lowering<'a> {
                     });
             }
         }
-        // Capture `Iterator::find(it, f)` at the construction site.
-        // Dest is `Option`, not `bool`. A miss — dest that is not
-        // Option, or env that is not a closure ADT — leaves the residual.
+        // Capture `Iterator::find(it, f)` / `Iterator::find_map(it, f)` at
+        // the construction site. Dest is `Option`, not `bool`. `find_map`'s
+        // closure returns that same Option. A miss — dest that is not
+        // Option, env that is not a closure ADT, or a dest whose None and
+        // Some-test disagree — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
             && let Some(find_kind) = crate::front::iter_adapter::is_iterator_find_or_position_target(
                 &call_target_with_template_leaf(target),
             )
-            && find_kind == crate::front::iter_adapter::IteratorFindKind::Find
+            && matches!(
+                find_kind,
+                crate::front::iter_adapter::IteratorFindKind::Find
+                    | crate::front::iter_adapter::IteratorFindKind::FindMap
+            )
+            && (find_kind != crate::front::iter_adapter::IteratorFindKind::FindMap
+                || self.find_map_dest_has_one_repr(&call.dest.ty))
             && let Some((option_owner, some_owner, dest_payload_ty)) =
                 self.resolve_option_consumer_owners(&call.dest.ty)
             && let Some(recv_ty) = first_arg_ty.as_ref()
@@ -12239,8 +12247,10 @@ impl<'a> Lowering<'a> {
                         option_owner,
                         some_owner,
                         dest_payload_ty,
+                        call_result_ty: self.value_type_of(&call.dest.ty),
                         niche,
                         niche_null_cast: self.option_niche_null_cast(&call.dest.ty),
+                        int_null: self.option_niche_int_null(&call.dest.ty),
                         payload_narrow_root,
                     });
             }
