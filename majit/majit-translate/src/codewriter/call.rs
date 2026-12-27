@@ -7131,23 +7131,24 @@ fn nested_struct_name_keys(type_str: &str) -> Vec<String> {
 /// `core::option::Option`) so an instantiated field still finds the
 /// template's registered rows.
 fn nested_struct_field_rows<'a>(
-    type_str: &str,
+    spellings: &[String],
     nested_fields: &'a std::collections::HashMap<String, Vec<(String, String)>>,
 ) -> Option<&'a [(String, String)]> {
-    for key in nested_struct_name_keys(type_str) {
-        if let Some(fields) = nested_fields.get(&key) {
+    for key in spellings {
+        if let Some(fields) = nested_fields.get(key) {
             return Some(fields.as_slice());
         }
     }
     None
 }
 
-/// True when `key` is a variant subclass of `type_str` (`LoopResult::Done`,
-/// `pyre_jit::eval::LoopResult::Done`). The enum base's own rows are only
+/// True when `key` is a variant subclass of the type named by `spellings`
+/// ([`nested_struct_name_keys`]): `LoopResult::Done`,
+/// `pyre_jit::eval::LoopResult::Done`. The enum base's own rows are only
 /// the tag; payload FLAG_POINTER fields live on the variant keys.
-fn nested_fields_key_is_variant_of(key: &str, type_str: &str) -> bool {
-    for prefix in nested_struct_name_keys(type_str) {
-        let rest = match key.strip_prefix(&prefix) {
+fn nested_fields_key_is_variant_of(key: &str, spellings: &[String]) -> bool {
+    for prefix in spellings {
+        let rest = match key.strip_prefix(prefix.as_str()) {
             Some(rest) => rest,
             None => continue,
         };
@@ -7306,7 +7307,8 @@ fn type_str_holds_gc_pointer(
             visiting,
         )
     });
-    let rows = nested_struct_field_rows(type_str, nested_fields);
+    let spellings = nested_struct_name_keys(type_str);
+    let rows = nested_struct_field_rows(&spellings, nested_fields);
     let rows_hold = rows.into_iter().flatten().any(|(name, nested_ty)| {
         name != "typeptr"
             && !name.starts_with("c__pad")
@@ -7321,7 +7323,7 @@ fn type_str_holds_gc_pointer(
     });
     let mut saw_variant = false;
     let variants_hold = nested_fields.iter().any(|(key, variant_rows)| {
-        if !nested_fields_key_is_variant_of(key, type_str) {
+        if !nested_fields_key_is_variant_of(key, &spellings) {
             return false;
         }
         saw_variant = true;
