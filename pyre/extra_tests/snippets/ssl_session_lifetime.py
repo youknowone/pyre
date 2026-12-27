@@ -2,6 +2,7 @@
 # pyre-check: requires-modules=_ssl
 # PyPy _stdssl.SSLSession.__new__ retains ssl.ctx as self._ctx. A session
 # must keep its Python context alive after the original connection is gone.
+import ctypes
 import gc
 import os
 import socket
@@ -211,6 +212,9 @@ class Exporter:
         self.observe = observe
         self.released = []
 
+    def __len__(self):
+        return len(self.data)
+
     def __buffer__(self, flags):
         return memoryview(self.data)
 
@@ -236,6 +240,12 @@ assert exporter.data == b"payload" and exporter.released == [4]
 exporter = Exporter(server.pending)
 assert server.read(0, exporter) == 4
 assert exporter.data == b"loadoad" and exporter.released == [0]
+# A buffer inside a larger one keeps its place.
+rows = ((ctypes.c_ubyte * 4) * 2)()
+client.write(b"abcd")
+bios[2].write(bios[1].read())
+assert server.read(4, rows[1]) == 4
+assert bytes(rows) == b"\0\0\0\0abcd"
 
 # The socket argument is a real socket. A collected socket and a closed one
 # are both gone.
