@@ -11150,6 +11150,11 @@ fn tyref_by_value_struct_shape<'l>(
     if td.item_meta.name_path_str() == "alloc::boxed::Box" {
         return ByValueStructShape::NotInline;
     }
+    // `rutf8.py` `Utf8StringBuilder._s` is one `STRINGBUILDERPTR` word
+    // (`lltypesystem/rbuilder.py`), not the fields of the Rust struct.
+    if td.item_meta.name_path_str() == STRING_BUILDER_PATH {
+        return ByValueStructShape::NotInline;
+    }
     // `Cell<T>` / `UnsafeCell<T>` are the slot, not a nested RPython
     // struct (`nestedscope.py CellFamily.ever_mutated`). Expanding the
     // payload as `{field}.value` misses fielddescrof.
