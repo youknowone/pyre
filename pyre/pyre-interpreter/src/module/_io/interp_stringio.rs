@@ -84,7 +84,13 @@ impl W_StringIO {
 
     fn codepoint(&self, index: usize) -> u32 {
         let offset = index * 4;
-        u32::from_ne_bytes(self.data()[offset..offset + 4].try_into().unwrap())
+        let data = self.data();
+        u32::from_ne_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ])
     }
 
     fn codepoints(w_obj: PyObjectRef) -> Vec<u32> {

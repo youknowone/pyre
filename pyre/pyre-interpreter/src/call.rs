@@ -4109,9 +4109,15 @@ fn rewrite_builtin_keyword_error(
             // `_match_keywords` raises at the first keyword that names a
             // positional argument already filled.
             let filled = sig.posonlyargcount..npos.min(sig.num_argnames());
-            let twice = keyword_names_w.iter().find_map(|&w_name| {
-                keyword_argname_index(sig, w_name).filter(|i| filled.contains(i))
-            });
+            let mut twice = None;
+            for &w_name in keyword_names_w {
+                if let Some(i) = keyword_argname_index(sig, w_name)
+                    && filled.contains(&i)
+                {
+                    twice = Some(i);
+                    break;
+                }
+            }
             let Some(idx) = twice else {
                 return parse_obj_except_arg_err(fname, sig, err);
             };

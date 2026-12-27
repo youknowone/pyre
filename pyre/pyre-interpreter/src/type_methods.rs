@@ -3325,6 +3325,20 @@ fn fractional_digit_count(s: &str) -> usize {
         .count()
 }
 
+/// `_parse_number`: whether the digit run of `s` starting at `i` is followed
+/// by a decimal point, and the index of the first character past that point,
+/// or of the end of the run.
+fn parse_number(s: &str, mut i: usize) -> (bool, usize) {
+    let bytes = s.as_bytes();
+    let length = bytes.len();
+    while i < length && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let dec_point = i < length && bytes[i] == b'.';
+    let rest = if dec_point { i + 1 } else { i };
+    (dec_point, rest)
+}
+
 fn group_fractional_digits(s: String, separator: char, digits: usize) -> String {
     if digits < 4 {
         return s;
@@ -4750,17 +4764,11 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
             .map_err(|e| format_spec_err(e, spec, "float", false))?;
+        let rendered: &str = &rendered;
         let bytes = rendered.as_bytes();
-        let to_number = usize::from(matches!(bytes.first(), Some(b'-' | b'+' | b' ')));
-        let mut to_dec = to_number;
-        while bytes.get(to_dec).is_some_and(u8::is_ascii_digit) {
-            to_dec += 1;
-        }
-        // `_parse_number:984-991`: the remainder begins past the decimal point
-        // when there is one, leaving the point itself to be re-emitted as the
-        // locale's.
-        let has_dec = bytes.get(to_dec) == Some(&b'.');
-        let to_remainder = to_dec + usize::from(has_dec);
+        let to_number = usize::from(!bytes.is_empty() && matches!(bytes[0], b'-' | b'+' | b' '));
+        let (has_dec, to_remainder) = parse_number(rendered, to_number);
+        let to_dec = to_remainder - usize::from(has_dec);
         let sign = &rendered[..to_number];
         let int_digits = &rendered[to_number..to_dec];
         let remainder = &rendered[to_remainder..];
