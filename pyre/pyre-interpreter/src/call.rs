@@ -1293,6 +1293,84 @@ pub fn sortkey_portal_runner(
     }
 }
 
+/// jd8 (`setobject.py` `update_set_driver`) merge-point hook.
+/// `strategy` is the address of `W_SetObject.strategy`; `tp` is
+/// `iterator_greenkey`; `w_iter` / `w_set` / `w_item` are the pinned
+/// reds; `wrap_hash_error` and `root_base` are extracted Int reds.
+type UpdateSetMergeFn = fn(
+    strategy: i64,
+    tp: PyObjectRef,
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+    root_base: i64,
+) -> Option<Result<i64, crate::PyError>>;
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UPDATE_SET_MERGE_HOOK: UpdateSetMergeFn);
+
+pub fn register_update_set_merge_hook(f: UpdateSetMergeFn) {
+    UPDATE_SET_MERGE_HOOK.set_first(f);
+}
+
+/// Called from `UpdateSetJitDriver::jit_merge_point`. No-op until the JIT
+/// installs the hook.
+#[inline]
+pub fn update_set_merge_point(
+    strategy: i64,
+    tp: PyObjectRef,
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+    root_base: i64,
+) -> Option<Result<i64, crate::PyError>> {
+    UPDATE_SET_MERGE_HOOK.get().and_then(|f| {
+        f(
+            strategy,
+            tp,
+            w_iter,
+            w_set,
+            w_item,
+            wrap_hash_error,
+            root_base,
+        )
+    })
+}
+
+/// `warmspot.py rewrite_jit_merge_point` for `update_set_driver`.
+type UpdateSetPortalRunnerFn =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<i64, crate::PyError>;
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UPDATE_SET_PORTAL_RUNNER_HOOK: UpdateSetPortalRunnerFn);
+
+pub fn register_update_set_portal_runner_hook(f: UpdateSetPortalRunnerFn) {
+    UPDATE_SET_PORTAL_RUNNER_HOOK.set_first(f);
+}
+
+/// `warmspot.py ll_portal_runner` for `update_set_driver`. Falls back to
+/// [`crate::objspace::std::setobject::update_set_portal`] when the JIT has
+/// not installed a runner.
+#[inline]
+pub fn update_set_portal_runner(
+    tp: PyObjectRef,
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+) -> Result<i64, crate::PyError> {
+    match UPDATE_SET_PORTAL_RUNNER_HOOK.get() {
+        Some(f) => f(tp, w_iter, w_set, w_item, wrap_hash_error),
+        None => crate::objspace::std::setobject::update_set_portal(
+            tp,
+            w_iter,
+            w_set,
+            w_item,
+            wrap_hash_error,
+        ),
+    }
+}
+
 /// jd0 (`pypyjitdriver`) portal runner. Twin of [`unpack_portal_runner`] /
 /// [`sortkey_portal_runner`], with Recursive polarity: `guess_call_kind`
 /// classifies a direct call of this name as `recursive` because it is

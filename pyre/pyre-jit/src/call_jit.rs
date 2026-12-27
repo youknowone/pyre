@@ -5321,6 +5321,8 @@ enum NovablePortal {
     Filter,
     /// `unpack_into` driver.
     UnpackInto,
+    /// `update_set_driver`.
+    UpdateSet,
 }
 
 impl NovablePortal {
@@ -5330,6 +5332,7 @@ impl NovablePortal {
             pyre_jit_trace::extend_state::LIST_EXTEND_JD_INDEX => Some(Self::ListExtend),
             pyre_jit_trace::filter_state::FILTER_JD_INDEX => Some(Self::Filter),
             pyre_jit_trace::unpack_into_state::UNPACK_INTO_JD_INDEX => Some(Self::UnpackInto),
+            pyre_jit_trace::update_set_state::UPDATE_SET_JD_INDEX => Some(Self::UpdateSet),
             _ => None,
         }
     }
@@ -5340,6 +5343,7 @@ impl NovablePortal {
             Self::ListExtend => pyre_jit_trace::extend_state::LIST_EXTEND_JD_INDEX,
             Self::Filter => pyre_jit_trace::filter_state::FILTER_JD_INDEX,
             Self::UnpackInto => pyre_jit_trace::unpack_into_state::UNPACK_INTO_JD_INDEX,
+            Self::UpdateSet => pyre_jit_trace::update_set_state::UPDATE_SET_JD_INDEX,
         }
     }
 }
@@ -5771,6 +5775,16 @@ fn trace_bridge_via_interpret(
                 &mainjitcode,
             );
         }
+        NovablePortal::UpdateSet => {
+            return walk_int_red_bridge(
+                pyre_jit_trace::update_set_state::UpdateSetJitState {
+                    tp: PY_NULL,
+                    strategy: 0,
+                },
+                green_key,
+                &mainjitcode,
+            );
+        }
     }
 
     let portal_pc = {
@@ -5860,7 +5874,8 @@ fn trace_bridge_via_interpret(
 }
 
 /// The walk of a portal whose reds are all Ints (shadow-stack slots and
-/// counters): `_do_extend_jitdriver`, `filter_jitdriver`, `unpack_into`.
+/// counters): `_do_extend_jitdriver`, `filter_jitdriver`, `unpack_into`,
+/// `update_set_driver`.
 /// The framestack is already rebuilt from the guard's resume data.
 fn walk_int_red_bridge<S>(
     state: S,

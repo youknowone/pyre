@@ -8506,8 +8506,8 @@ mod tests {
             .collect();
         assert_eq!(
             keys.len(),
-            8,
-            "eight configured drivers (jd0-jd7), got {keys:?}"
+            9,
+            "nine configured drivers (jd0-jd8), got {keys:?}"
         );
 
         for driver in COMPILED_JIT_DRIVERS.iter() {
@@ -8551,6 +8551,9 @@ mod tests {
                     crate::unpack_into_state::UnpackIntoJitState::unpack_into_driver_descriptor()
                 }
                 k if k == SORTKEY_PORTAL_KEY => SortkeyJitState::sortkey_driver_descriptor(),
+                k if k == crate::update_set_state::UPDATE_SET_PORTAL_KEY => {
+                    crate::update_set_state::UpdateSetJitState::update_set_driver_descriptor()
+                }
                 other => panic!("unexpected compiled driver `{other}`"),
             };
             let runtime_types: Vec<Type> = descriptor.reds().iter().map(|var| var.tp).collect();
