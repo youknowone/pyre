@@ -945,7 +945,7 @@ fn park_residual_call_exception() -> ParkedResidualException {
 /// handled is not this helper's to report, and the caller's
 /// `GUARD_NO_EXCEPTION` would read it as a spurious pending exception — the
 /// failure [`drain_backend_jit_exc`] names for the walker's snapshot side.
-fn unpark_residual_call_exception(parked: ParkedResidualException) {
+fn unpark_residual_call_exception(parked: &ParkedResidualException) {
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     drain_backend_jit_exc();
     if let Some(ref guard) = parked.bh {
@@ -971,14 +971,14 @@ fn unpark_residual_call_exception(parked: ParkedResidualException) {
 /// Declare the guard before anything else in the scope so it drops last and
 /// restores the caller's pair after every inner region has finished.
 pub(crate) struct ResidualExceptionScope {
-    parked: Option<ParkedResidualException>,
+    parked: ParkedResidualException,
     dbg: bool,
 }
 
 impl ResidualExceptionScope {
     pub(crate) fn park(dbg: bool) -> Self {
         Self {
-            parked: Some(park_residual_call_exception()),
+            parked: park_residual_call_exception(),
             dbg,
         }
     }
@@ -993,9 +993,7 @@ impl Drop for ResidualExceptionScope {
                 eprintln!("[residual-exc-scope] discarding bh={bh:#x} backend={backend:#x}");
             }
         }
-        if let Some(parked) = self.parked.take() {
-            unpark_residual_call_exception(parked);
-        }
+        unpark_residual_call_exception(&self.parked);
     }
 }
 
@@ -8396,7 +8394,7 @@ fn bh_call_kw_impl(
             ),
         }
     };
-    unpark_residual_call_exception(parked);
+    unpark_residual_call_exception(&parked);
     pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
     match result {
         Ok(result) => result as i64,
@@ -8636,7 +8634,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
             callable,
             &call_args,
         );
-        unpark_residual_call_exception(parked);
+        unpark_residual_call_exception(&parked);
         return match result {
             Ok(result) => result as i64,
             Err(mut err) => {
@@ -8810,7 +8808,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         let call_args = reload_args();
         let result =
             pyre_interpreter::call::call_user_function_with_ctx(ec, callable, &call_args, false);
-        unpark_residual_call_exception(parked);
+        unpark_residual_call_exception(&parked);
         pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
         return match result {
             Ok(result) => result as i64,
@@ -8840,7 +8838,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
     let callable = _roots.get(root_base);
     let call_args = reload_args();
     let result = pyre_interpreter::call::call_function_impl_result(callable, &call_args);
-    unpark_residual_call_exception(parked);
+    unpark_residual_call_exception(&parked);
     pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
     match result {
         Ok(result) => result as i64,
@@ -8916,7 +8914,7 @@ pub extern "C" fn bh_call_function_ex_fn(
             ),
         }
     };
-    unpark_residual_call_exception(parked);
+    unpark_residual_call_exception(&parked);
     pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
     match result {
         Ok(result) => result,
