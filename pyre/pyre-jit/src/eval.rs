@@ -9588,6 +9588,19 @@ fn jd1_trace_threshold() -> u32 {
     })
 }
 
+/// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[UNPACKITERABLE_JD_INDEX]`.
+fn unpackiterable_resolve_jit_cell(
+    greenkey: pyre_object::PyObjectRef,
+) -> majit_metainterp::warmstate::ResolvedJitCell {
+    let (driver, _) = driver_pair();
+    pyre_jit_trace::unpack_state::unpackiterable_resolve_jit_cell(
+        &driver
+            .shared_meta()
+            .warm_state_for_driver(pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX),
+        greenkey,
+    )
+}
+
 /// jd1 (`unpackiterable_driver`) merge-point hook body. On the hot iterator
 /// type, drives one `JitCodeMachine` trace of the extracted
 /// `unpackiterable_portal` loop with the extracted `reds='auto'` banks.
@@ -9627,20 +9640,11 @@ fn unpack_merge_point_jit(
     if greenkey.is_null() || w_iterator.is_null() || items.is_null() {
         return None;
     }
-    // baseobjspace.py iterator_greenkey → space.type(w_iterable): a per-type
-    // singleton, so its address hashes to one stable green key per iterator type
-    // (`pc = 0`, novable — no bytecode offset). The jd1 driver has no
-    // `is_being_profiled` green, so its pypyjit-shaped key uses false.
     let pin = majit_metainterp::GreenRefPin::pin_one(greenkey as usize);
-    // The jd1 driver has no `is_being_profiled` green, so its pypyjit-shaped
-    // key uses false. Hash once (`get_uhash`); one `lookup_chain` /
-    // `comparekey` walk (`resolve_jit_cell_on_driver`) yields the matched
-    // cell or `None`; then the back-edge step decides on that value.
-    // warmstate.py `maybe_compile_and_run(increment_threshold, *args)` on
-    // `unpackiterable_driver`'s `jitdriver_sd.warmstate`: `lookup_chain`,
-    // then `jitcounter.tick`; `bound_reached` / `EnterJitAssembler` are
-    // `drive_unpack_iterable_trace`.
-    let (hot, green_key, matched_cell) = {
+    let resolved = unpackiterable_resolve_jit_cell(pin.get() as pyre_object::PyObjectRef);
+    let matched_cell = Some(resolved.clone());
+    let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
+    let (hot, compiled_key, procedure_token) = {
         let (driver, _) = driver_pair();
         let jd_no = pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX;
         let (_save_point, root_base, _items_slot) = pyre_jit_trace::unpack_state::jd1_root_base();
@@ -9649,36 +9653,29 @@ fn unpack_merge_point_jit(
             jd_no,
             pyre_jit_trace::unpack_state::jd1_live_values_at(root_base),
         );
-        // `hash_whatever(Ref)` may collect (`incminimark.py _find_shadow`).
-        // Re-read the pin for `*greenargs` after hashing
-        // (`gctransform/shadowstack.py`).
-        let hash = make_green_key(pin.get() as *const (), 0, false);
-        let greenargs = majit_ir::pypyjit_greenargs(0, false, pin.get() as u64);
-        let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
+        let greenargs = [pin.get() as i64];
+        driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
-            hash,
-            &greenargs,
-            &majit_ir::PYPYJIT_GREEN_TYPES,
-        );
-        let matched_cell = Some(resolved.clone());
-        let green_key = resolved.cell_key().unwrap_or(hash);
-        let greenargs = majit_ir::pypyjit_greenargs(0, false, pin.get() as u64);
-        let hot = driver
-            .shared_meta()
-            .maybe_compile_and_run_step_on_driver(
-                jd_no,
-                resolved,
-                pin.save(),
-                0,
-                Some((&greenargs, majit_ir::PYPYJIT_GREEN_TYPES.as_slice())),
-                &reds,
-            )
-            .0;
-        (hot, green_key, matched_cell)
+            resolved,
+            pin.save(),
+            0,
+            Some((
+                &greenargs,
+                pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES.as_slice(),
+            )),
+            &reds,
+        )
     };
-    let tracing = match hot {
-        majit_metainterp::warmstate::HotResult::StartTracing => true,
-        majit_metainterp::warmstate::HotResult::RunCompiled => false,
+    // The portal's `RootScope` pops the shadow stack to its `save_point`,
+    // which is below this pin, so release the pin before driving it.
+    let greenkey = pin.get() as pyre_object::PyObjectRef;
+    drop(pin);
+    // `warmstate.py maybe_compile_and_run`: `RunCompiled` enters the
+    // procedure token the decision read; `StartTracing` is `bound_reached`
+    // on the cell the one `lookup_chain` walk matched.
+    let (green_key, tracing) = match hot {
+        majit_metainterp::warmstate::HotResult::StartTracing => (cell_key, true),
+        majit_metainterp::warmstate::HotResult::RunCompiled => (compiled_key, false),
         majit_metainterp::warmstate::HotResult::NotHot
         | majit_metainterp::warmstate::HotResult::AlreadyTracing => return None,
     };
@@ -9692,6 +9689,7 @@ fn unpack_merge_point_jit(
         items,
         matched_cell,
         tracing,
+        procedure_token,
     )
 }
 
@@ -12155,6 +12153,7 @@ fn drain_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyError
 /// `warmstate.py maybe_compile_and_run` EnterJitAssembler arm for jd1.
 fn run_compiled_unpack_iterable(
     green_key: u64,
+    procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
     live_values: &[Value],
     w_iterator: pyre_object::PyObjectRef,
     items: pyre_object::PyObjectRef,
@@ -12179,6 +12178,9 @@ fn run_compiled_unpack_iterable(
     // by re-raising out of `ll_portal_runner`; jd1 is entered from a
     // merge-point hook with no return value, so the slot carries it.
     let mut pending_err: Option<pyre_interpreter::error::PyError> = None;
+    // `EnterJitAssembler(procedure_token)`: the token the decision read;
+    // a re-entry looks the token up by key.
+    let mut decided_token = Some(procedure_token);
     loop {
         // Extract owned copies so the driver borrow held by the
         // `CompileResult` is released before the blackhole resume (which
@@ -12192,25 +12194,34 @@ fn run_compiled_unpack_iterable(
             guard_exc,
             savedata,
             deadframe,
-        )) = driver
-            .run_compiled_detailed_with_values_on_driver(1, green_key, live_values, 0)
-            .map(|r| {
-                (
-                    r.is_finish,
-                    // Off the result: a finish exit carries no guard descr,
-                    // and the flag is this word.
-                    r.is_exit_frame_with_exception,
-                    r.descr_arc
-                        .as_ref()
-                        .and_then(majit_metainterp::resume::get_resumestorage)
-                        .is_some(),
-                    majit_metainterp::raw_exit_values(&r.typed_values),
-                    r.descr_arc.clone(),
-                    r.exception.exc_value,
-                    r.savedata,
-                    r.deadframe,
-                )
-            })
+        )) = match decided_token.take() {
+            Some(token) => Some(driver.run_compiled_detailed_with_token_on_driver(
+                green_key,
+                &token,
+                live_values,
+                0,
+            )),
+            None => {
+                driver.run_compiled_detailed_with_values_on_driver(1, green_key, live_values, 0)
+            }
+        }
+        .map(|r| {
+            (
+                r.is_finish,
+                // Off the result: a finish exit carries no guard descr,
+                // and the flag is this word.
+                r.is_exit_frame_with_exception,
+                r.descr_arc
+                    .as_ref()
+                    .and_then(majit_metainterp::resume::get_resumestorage)
+                    .is_some(),
+                majit_metainterp::raw_exit_values(&r.typed_values),
+                r.descr_arc.clone(),
+                r.exception.exc_value,
+                r.savedata,
+                r.deadframe,
+            )
+        })
         else {
             // No compiled loop / backend refused — leave the rest to `ln`.
             break;
@@ -12326,6 +12337,7 @@ fn drive_unpack_iterable_trace(
     items: pyre_object::PyObjectRef,
     matched_cell: Option<majit_metainterp::warmstate::ResolvedJitCell>,
     tracing: bool,
+    procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
 ) -> Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> {
     use majit_metainterp::BackEdgeAction;
 
@@ -12395,14 +12407,25 @@ fn drive_unpack_iterable_trace(
             let w_iterator = roots.get(base + 1);
             let items = roots.get(base + 2);
             let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
-            run_compiled_unpack_iterable(green_key, &live_values, w_iterator, items, dbg);
+            // `EnterJitAssembler(procedure_token)`: the token the decision
+            // read; a re-entry looks the token up by key.
+            let procedure_token =
+                procedure_token.expect("RunCompiled carries the decision's token");
+            run_compiled_unpack_iterable(
+                green_key,
+                procedure_token,
+                &live_values,
+                w_iterator,
+                items,
+                dbg,
+            );
         }
         return None;
     }
     // warmstate.py bound_reached steps 1-3 before MetaInterp() /
     // NestedTraceGuard::enter.
     let greenkey = [roots.get(base) as i64];
-    let green_types = [majit_ir::GreenType::Ref];
+    let green_types = pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES;
     let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
     if !driver.bound_reached_prelude(jd_no, &greenkey, &green_types, &live_values) {
         return None;
@@ -12430,28 +12453,26 @@ fn drive_unpack_iterable_trace(
         pyre_jit_trace::unpack_state::UnpackJitState::unpackiterable_driver_descriptor();
     descriptor.index = Some(jd_no);
 
-    // `GreenRefPin` walks `majit_gc::shadow_stack`; pin the live wrapper
-    // from the gc_roots slot (`gctransform/shadowstack.py`).
     publish_kind0_descrs_before_trace();
     install_build_time_liveness_before_trace(driver.shared_meta());
-    let pin = majit_metainterp::GreenRefPin::pin_one(roots.get(base) as usize);
-    // `warmstate.py bound_reached` `JitCell(*greenargs)`: the same three
-    // greens the jd1 door hashed and `lookup_chain` compared
-    // (`pypyjit_greenargs` / `PYPYJIT_GREEN_TYPES`). The prelude above
-    // still passes the single-Ref greenkey.
-    let greenargs = majit_ir::pypyjit_greenargs(0, false, pin.get() as u64);
+    let gk = pyre_jit_trace::unpack_state::unpackiterable_green_key(roots.get(base));
+    // `GreenRefPin` walks `majit_gc::shadow_stack`: pin the Ref greens so
+    // `JitCell(*greenargs)` reads them live across the collecting calls
+    // below (`gctransform/shadowstack.py`).
+    let green_pin = majit_metainterp::GreenRefPin::pin_slices(&gk.values, &gk.types);
     let action = driver
         .tracing_session()
         .meta_mut()
         .force_start_tracing_cell(
             green_key,
-            pin.save(),
+            green_pin.save(),
             0,
-            Some((&greenargs, majit_ir::PYPYJIT_GREEN_TYPES.as_slice())),
+            Some((&gk.values, &gk.types)),
             Some(std::sync::Arc::new(descriptor)),
             &live_values,
             matched_cell,
         );
+    drop(green_pin);
     if dbg {
         let name = match action {
             BackEdgeAction::Interpret => "Interpret",

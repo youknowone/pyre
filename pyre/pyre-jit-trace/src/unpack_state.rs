@@ -21,7 +21,7 @@
 //! portal — see `eval.rs jd1_experiment_enabled` for why that is not yet
 //! RPython's independent second driver.
 
-use majit_ir::{OpRef, Type, Value};
+use majit_ir::{GreenKey, GreenType, OpRef, Type, Value};
 use majit_metainterp::{JitCodeSym, JitDriverStaticData, JitState};
 
 use crate::state::{PyreEnv, PyreMeta};
@@ -126,6 +126,35 @@ pub fn jd1_live_values_at(root_base: i64) -> Vec<Value> {
 /// after the Python portal (`jitdriver_sd.index`).
 pub const UNPACKITERABLE_JD_INDEX: usize = 1;
 
+/// `baseobjspace.py` `greens=['greenkey']` — one Ref green.
+pub const UNPACKITERABLE_GREEN_TYPES: [GreenType; 1] = [GreenType::Ref];
+
+/// jd1 greens `(greenkey)` as a `GreenKey`
+/// (`baseobjspace.py` `greens=['greenkey']`).
+pub fn unpackiterable_green_key(greenkey: PyObjectRef) -> GreenKey {
+    GreenKey::with_types(vec![greenkey as i64], UNPACKITERABLE_GREEN_TYPES)
+}
+
+/// Hash of the jd1 greens `(greenkey)`.
+#[inline]
+pub fn unpackiterable_green_hash(greenkey: PyObjectRef) -> u64 {
+    majit_metainterp::green_key_hash_typed(&[greenkey as i64], &UNPACKITERABLE_GREEN_TYPES)
+}
+
+/// `warmstate.py JitCell.get_jitcell`: resolve the cell once for the door.
+///
+/// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
+/// this builds no [`GreenKey`].
+#[inline]
+pub fn unpackiterable_resolve_jit_cell(
+    warm: &majit_metainterp::warmstate::WarmEnterState,
+    greenkey: PyObjectRef,
+) -> majit_metainterp::warmstate::ResolvedJitCell {
+    let greenargs = [greenkey as i64];
+    let hash = unpackiterable_green_hash(greenkey);
+    warm.resolve_jit_cell(hash, &greenargs, &UNPACKITERABLE_GREEN_TYPES)
+}
+
 impl UnpackJitState {
     /// jd1 (`unpackiterable_driver`) portal descriptor.
     /// `baseobjspace.py` `greens=['greenkey'], reds='auto'`. The extracted
@@ -218,8 +247,70 @@ impl JitState for UnpackJitState {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use majit_ir::GreenKey;
     use majit_jitcode::jitcode::BhDescr;
+    use majit_metainterp::warmstate::WarmEnterState;
     use majit_metainterp::{JitCode, RuntimeBhDescr};
+
+    #[test]
+    fn unpackiterable_green_key_matches_descriptor_green_args_spec() {
+        let p = 0x51ED as PyObjectRef;
+        let jd1 = UnpackJitState::unpackiterable_driver_descriptor();
+        assert_eq!(
+            unpackiterable_green_key(p),
+            GreenKey::with_types(vec![p as i64], jd1.green_args_spec()),
+        );
+    }
+
+    #[test]
+    fn unpackiterable_resolve_jit_cell_reads_the_warmstate_it_is_handed() {
+        let portal = WarmEnterState::new(1039);
+        let mut jd1 = WarmEnterState::new(1039);
+        let greenkey = 0x51ED as PyObjectRef;
+        let typed = unpackiterable_green_key(greenkey);
+        let hash = typed.get_uhash();
+        let squatter = colliding_squatter_key(&typed);
+        assert_eq!(squatter.get_uhash(), hash);
+        assert_ne!(squatter, typed);
+        {
+            let pin = majit_metainterp::GreenRefPin::pin(&squatter);
+            let mut live = pin.live_clone(&squatter);
+            jd1.disable_noninlinable_function_for_key(&pin, &mut live);
+        }
+        let minted = {
+            let pin = majit_metainterp::GreenRefPin::pin(&typed);
+            let mut live = pin.live_clone(&typed);
+            jd1.ensure_cell_key(&pin, &mut live)
+        };
+        assert_ne!(
+            minted, hash,
+            "the squatter keeps the raw hash; the typed cell is minted"
+        );
+        assert_eq!(
+            unpackiterable_resolve_jit_cell(&jd1, greenkey).cell_key(),
+            Some(minted),
+            "jd1 comparekey walks to the typed cell"
+        );
+        assert_eq!(
+            unpackiterable_resolve_jit_cell(&portal, greenkey).cell_key(),
+            None,
+            "portal slot 0 has no unpackiterable cell for these greens"
+        );
+    }
+
+    fn colliding_squatter_key(typed: &GreenKey) -> GreenKey {
+        use majit_ir::{GREEN_UHASH_MULT, GREEN_UHASH_SEED, green_uhash_step};
+        let hash = typed.get_uhash();
+        let mut inverse: u64 = 1;
+        for _ in 0..6 {
+            inverse =
+                inverse.wrapping_mul(2u64.wrapping_sub(GREEN_UHASH_MULT.wrapping_mul(inverse)));
+        }
+        let first = 1i64;
+        let prefix = green_uhash_step(GREEN_UHASH_SEED, GreenType::Int, first);
+        GreenKey::new(vec![first, (prefix ^ hash.wrapping_mul(inverse)) as i64])
+    }
 
     /// jd1's extracted main JitCode carries an empty per-jitcode `exec.descrs`;
     /// its `d`/`j` argcodes resolve through the shared global build-time descr
