@@ -7163,6 +7163,9 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // warmspot.py jd._should_unroll_one_iteration_ptr → interp_jit.py
     // should_unroll_one_iteration. WarmEnterState wraps the ptr.
     jd.should_unroll_one_iteration_ptr = Some(portal_should_unroll_one_iteration);
+    // warmspot.py jd._get_printable_location_ptr → interp_jit.py
+    // get_printable_location. WarmEnterState wraps the ptr.
+    jd.get_printable_location_ptr = Some(portal_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd);
     // call.py grab_initial_jitcodes binds `jd.mainjitcode` during translation.
     // Production never calls `register_dispatch_jitcode`; without this binding
@@ -7188,6 +7191,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd1.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(3, ll_unpackiterable_portal_runner_shim,) as i64;
     jd1.handle_jitexc_from_bh = Some(unpackiterable_portal_runner);
+    jd1.get_printable_location_ptr = Some(unpackiterable_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd1);
     // generator.py `generatorentry_driver`: greens `pycode`, reds `gen`/`w_arg`,
     // no virtualizable. Registered immediately after jd1 so it is
@@ -7199,6 +7203,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd2.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(3, ll_generatorentry_portal_runner_shim,) as i64;
     jd2.handle_jitexc_from_bh = Some(generatorentry_portal_runner);
+    jd2.get_printable_location_ptr = Some(generatorentry_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd2);
     d.meta_interp_mut()
         .jitdriver_sd_mut(
@@ -7218,6 +7223,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd3.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(5, ll_tuple_hash_portal_runner_shim,) as i64;
     jd3.handle_jitexc_from_bh = Some(tuple_hash_portal_runner);
+    jd3.get_printable_location_ptr = Some(tuple_hash_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd3);
     d.meta_interp_mut()
         .jitdriver_sd_mut(pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX, |jd| {
@@ -7235,6 +7241,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd4.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(6, ll_list_extend_portal_runner_shim,) as i64;
     jd4.handle_jitexc_from_bh = Some(list_extend_portal_runner);
+    jd4.get_printable_location_ptr = Some(list_extend_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd4);
     d.meta_interp_mut()
         .jitdriver_sd_mut(pyre_jit_trace::extend_state::LIST_EXTEND_JD_INDEX, |jd| {
@@ -7249,6 +7256,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd5.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(6, ll_filter_portal_runner_shim,) as i64;
     jd5.handle_jitexc_from_bh = Some(filter_portal_runner);
+    jd5.get_printable_location_ptr = Some(filter_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd5);
     d.meta_interp_mut()
         .jitdriver_sd_mut(pyre_jit_trace::filter_state::FILTER_JD_INDEX, |jd| {
@@ -7282,6 +7290,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd7.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(5, ll_sortkey_portal_runner_shim,) as i64;
     jd7.handle_jitexc_from_bh = Some(sortkey_portal_runner);
+    jd7.get_printable_location_ptr = Some(sortkey_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd7);
     d.meta_interp_mut()
         .jitdriver_sd_mut(pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX, |jd| {
@@ -7296,6 +7305,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd8.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(6, ll_update_set_portal_runner_shim,) as i64;
     jd8.handle_jitexc_from_bh = Some(update_set_portal_runner);
+    jd8.get_printable_location_ptr = Some(update_set_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd8);
     d.meta_interp_mut()
         .jitdriver_sd_mut(
@@ -8563,6 +8573,88 @@ fn portal_should_unroll_one_iteration(greens: &[i64]) -> bool {
     }
 }
 
+/// warmstate.py `get_location_str(greenkey)` for the Python portal.
+///
+/// Greens are `['next_instr', 'is_being_profiled', 'pycode']`.
+fn portal_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [next_instr, is_being_profiled, pycode] => get_printable_location(
+            *next_instr as usize,
+            *is_being_profiled != 0,
+            *pycode as pyre_object::PyObjectRef,
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['greenkey']` (`unpackiterable_driver`).
+fn unpackiterable_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [greenkey] => {
+            pyre_interpreter::get_printable_location(*greenkey as pyre_object::PyObjectRef)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['pycode']` (`generatorentry_driver`).
+fn generatorentry_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [pycode] => get_printable_location_genentry(*pycode as pyre_object::PyObjectRef),
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['w_type']` (`hash_driver`).
+fn tuple_hash_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [w_type] => get_printable_location_tuple_hash(*w_type as pyre_object::PyObjectRef),
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['strategy_type', 'greenkey']` (`_do_extend_jitdriver`).
+fn list_extend_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [strategy_type, greenkey] => get_printable_location_list_extend(
+            *strategy_type,
+            *greenkey as pyre_object::PyObjectRef,
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['reverse', 'callable_greenkey', 'greenkey']` (`filter_jitdriver`).
+fn filter_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [reverse, _callable_greenkey, greenkey] => {
+            get_printable_location_filter(*reverse, *greenkey as pyre_object::PyObjectRef)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['strategy_type', 'tp']` (`sortkey_jmp`).
+fn sortkey_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [strategy_type, tp] => get_printable_location_sortkey(
+            *strategy_type as pyre_object::PyObjectRef,
+            *tp as pyre_object::PyObjectRef,
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Greens are `['strategy', 'tp']` (`update_set_driver`).
+fn update_set_location_from_greens(greens: &[i64]) -> String {
+    match greens {
+        [strategy, tp] => {
+            get_printable_location_update_set(*strategy, *tp as pyre_object::PyObjectRef)
+        }
+        _ => String::new(),
+    }
+}
+
 /// `pypy.tool.stdlib_opcode.opcode_method_names` — `LOAD_FAST`, not
 /// the Debug payload of the instruction enum. Digit suffixes stay
 /// underscored (`CallIntrinsic1` → `CALL_INTRINSIC_1`).
@@ -9768,7 +9860,7 @@ fn get_printable_location_list_extend(
     };
     format!(
         "list__do_extend_from_iterable [{strategy_name}, {}]",
-        pyre_interpreter::get_printable_location(greenkey)
+        pyre_interpreter::baseobjspace::iterator_greenkey_printable(greenkey)
     )
 }
 
@@ -9941,7 +10033,7 @@ fn get_printable_location_update_set(strategy: i64, tp: pyre_object::PyObjectRef
     };
     format!(
         "update_set: {} {}",
-        pyre_interpreter::get_printable_location(tp),
+        pyre_interpreter::baseobjspace::iterator_greenkey_printable(tp),
         strategy_name,
     )
 }
@@ -10163,7 +10255,7 @@ fn get_printable_location_filter(reverse: i64, greenkey: pyre_object::PyObjectRe
     format!(
         "filter [reverse={}, {}]",
         reverse != 0,
-        pyre_interpreter::get_printable_location(greenkey)
+        pyre_interpreter::baseobjspace::iterator_greenkey_printable(greenkey)
     )
 }
 
@@ -10425,13 +10517,6 @@ fn sortkey_merge_point_jit(
             &pyre_jit_trace::sortkey_state::SORTKEY_GREEN_TYPES,
         );
         let matched_cell = Some(resolved.clone());
-        let green_key = resolved.cell_key().unwrap_or(hash);
-        if majit_metainterp::loop_census::enabled() {
-            majit_metainterp::loop_census::note_formatted(
-                green_key,
-                get_printable_location_sortkey(roots.get(base), roots.get(base + 1)),
-            );
-        }
         // Hashing and the cell lookup above can collect: read the Ref reds
         // from their pins after both (`gctransform/shadowstack.py`).
         let reds = confirm_reds_if_installed(
@@ -16136,13 +16221,6 @@ pub fn init_jit_hooks() {
     // same field semantics; `comparekey_matches` reads the current slot value.
     majit_ir::set_ref_resolver(retain_green_ref, current_green_ref, release_green_ref);
     ensure_pyre_jit_process_setup();
-    // `get_printable_location` was ported for JitDriver parity with no runtime
-    // consumer; the compile census is that consumer. The green tuple carries
-    // `pycode` as the `w_code` object (`green_key_raw: (w_code as usize, ..)`),
-    // which is the argument this hook already takes.
-    majit_metainterp::loop_census::register_location_printer(|next_instr, profiled, w_pycode| {
-        get_printable_location(next_instr, profiled, w_pycode as pyre_object::PyObjectRef)
-    });
     // interp_jit.py `@jl.returns(MP_FILENAME, MP_LINENO, MP_SCOPE, MP_INDEX, MP_OPCODE)`.
     majit_rlib::rjitlog::register_get_location(
         &[

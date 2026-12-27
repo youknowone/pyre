@@ -5430,17 +5430,25 @@ impl MetaInterpShared {
             return;
         }
         // warmstate.py WarmEnterState.__init__: wrap
-        // jd._should_unroll_one_iteration_ptr.
-        let ptr = self
+        // jd._should_unroll_one_iteration_ptr and
+        // jd._get_printable_location_ptr.
+        let (unroll_ptr, loc_ptr, name) = self
             .staticdata
-            .with_jitdriver_sd(jd_no, |jd| jd.should_unroll_one_iteration_ptr)
-            .flatten();
+            .with_jitdriver_sd(jd_no, |jd| {
+                (
+                    jd.should_unroll_one_iteration_ptr,
+                    jd.get_printable_location_ptr,
+                    jd.name.clone(),
+                )
+            })
+            .unwrap_or((None, None, "jitdriver".into()));
         let state = WarmEnterState::new_for_driver(
             self.staticdata.jitcounter.clone(),
             self.staticdata.memory_manager.clone(),
             jd_no,
         );
-        state.set_should_unroll_one_iteration_ptr(ptr);
+        state.set_should_unroll_one_iteration_ptr(unroll_ptr);
+        state.set_get_printable_location_ptr(loc_ptr, name);
         let mut pushed_shell = false;
         self.staticdata.with_jitdrivers_sd_mut(|jds| {
             while jds.len() <= jd_no {
@@ -6265,15 +6273,6 @@ impl MetaInterpShared {
 }
 
 impl<M: Clone> MetaInterp<M> {
-    /// Update the green_key associated with the current trace.
-    /// Called when tracing started at function entry but the loop closes
-    /// at a backward jump with a different PC.
-    pub fn update_tracing_green_key(&mut self, key: u64, raw: (usize, usize)) {
-        if let Some(ctx) = self.tracing.as_mut() {
-            ctx.set_green_key(key, raw);
-        }
-    }
-
     /// compile.py:269-270: return cross-loop cut info if the current trace
     /// closes at a different loop header than where it started.
     pub fn cross_loop_cut_info(&self) -> Option<(usize, Vec<crate::trace_ctx::GreenBox>)> {
@@ -7515,6 +7514,13 @@ impl<M: Clone> MetaInterp<M> {
         );
         ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, typed_values);
+        if crate::loop_census::enabled() {
+            let line = self
+                .warm_state_for_driver(jd_no)
+                .get_location_str(&typed_values.values);
+            crate::loop_census::note_formatted(green_key, line);
+            live_greenkey_after_collect(pin, typed_values);
+        }
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &typed_values.types) as usize,
             target_pc,
@@ -8275,6 +8281,13 @@ impl<M: Clone> MetaInterp<M> {
         );
         ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, &mut green_key_values);
+        if crate::loop_census::enabled() {
+            let line = self
+                .warm_state_for_driver(jd_no)
+                .get_location_str(&green_key_values.values);
+            crate::loop_census::note_formatted(green_key, line);
+            live_greenkey_after_collect(pin, &mut green_key_values);
+        }
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &green_key_values.types) as usize,
             green_key_raw.1,
@@ -25603,10 +25616,12 @@ impl MetaInterpStaticData {
             }
             if let Some(ws) = &jd.warmstate {
                 // warmstate.py WarmEnterState.__init__ wraps
-                // jd._should_unroll_one_iteration_ptr. A shell's WarmEnterState
-                // may already exist from make_enter_function, so copy the ptr
+                // jd._should_unroll_one_iteration_ptr and
+                // jd._get_printable_location_ptr. A shell's WarmEnterState
+                // may already exist from make_enter_function, so copy the ptrs
                 // whenever a descriptor lands on a live state.
                 ws.set_should_unroll_one_iteration_ptr(jd.should_unroll_one_iteration_ptr);
+                ws.set_get_printable_location_ptr(jd.get_printable_location_ptr, jd.name.clone());
             }
             jd.index = Some(idx); // call.py `CallControl.__init__` `jd.index = index`
             if replace_slot {
@@ -28501,6 +28516,7 @@ mod metainterp_static_data_tests {
             frame_value_count_fn: None,
             get_unique_id: None,
             should_unroll_one_iteration_ptr: None,
+            get_printable_location_ptr: None,
             warmstate: None,
         };
         {

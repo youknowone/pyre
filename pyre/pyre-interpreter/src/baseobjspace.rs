@@ -18776,9 +18776,28 @@ pub fn call_function_or_identity(obj: PyObjectRef, dunder: &str) -> PyObjectRef 
     obj
 }
 
-/// PyPy baseobjspace.py equivalent.
+/// `W_Root.iterator_greenkey_printable` / `W_TypeObject` / `PyCode.get_repr`.
+pub fn iterator_greenkey_printable(greenkey: PyObjectRef) -> String {
+    if greenkey.is_null() {
+        return "?".to_string();
+    }
+    unsafe {
+        if is_type(greenkey) {
+            pyre_object::w_type_get_name(greenkey).to_string()
+        } else if crate::pycode::is_code(greenkey) {
+            crate::pycode::get_repr(greenkey)
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|_| "?".to_string())
+        } else {
+            "?".to_string()
+        }
+    }
+}
+
+/// baseobjspace.py `get_printable_location(greenkey)`.
 pub fn get_printable_location(greenkey: PyObjectRef) -> String {
-    format!("unpackiterable [{:?}]", greenkey)
+    format!("unpackiterable [{}]", iterator_greenkey_printable(greenkey))
 }
 
 /// PyPy baseobjspace.py equivalent.

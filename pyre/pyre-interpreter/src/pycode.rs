@@ -3093,14 +3093,15 @@ pub unsafe fn code_hash(obj: PyObjectRef) -> Result<i64, crate::PyError> {
     Ok(if result == -1 { -2 } else { result })
 }
 
+/// pycode.py `PyCode.get_repr`.
+///
 /// # Safety
-/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
-/// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn code_repr(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+/// `obj` must be a valid code object. Allocations (`w_code_name_obj`,
+/// `repr_gc_addr`, `code_filename_bytes`) run with `obj` pinned.
+pub unsafe fn get_repr(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let obj = pyre_object::gc_roots::pin_root(obj);
-    let _code = unsafe { require_code(obj, "__repr__")? };
+    let _ = pyre_object::gc_roots::pin_root(obj);
     let w_name = unsafe { w_code_name_obj(pyre_object::gc_roots::shadow_stack_get(obj_slot)) };
     let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     // pycode.py `get_repr` / `descr_code__repr__` print `self.co_name`.
@@ -3120,6 +3121,18 @@ pub unsafe fn code_repr(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError>
     repr.push_str("\", line ");
     repr.push_str(&line.to_string());
     repr.push_str(">");
+    repr
+}
+
+/// # Safety
+/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
+/// invariant required by the object and pointer arguments for the entire call.
+pub unsafe fn code_repr(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let obj = pyre_object::gc_roots::pin_root(obj);
+    let _code = unsafe { require_code(obj, "__repr__")? };
+    let repr = get_repr(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     Ok(pyre_object::w_str_from_wtf8_managed(repr))
 }
 

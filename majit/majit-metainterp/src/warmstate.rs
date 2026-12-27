@@ -1050,6 +1050,17 @@ pub struct WarmEnterState {
     /// (`make_enter_function`) and when a real descriptor lands on an
     /// existing shell state.
     should_unroll_one_iteration_ptr: FnPtrCell<fn(&[i64]) -> bool>,
+    /// warmspot.py `jd._get_printable_location_ptr`.
+    ///
+    /// `warmstate.py WarmEnterState` wraps this as
+    /// `self.get_location_str(greenkey)`. Copied from
+    /// `JitDriverStaticData` with the driver name (`JitDriverStaticData.name`)
+    /// when the state is built (`make_enter_function`) and when a real
+    /// descriptor lands on an existing shell state.
+    get_printable_location_ptr: FnPtrCell<fn(&[i64]) -> String>,
+    /// `rlib/jit.py JitDriver.name`, stored for `get_location_str` when the
+    /// ptr is None: `(name: no get_printable_location)`.
+    driver_name: parking_lot::RwLock<String>,
 }
 
 /// Result of checking whether a green key is hot.
@@ -1646,6 +1657,8 @@ impl WarmEnterState {
             jitdriver_sd,
             confirm_enter_jit_ptr: Arc::new(FnPtrCell::new()),
             should_unroll_one_iteration_ptr: FnPtrCell::new(),
+            get_printable_location_ptr: FnPtrCell::new(),
+            driver_name: parking_lot::RwLock::new("jitdriver".into()),
         }
     }
 
@@ -2867,6 +2880,29 @@ impl WarmEnterState {
     /// make_driverhook_graphs`) onto this state.
     pub(crate) fn set_should_unroll_one_iteration_ptr(&self, ptr: Option<fn(&[i64]) -> bool>) {
         self.should_unroll_one_iteration_ptr.set(ptr);
+    }
+
+    /// Bind `jd._get_printable_location_ptr` (`warmspot.py
+    /// make_driverhook_graphs`) and `JitDriverStaticData.name` onto this
+    /// state.
+    pub(crate) fn set_get_printable_location_ptr(
+        &self,
+        ptr: Option<fn(&[i64]) -> String>,
+        name: String,
+    ) {
+        self.get_printable_location_ptr.set(ptr);
+        *self.driver_name.write() = name;
+    }
+
+    /// warmstate.py `WarmEnterState.get_location_str(greenkey)`.
+    ///
+    /// Calls `_get_printable_location_ptr` with greens in declaration order.
+    /// When the ptr is None, returns `(name: no get_printable_location)`.
+    pub fn get_location_str(&self, greens: &[i64]) -> String {
+        match self.get_printable_location_ptr.get() {
+            Some(hook) => hook(greens),
+            None => format!("({}: no get_printable_location)", self.driver_name.read()),
+        }
     }
 
     /// warmstate.py: get_location(greenkey)
@@ -9467,5 +9503,20 @@ mod tests {
         assert_eq!(ws.disable_unrolling_threshold(), 6000);
         ws.set_default_params();
         assert_eq!(ws.disable_unrolling_threshold(), 200);
+    }
+
+    #[test]
+    fn get_location_str_uses_ptr_or_missing_text() {
+        let ws = WarmEnterState::new(1);
+        ws.set_get_printable_location_ptr(None, "name".into());
+        assert_eq!(
+            ws.get_location_str(&[5, 42]),
+            "(name: no get_printable_location)"
+        );
+        fn loc(greens: &[i64]) -> String {
+            format!("hi {greens:?}")
+        }
+        ws.set_get_printable_location_ptr(Some(loc), "name".into());
+        assert_eq!(ws.get_location_str(&[5, 42]), "hi [5, 42]");
     }
 }
