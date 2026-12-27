@@ -66,6 +66,7 @@ fn test_module_inputs(inputargs: Vec<InputArgRc>, ops: Vec<Op>) -> codegen::Modu
         bridge_entry_arity: None,
         bridge_param_dispatch: false,
         trace_entry_census: None,
+        wide_arithmetic: false,
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
@@ -1412,6 +1413,7 @@ fn build_module_with_write_barrier_target(
         bridge_entry_arity: None,
         bridge_param_dispatch: false,
         trace_entry_census: None,
+        wide_arithmetic: false,
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
@@ -1899,35 +1901,24 @@ fn write_barrier_elision_follows_same_as_r_base() {
     );
 }
 
-fn execute_ovf_trace_with_guard(
-    opcode: OpCode,
-    guard_opcode: OpCode,
+/// Run a trace over the int inputs `a` and `b`, returning its fail index and
+/// the first exit value.
+fn execute_two_int_trace(
+    inputargs: &[InputArgRc],
+    ops: &[Op],
+    wide_arithmetic: bool,
     a: i64,
     b: i64,
 ) -> (i64, i64) {
-    let arena = CompileArena::new();
-    let rb = |r| bound_operand_from_opref(r, &arena);
-    let inputargs = vec![
-        InputArg::from_type_rc(Type::Int, 0),
-        InputArg::from_type_rc(Type::Int, 1),
-    ];
-    let guard = Op::new(guard_opcode, &[]);
-    guard.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
-    let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]);
-    finish.setfailargs(smallvec![rb(OpRef::int_op(2))]);
-    let ops = vec![
-        make_op(
-            opcode,
-            &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-            OpRef::int_op(2),
-            &arena,
-        ),
-        guard,
-        finish,
-    ];
-    let (bytes, _) = build_module_default(&inputargs, &ops);
+    let inputs = codegen::ModuleBuildInputs {
+        wide_arithmetic,
+        ..test_module_inputs(inputargs.to_vec(), ops.to_vec())
+    };
+    let (bytes, ..) = codegen::build_wasm_module(&inputs).expect("trace should build");
 
-    let engine = Engine::default();
+    let mut config = wasmi::Config::default();
+    config.wasm_wide_arithmetic(wide_arithmetic);
+    let engine = Engine::new(&config);
     let module = Module::new(&engine, &bytes).expect("generated trace should compile");
     let mut store = Store::new(&engine, ());
     let memory =
@@ -1964,6 +1955,119 @@ fn execute_ovf_trace_with_guard(
         .read(&store, codegen::FRAME_SLOT_BASE as usize, &mut result)
         .unwrap();
     (i64::from_le_bytes(fail_index), i64::from_le_bytes(result))
+}
+
+fn execute_ovf_trace_with_guard(
+    opcode: OpCode,
+    guard_opcode: OpCode,
+    a: i64,
+    b: i64,
+) -> (i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let guard = Op::new(guard_opcode, &[]);
+    guard.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]);
+    finish.setfailargs(smallvec![rb(OpRef::int_op(2))]);
+    let ops = vec![
+        make_op(
+            opcode,
+            &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+            OpRef::int_op(2),
+            &arena,
+        ),
+        guard,
+        finish,
+    ];
+    let [split, wide] =
+        [false, true].map(|wide| execute_two_int_trace(&inputargs, &ops, wide, a, b));
+    assert_eq!(split, wide, "{opcode:?}({a}, {b}) with i64.mul_wide_u");
+    split
+}
+
+#[test]
+fn test_uint_mul_high_is_the_high_word_with_and_without_wide_arithmetic() {
+    let arena = CompileArena::new();
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let finish = Op::new(
+        OpCode::Finish,
+        &[bound_operand_from_opref(OpRef::int_op(2), &arena)],
+    );
+    finish.setfailargs(smallvec![bound_operand_from_opref(
+        OpRef::int_op(2),
+        &arena
+    )]);
+    let ops = vec![
+        make_op(
+            OpCode::UintMulHigh,
+            &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+            OpRef::int_op(2),
+            &arena,
+        ),
+        finish,
+    ];
+    let words = [
+        0,
+        1,
+        -1,
+        i64::MIN,
+        i64::MAX,
+        0xFFFF_FFFF,
+        1 << 32,
+        0x8970_5F31_12A2_8FE5_u64 as i64,
+    ];
+    for a in words {
+        for b in words {
+            let high = ((a as u64 as u128 * b as u64 as u128) >> 64) as i64;
+            for wide in [false, true] {
+                assert_eq!(
+                    execute_two_int_trace(&inputargs, &ops, wide, a, b).1,
+                    high,
+                    "{a} * {b}, wide_arithmetic={wide}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_int_mul_ovf_of_a_square_tests_its_factor_once() {
+    let arena = CompileArena::new();
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let guard = Op::new(OpCode::GuardNoOverflow, &[]);
+    guard.setfailargs(smallvec![bound_operand_from_opref(
+        OpRef::input_arg_int(0),
+        &arena
+    )]);
+    let ops = vec![
+        make_op(
+            OpCode::IntMulOvf,
+            &[OpRef::input_arg_int(0), OpRef::input_arg_int(0)],
+            OpRef::int_op(1),
+            &arena,
+        ),
+        guard,
+        Op::new(
+            OpCode::Finish,
+            &[bound_operand_from_opref(OpRef::int_op(1), &arena)],
+        ),
+    ];
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&bytes);
+    assert_eq!(
+        count_ops(&bytes, |op| matches!(
+            op,
+            wasmparser::Operator::I64Extend32S
+        )),
+        1
+    );
 }
 
 fn execute_ovf_trace(opcode: OpCode, a: i64, b: i64) -> (i64, i64) {
@@ -15016,6 +15120,7 @@ fn call_malloc_nursery_site_home_store_is_overflow_arm_only() {
         bridge_entry_arity: None,
         bridge_param_dispatch: false,
         trace_entry_census: None,
+        wide_arithmetic: false,
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,

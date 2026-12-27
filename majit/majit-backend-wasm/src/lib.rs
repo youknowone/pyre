@@ -660,6 +660,18 @@ pub fn jit_compile_cache_hits() -> u64 {
     glue::jit_compile_cache_hits()
 }
 
+/// `ModuleBuildInputs::wide_arithmetic` of the host that compiles the trace.
+fn has_wide_arithmetic() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        glue::has_wide_arithmetic()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 #[inline]
 fn diag_bump(i: usize) {
     BRIDGE_DIAG[i].fetch_add(1, Ordering::Relaxed);
@@ -5613,6 +5625,7 @@ impl majit_backend::Backend for WasmBackend {
             bridge_entry_arity: None,
             bridge_param_dispatch,
             trace_entry_census,
+            wide_arithmetic: has_wide_arithmetic(),
             inline_trip: None,
             // A real loop's JUMP is a local back-edge `br`; an entry bridge
             // tail-calls its target loop and is deliberately not re-emittable.
@@ -6759,6 +6772,7 @@ impl majit_backend::Backend for WasmBackend {
             bridge_entry_arity,
             bridge_param_dispatch,
             trace_entry_census,
+            wide_arithmetic: has_wide_arithmetic(),
             inline_trip,
             external_jump_slot,
             external_jump_key,
@@ -9126,6 +9140,7 @@ mod tests {
             bridge_entry_arity: None,
             bridge_param_dispatch: false,
             trace_entry_census: None,
+            wide_arithmetic: false,
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,

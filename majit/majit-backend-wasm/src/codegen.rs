@@ -971,6 +971,8 @@ struct PeepSink<'sink, 'buf> {
     /// reads it; `None` when the module has no collector barrier or no
     /// collecting site.
     frame_wb: Option<FrameWriteBarrier>,
+    /// [`ModuleBuildInputs::wide_arithmetic`].
+    wide_arithmetic: bool,
 }
 
 /// The jitframe barrier operands: `wasm_jit_write_barrier`, its
@@ -1040,6 +1042,7 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
             gcmap_known: i64::MIN,
             gcmap_ctrl: Vec::new(),
             frame_wb: None,
+            wide_arithmetic: false,
         }
     }
 
@@ -1449,6 +1452,7 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
         i64_eq,
         i64_eqz,
         i64_extend32_s,
+        i64_mul_wide_u,
         i64_ge_s,
         i64_ge_u,
         i64_gt_s,
@@ -5519,6 +5523,9 @@ pub struct ModuleBuildInputs {
     /// Guest-memory counters baked into an armed trace-entry census module.
     /// `None` keeps the generated module byte-identical to the normal path.
     pub trace_entry_census: Option<crate::TraceEntryCensusStorage>,
+    /// The host accepts the wide-arithmetic proposal, so the high word of a
+    /// product is one `i64.mul_wide_u`.
+    pub wide_arithmetic: bool,
     /// Entry counter and callback for a bridge whose merge into its owner is
     /// deferred until it has been crossed often enough to pay for the owner's
     /// re-emission. `None` keeps the generated module byte-identical.
@@ -5790,6 +5797,7 @@ impl Clone for ModuleBuildInputs {
             bridge_entry_arity: self.bridge_entry_arity,
             bridge_param_dispatch: self.bridge_param_dispatch,
             trace_entry_census: self.trace_entry_census,
+            wide_arithmetic: self.wide_arithmetic,
             inline_trip: self.inline_trip,
             external_jump_slot: self.external_jump_slot,
             external_jump_key: self.external_jump_key,
@@ -5994,6 +6002,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         bridge_entry_arity,
         bridge_param_dispatch,
         trace_entry_census,
+        wide_arithmetic,
         inline_trip,
         external_jump_slot,
         external_jump_key,
@@ -6764,6 +6773,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         true_void_types,
         ca.clone(),
         *trace_entry_census,
+        *wide_arithmetic,
         label_param_entry,
         label_param_arity,
         *inline_trip,
@@ -7419,6 +7429,7 @@ fn build_function(
     // the body byte-identical.
     ca: CaParams,
     trace_entry_census: Option<crate::TraceEntryCensusStorage>,
+    wide_arithmetic: bool,
     label_param_entry: bool,
     label_param_arity: usize,
     inline_trip: Option<InlineTripProbe>,
@@ -7693,6 +7704,7 @@ fn build_function(
     let mut func = Function::new(locals);
     let mut raw_sink = func.instructions();
     let mut sink = PeepSink::new(&mut raw_sink);
+    sink.wide_arithmetic = wide_arithmetic;
     if let Some(frame_local) = gcmap_frame_local {
         sink.gcmap_frame_local = frame_local;
     }
@@ -8860,8 +8872,7 @@ fn build_function(
             OpCode::IntRshift => emit_binop(&mut sink, value_types, op, BinOp::I64ShrS),
             OpCode::UintRshift => emit_binop(&mut sink, value_types, op, BinOp::I64ShrU),
             // High 64 bits of the unsigned 64×64→128 product. The optimizer
-            // emits this for division/modulo-by-constant strength reduction;
-            // wasm has no mul-high instruction, so expand via 32-bit split.
+            // emits this for division/modulo-by-constant strength reduction.
             OpCode::UintMulHigh => {
                 emit_umulhi(&mut sink, value_types, op, value_types.last_local())
             }
@@ -14124,8 +14135,10 @@ fn emit_binop(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op, b
     sink.local_set(value_types.local(vi));
 }
 
-/// `UintMulHigh`: high 64 bits of the unsigned 64×64→128 product. Wasm has
-/// only `i64.mul` (low 64 bits), so compute via the classic 32-bit split:
+/// `UintMulHigh`: high 64 bits of the unsigned 64×64→128 product. A host with
+/// the wide-arithmetic proposal computes both words with `i64.mul_wide_u`.
+/// Core wasm has only `i64.mul` (low 64 bits), so compute via the classic
+/// 32-bit split there:
 /// a = ah·2³²+al, b = bh·2³²+bl, with carry-safe intermediates
 ///   mid1 = ah·bl + (al·bl >> 32)
 ///   high = ah·bh + (mid1 >> 32) + ((al·bh + (mid1 & 0xFFFFFFFF)) >> 32)
@@ -14156,6 +14169,15 @@ fn emit_umulhi_to_local(
     value_local_count: u32,
     output_local: u32,
 ) {
+    if sink.wide_arithmetic {
+        emit_resolve(sink, value_types, op.arg(0).to_opref());
+        emit_resolve(sink, value_types, op.arg(1).to_opref());
+        // Pushes the low word, then the high word.
+        sink.i64_mul_wide_u();
+        sink.local_set(output_local);
+        sink.drop();
+        return;
+    }
     const MASK32: i64 = 0xFFFF_FFFF;
     let al = value_local_count + 1;
     let ah = value_local_count + 2;
@@ -14294,15 +14316,20 @@ fn overflow_failure_cmp(cmp: CmpOp, fused_guard: OpCode) -> CmpOp {
     }
 }
 
-/// `i64.ne(i64.extend32_s(x), x)`: 1 iff `x` is outside signed 32-bit.
-fn emit_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, arg: OpRef) {
-    emit_resolve(sink, value_types, arg);
-    sink.i64_extend32_s();
-    emit_resolve(sink, value_types, arg);
-    sink.i64_ne();
+/// `br_if 0` out of the enclosing block for each factor of `op` outside signed
+/// 32-bit, as `i64.ne(i64.extend32_s(x), x)`. A square tests its factor once.
+fn emit_br_if_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) {
+    let (a, b) = (op.arg(0).to_opref(), op.arg(1).to_opref());
+    for arg in std::iter::once(a).chain((b != a).then_some(b)) {
+        emit_resolve(sink, value_types, arg);
+        sink.i64_extend32_s();
+        emit_resolve(sink, value_types, arg);
+        sink.i64_ne();
+        sink.br_if(0);
+    }
 }
 
-/// Software `smulhi` versus `result >>s 63`, leaving the two i64s for `apply_cmp`.
+/// `smulhi`, from the unsigned high word, versus `result >>s 63`, leaving the two i64s for `apply_cmp`.
 fn emit_mul_ovf_high_and_sign(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -14428,10 +14455,7 @@ fn emit_ovf_binop(
                     dispatch,
                     |sink, value_types| {
                         sink.block(BlockType::Empty);
-                        emit_not_signed32(sink, value_types, op.arg(0).to_opref());
-                        sink.br_if(0);
-                        emit_not_signed32(sink, value_types, op.arg(1).to_opref());
-                        sink.br_if(0);
+                        emit_br_if_not_signed32(sink, value_types, op);
                         if matches!(guard.opcode, OpCode::GuardNoOverflow) {
                             sink.br(2);
                         } else {
@@ -14459,10 +14483,7 @@ fn emit_ovf_binop(
 
             sink.block(BlockType::Result(ValType::I32));
             sink.block(BlockType::Empty);
-            emit_not_signed32(sink, value_types, op.arg(0).to_opref());
-            sink.br_if(0);
-            emit_not_signed32(sink, value_types, op.arg(1).to_opref());
-            sink.br_if(0);
+            emit_br_if_not_signed32(sink, value_types, op);
             sink.i32_const(0);
             sink.br(1);
             sink.end();
@@ -15186,6 +15207,7 @@ mod tests {
             bridge_entry_arity: None,
             bridge_param_dispatch: true,
             trace_entry_census: None,
+            wide_arithmetic: false,
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
