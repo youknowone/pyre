@@ -1,4 +1,9 @@
-# A drained iterator sees exactly one __next__ after its last item; PYRE_JD1=1 runs the same drains through the compiled loop.
+# CPython-suite gap: no test counts the `__next__` calls a hot `*it`,
+# `first, *others = it` or `dict.fromkeys(it)` makes after the last item.
+#
+# parity-tests reason: the drain loop has a compiled and an interpreted exit, and both must ask
+# the iterator exactly once after its last item. PYRE_JD1=1 runs the same drains through the
+# compiled loop.
 
 class Counted:
     def __init__(self, n):

@@ -8496,6 +8496,9 @@ mod tests {
         };
         use crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY;
         use crate::unpack_state::UnpackJitState;
+        use crate::update_set_state::{
+            UPDATE_SET_MARKER_REDS, UPDATE_SET_PORTAL_KEY, update_set_live_values,
+        };
         use majit_ir::{GcRef, Type, Value};
         use majit_metainterp::decode_jit_merge_point_banks;
         use pyre_object::PyObjectRef;
@@ -8573,6 +8576,7 @@ mod tests {
             // own order; `positions` maps a seeded slot to its operand.
             let obj = 0x44 as PyObjectRef;
             let list_w = 0x100 as PyObjectRef;
+            let w_item = 0x180 as PyObjectRef;
             let word = |obj: PyObjectRef| Value::Ref(GcRef(obj as usize));
             let (declared, marker, live) = match key.as_str() {
                 k if k == TUPLEHASH_PORTAL_KEY => (
@@ -8584,6 +8588,11 @@ mod tests {
                     SORTKEY_MARKER_REDS.as_slice(),
                     vec![Value::Int(0), word(list_w), word(obj)],
                     sortkey_live_values(0, list_w, obj).to_vec(),
+                ),
+                k if k == UPDATE_SET_PORTAL_KEY => (
+                    UPDATE_SET_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w), word(w_item), Value::Int(1)],
+                    update_set_live_values(obj, list_w, w_item, 1).to_vec(),
                 ),
                 _ => {
                     let identity: Vec<u32> = (0..driver.red_args_types.len() as u32).collect();
