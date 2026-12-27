@@ -490,9 +490,9 @@ pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
     crate::model::clear_unreachable_blocks(graph);
     // The flow space hands upstream a graph in SSI form.  Here a block below
     // may read what a folded block defines, and a link may not go past the
-    // definition then.  The folds keep the form, so one conversion is enough.
-    // It leaves an operand alone that no path defines; the graph is in SSI
-    // form once the arm that reads it is gone.
+    // definition then.  The folds keep the form.  The conversion leaves an
+    // operand alone that some path does not define, so it is tried again
+    // once a fold has removed a path.
     let mut ssi = is_ssi(graph);
     if !ssi && is_foldable(graph) {
         ssa_to_ssi(graph);
@@ -511,7 +511,10 @@ pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
         changed = true;
         crate::model::eliminate_empty_blocks(graph);
         crate::model::clear_unreachable_blocks(graph);
-        ssi = ssi || is_ssi(graph);
+        if !ssi {
+            ssa_to_ssi(graph);
+            ssi = is_ssi(graph);
+        }
     }
 }
 
@@ -999,6 +1002,29 @@ mod tests {
             dead,
             vec![],
         );
+        assert!(!is_ssi(&graph));
+        assert!(constant_fold_graph(&mut graph));
+        assert!(is_ssi(&graph));
+        assert_eq!(graph.block(ok).exits[0].target, drop_block);
+    }
+
+    /// `value` cannot be passed along the links while a dead arm reaches the
+    /// join without defining it.
+    #[test]
+    fn an_operand_is_threaded_once_the_arm_that_lacks_it_is_gone() {
+        let (mut graph, [ok, _], join, drop_block, _) = drop_flag_join();
+        let live = graph.startblock;
+        let value = push(&mut graph, live, effect());
+        push(&mut graph, drop_block, truth(&value));
+        let start = graph.create_block();
+        let dead = graph.create_block();
+        let is_ok = push(&mut graph, start, effect());
+        let flag = push(&mut graph, start, OpKind::ConstBool(true));
+        graph.set_branch(start, flag, live, vec![is_ok], dead, vec![]);
+        let cleared = push(&mut graph, dead, OpKind::ConstBool(false));
+        let other = push(&mut graph, dead, effect());
+        graph.set_goto(dead, join, vec![cleared, other]);
+        graph.startblock = start;
         assert!(!is_ssi(&graph));
         assert!(constant_fold_graph(&mut graph));
         assert!(is_ssi(&graph));
