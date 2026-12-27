@@ -4517,7 +4517,9 @@ fn declaration_order_instantiation_layout(
 /// `InstanceRepr._setup_repr` builds one field list per class from
 /// resolved attribute reprs; an unresolved list is not that field
 /// list (`heaptracker.py` `all_fielddescrs`).
-fn field_rows_are_unresolved_template(rows: &[crate::front::semantic::FieldRow]) -> bool {
+pub(crate) fn field_rows_are_unresolved_template(
+    rows: &[crate::front::semantic::FieldRow],
+) -> bool {
     rows.iter().any(|row| row.ty.contains("??"))
 }
 
