@@ -2752,7 +2752,7 @@ impl AssemblerEncode for Assembler {
                     self.current_graph_name.as_deref().unwrap_or("?"),
                     &describe_v_inst_from_var(base, &state.var_producers),
                 );
-                for fd in [field, mutate_field] {
+                for fd in [field, mutate_field.as_ref()] {
                     let descr_idx = self.emit_ready_descr(fielddescrof(
                         fd,
                         &crate::model::ValueType::Unknown,
@@ -8541,7 +8541,7 @@ fn arraydescrof(
 /// `jtransform.py rewrite_op_getarrayitem` / `rewrite_op_setarrayitem` /
 /// `rewrite_op_getarraysize` put `vinfo.array_descrs[arrayindex]` on the op.
 fn vable_array_descr_from_op(
-    array_descr: &Option<crate::model::VableArrayDescr>,
+    array_descr: &Option<Box<crate::model::VableArrayDescr>>,
     array_index: usize,
 ) -> crate::jitcode::BhDescr {
     array_descr
@@ -9032,7 +9032,7 @@ pub(crate) fn host_header_layout() -> crate::call::StructLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flowspace::model::{ConstValue, HostObject};
+    use crate::flowspace::model::{ConstValue, Constant, HostObject};
     use crate::regalloc;
     use crate::test_support::mir_json;
     use crate::test_support::rtyping::initialized_rtyper;
@@ -13157,11 +13157,11 @@ mod tests {
                     "listobject",
                     "ll_list_int_resize_hint_really",
                 ]),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![],
                 args_f: vec![],
@@ -13221,11 +13221,11 @@ mod tests {
             result: None,
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg],
                 args_f: vec![],
@@ -13292,11 +13292,11 @@ mod tests {
             result: None,
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg],
                 args_f: vec![],
@@ -13349,11 +13349,11 @@ mod tests {
             result: None,
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(funcptr),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg],
                 args_f: vec![],
@@ -13410,11 +13410,11 @@ mod tests {
                     "unicodeobject",
                     "w_str_compute_index_storage",
                 ]),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Ref,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg.clone()],
                 args_f: vec![],
@@ -13481,11 +13481,11 @@ mod tests {
             kind: OpKind::ConditionalCallValue {
                 value: value.clone(),
                 funcptr: CallTarget::function_path(["rstr", "ll_strhash"]),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Int],
                     Type::Int,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![arg.clone()],
                 args_r: vec![],
                 args_f: vec![],
@@ -13652,7 +13652,7 @@ mod tests {
     #[test]
     fn encode_regorconst_source_threads_short_argcode() {
         use crate::flatten::{RegOrConst, Register};
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let mut asm = Assembler::new();
         let mut state = empty_state();
@@ -15195,7 +15195,7 @@ mod tests {
             graph.startblock,
             OpKind::Call {
                 target: CallTarget::function_path(["jit_record_exact_value"]),
-                args: vec![LinkArg::from(value.clone()), LinkArg::Const(const_value)],
+                args: vec![LinkArg::from(value.clone()), LinkArg::from(const_value)],
                 result_ty: ValueType::Void,
             },
             false,
@@ -15221,7 +15221,7 @@ mod tests {
 
     #[test]
     fn assembles_record_exact_value_r_prebuilt_str_matches_emit_const_r() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::rstr::{
             STRPTR, const_str_cache_llstr, ll_strhash_value,
         };
@@ -15265,7 +15265,7 @@ mod tests {
 
     #[test]
     fn assembles_record_exact_value_r_null_ptr_to_null_ref() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{self, LowLevelType};
 
         let LowLevelType::Ptr(objectptr) = crate::translator::rtyper::rclass::OBJECTPTR.clone()
@@ -15298,7 +15298,7 @@ mod tests {
 
     #[test]
     fn assembles_record_exact_value_i_int_constant_unchanged() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let (asm, body) = assemble_record_exact_value(
@@ -15895,7 +15895,10 @@ mod tests {
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(base_var.clone()),
-                mutate_field: FieldDescriptor::new("mutate_code", Some("Function".to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some("Function".to_string()),
+                )),
             },
             false,
         );
@@ -15954,7 +15957,10 @@ mod tests {
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(base_var.clone()),
-                mutate_field: FieldDescriptor::new("mutate_code", Some("Function".to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some("Function".to_string()),
+                )),
             },
             false,
         );
@@ -16030,7 +16036,10 @@ mod tests {
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(base_var.clone()),
-                mutate_field: FieldDescriptor::new("mutate_code", Some(owner.to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some(owner.to_string()),
+                )),
             },
             false,
         );
@@ -16062,11 +16071,14 @@ mod tests {
         graph.push_op_var(
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
-                base: LinkArg::Const(Constant::with_concretetype(
+                base: LinkArg::from(Constant::with_concretetype(
                     ConstValue::LLPtr(Box::new(null)),
                     crate::translator::rtyper::rclass::OBJECTPTR.clone(),
                 )),
-                mutate_field: FieldDescriptor::new("mutate_code", Some("Function".to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some("Function".to_string()),
+                )),
             },
             false,
         );
@@ -17118,7 +17130,7 @@ mod tests {
     #[test]
     fn assemble_setfield_const_int_uses_c_form() {
         use crate::flatten::flatten_graph;
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::jtransform::{GraphTransformConfig, Transformer};
         use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
 
@@ -17134,7 +17146,7 @@ mod tests {
                 OpKind::FieldWrite {
                     base: base_var.clone(),
                     field: FieldDescriptor::new("x", Some("Point".into())),
-                    value: LinkArg::Const(Constant::new(ConstValue::Int(value))),
+                    value: LinkArg::from(ConstValue::Int(value)),
                     ty: ValueType::Unknown,
                 },
                 false,
@@ -17182,7 +17194,7 @@ mod tests {
     #[test]
     fn assemble_setfield_vable_const_int_uses_pool_form() {
         use crate::flatten::flatten_graph;
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::jtransform::{GraphTransformConfig, Transformer, VirtualizableFieldDescriptor};
         use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
 
@@ -17200,7 +17212,7 @@ mod tests {
                 OpKind::FieldWrite {
                     base: base_var.clone(),
                     field: FieldDescriptor::new("depth", Some("Frame".into())),
-                    value: LinkArg::Const(Constant::new(ConstValue::Int(value))),
+                    value: LinkArg::from(ConstValue::Int(value)),
                     ty: ValueType::Int,
                 },
                 false,
@@ -19029,7 +19041,7 @@ mod tests {
                 .iter()
                 .flat_map(|block| &block.operations)
                 .find_map(|op| match &op.kind {
-                    OpKind::VableArrayLen { array_descr, .. } => array_descr.clone(),
+                    OpKind::VableArrayLen { array_descr, .. } => array_descr.clone().map(|d| *d),
                     _ => None,
                 });
             (rewritten, descr)
@@ -19244,7 +19256,7 @@ mod tests {
     #[test]
     fn vable_array_write_of_a_constant_encodes_the_pool_slot() {
         use crate::flatten::flatten_graph;
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::front::mir::release_declared_vable_array_address;
         use crate::jtransform::{GraphTransformConfig, Transformer, VirtualizableFieldDescriptor};
         use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
@@ -19276,7 +19288,7 @@ mod tests {
             )
             .unwrap();
         assert!(release_declared_vable_array_address(&mut graph, &array));
-        let stored = LinkArg::Const(Constant::new(ConstValue::Int(0)));
+        let stored = LinkArg::from(ConstValue::Int(0));
         graph.push_op_var(
             graph.startblock,
             OpKind::ArrayWrite {
@@ -19873,7 +19885,7 @@ mod tests {
                 OpKind::InteriorFieldRead {
                     base: base.clone(),
                     index: index.clone(),
-                    field: FieldDescriptor::new("x", Some("Point".into())),
+                    field: Box::new(FieldDescriptor::new("x", Some("Point".into()))),
                     item_ty: ValueType::Int,
                     array_type_id: Some("Vec<Point>".into()),
                     array: Some(test_point_array()),
@@ -19934,7 +19946,7 @@ mod tests {
             OpKind::InteriorFieldWrite {
                 base: base.clone(),
                 index: index.clone(),
-                field: FieldDescriptor::new("p", Some("Point".into())),
+                field: Box::new(FieldDescriptor::new("p", Some("Point".into()))),
                 value: crate::model::LinkArg::Value(value.clone()),
                 item_ty: ValueType::Ref(None),
                 array_type_id: Some("Vec<Point>".into()),
@@ -19994,7 +20006,7 @@ mod tests {
                 OpKind::InteriorFieldRead {
                     base: base.clone(),
                     index: index.clone(),
-                    field: FieldDescriptor::new("x", Some("Missing".into())),
+                    field: Box::new(FieldDescriptor::new("x", Some("Missing".into()))),
                     item_ty: ValueType::Int,
                     array_type_id: Some("Vec<Missing>".into()),
                     array: Some(test_missing_array()),

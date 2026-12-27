@@ -7013,7 +7013,10 @@ mod opname_spine_prejit_tests {
             lowered.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(a.clone()),
-                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_version",
+                    Some("test::OwnerA".into()),
+                )),
             },
             false,
         );
@@ -7054,7 +7057,10 @@ mod opname_spine_prejit_tests {
             lowered.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(a),
-                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_version",
+                    Some("test::OwnerA".into()),
+                )),
             },
             false,
         );
@@ -7094,7 +7100,10 @@ mod opname_spine_prejit_tests {
             lowered.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(a.clone()),
-                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_version",
+                    Some("test::OwnerA".into()),
+                )),
             },
             false,
         );
@@ -7134,7 +7143,10 @@ mod opname_spine_prejit_tests {
             lowered.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(a.clone()),
-                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_version",
+                    Some("test::OwnerA".into()),
+                )),
             },
             false,
         );
@@ -7176,7 +7188,10 @@ mod opname_spine_prejit_tests {
             lowered.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(a.clone()),
-                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_version",
+                    Some("test::OwnerA".into()),
+                )),
             },
             false,
         );
