@@ -5752,7 +5752,7 @@ fn trace_bridge_via_interpret(
     match portal {
         NovablePortal::GenEntry => {}
         NovablePortal::ListExtend => {
-            return walk_int_red_bridge(
+            return walk_reds_bridge(
                 pyre_jit_trace::extend_state::ExtendJitState {
                     strategy_type: 0,
                     greenkey: PY_NULL,
@@ -5762,7 +5762,7 @@ fn trace_bridge_via_interpret(
             );
         }
         NovablePortal::Filter => {
-            return walk_int_red_bridge(
+            return walk_reds_bridge(
                 pyre_jit_trace::filter_state::FilterJitState {
                     reverse: 0,
                     callable_greenkey: PY_NULL,
@@ -5773,14 +5773,14 @@ fn trace_bridge_via_interpret(
             );
         }
         NovablePortal::UnpackInto => {
-            return walk_int_red_bridge(
+            return walk_reds_bridge(
                 pyre_jit_trace::unpack_into_state::UnpackIntoJitState { pycode: PY_NULL },
                 green_key,
                 &mainjitcode,
             );
         }
         NovablePortal::UpdateSet => {
-            return walk_int_red_bridge(
+            return walk_reds_bridge(
                 pyre_jit_trace::update_set_state::UpdateSetJitState {
                     tp: PY_NULL,
                     strategy: 0,
@@ -5790,7 +5790,7 @@ fn trace_bridge_via_interpret(
             );
         }
         NovablePortal::UnpackIterable => {
-            return walk_int_red_bridge(
+            return walk_reds_bridge(
                 pyre_jit_trace::unpack_state::UnpackJitState { greenkey: PY_NULL },
                 green_key,
                 &mainjitcode,
@@ -5884,11 +5884,12 @@ fn trace_bridge_via_interpret(
     )
 }
 
-/// The walk of a portal whose reds are all Ints (shadow-stack slots and
-/// counters): `_do_extend_jitdriver`, `filter_jitdriver`, `unpack_into`,
+/// The walk of a portal whose merge-point reds are typed from the
+/// `jit_merge_point` banks (`jtransform.py` `sort_vars`: ints, refs,
+/// floats): `_do_extend_jitdriver`, `filter_jitdriver`, `unpack_into`,
 /// `update_set_driver`.
 /// The framestack is already rebuilt from the guard's resume data.
-fn walk_int_red_bridge<S>(
+fn walk_reds_bridge<S>(
     state: S,
     green_key: u64,
     mainjitcode: &majit_metainterp::JitCode,
@@ -5907,11 +5908,14 @@ where
     // `consume_boxes` fills resume-PC liveness; the merge-point reds that
     // are live there seed the sym, and `opimpl_jit_merge_point` rewrites
     // all of them when the walk reaches the header.
+    // `portal_red_jump_args` returns ops in bank order (red_i, red_r, red_f).
     if let Some(reds) = portal_red_jump_args(mainjitcode, portal_pc) {
-        let redboxes: Vec<_> = reds
-            .into_iter()
-            .map(|op| (op, majit_ir::Type::Int))
-            .collect();
+        let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
+        let mut types = Vec::with_capacity(reds.len());
+        types.extend(std::iter::repeat(majit_ir::Type::Int).take(banks.red_i.len()));
+        types.extend(std::iter::repeat(majit_ir::Type::Ref).take(banks.red_r.len()));
+        types.extend(std::iter::repeat(majit_ir::Type::Float).take(banks.red_f.len()));
+        let redboxes: Vec<_> = reds.into_iter().zip(types).collect();
         sym.set_redboxes(&redboxes);
     }
     {

@@ -9,8 +9,7 @@
 //! meta-tracer, via [`UpdateSetJitState`]'s [`JitState`] implementation.
 //!
 //! * [`UpdateSetSym`] — the extracted `reds='auto'` of the split portal:
-//!   `root_base`, `item_slot`, `wrap_hash_error`, and
-//!   `RootScope.save_point`. The source pins `[w_iter, w_set, w_item, tp]`.
+//!   `w_iter`, `w_set`, `w_item`, and `wrap_hash_error`.
 //!   `split_portal` copies the loop to `update_set_portal_portal`.
 //! * [`UpdateSetJitState`] — `Meta = PyreMeta`, `Sym = UpdateSetSym`,
 //!   `Env = PyreEnv`.
@@ -19,9 +18,12 @@
 //! (`&'static SetStrategyRef`). `tp` is a Ref (`iterator_greenkey`).
 //! Upstream's greens are `['tp', 'strategy']`.
 
-use majit_ir::{GreenKey, GreenType, OpRef, Type, Value};
-use majit_metainterp::{JitCodeSym, JitDriverStaticData, JitState};
+use std::sync::LazyLock;
 
+use majit_ir::{GcRef, GreenKey, GreenType, OpRef, Type, Value};
+use majit_metainterp::{JitArgKind, JitCodeSym, JitDriverStaticData, JitState};
+
+use crate::jitcode_runtime::CompiledJitDriver;
 use crate::state::{PyreEnv, PyreMeta};
 use pyre_object::{PY_NULL, PyObjectRef};
 
@@ -32,27 +34,53 @@ pub const UPDATE_SET_PORTAL_KEY: &str = "objspace::std::setobject::update_set_po
 /// after `sortkey_jmp` (`jitdriver_sd.index`).
 pub const UPDATE_SET_JD_INDEX: usize = 8;
 
-/// jd8 symbolic state carried across the `update_set_driver` back-edge.
+/// The driver's static data record, resolved once
+/// (`split_graph_and_record_jitdriver` / `jitdriver_sd`).
+pub fn update_set_driver() -> &'static CompiledJitDriver {
+    static DRIVER: LazyLock<&'static CompiledJitDriver> = LazyLock::new(|| {
+        let driver = crate::jitcode_runtime::compiled_jit_driver_for_key(UPDATE_SET_PORTAL_KEY)
+            .unwrap_or_else(|| panic!("missing compiled JIT driver `{UPDATE_SET_PORTAL_KEY}`"));
+        assert_eq!(
+            driver.red_marker_positions.as_ref().map(Vec::len),
+            Some(4),
+            "update_set red_marker_positions length"
+        );
+        driver
+    });
+    *DRIVER
+}
+
+/// Marker extras after the greens:
+/// `update_set_driver.jit_merge_point(strategy, tp, w_iter, w_set, w_item, wrap_hash_error)`.
+///
+/// The marker's explicit red operands are this port's declaration of which
+/// live variable is which. `jtransform.py` `autodetect_jit_markers_redvars`
+/// rewrites them; `warmspot.py` `make_args_specification` consumes that
+/// list. Seeders permute this declaration through `red_marker_positions`.
+pub const UPDATE_SET_MARKER_REDS: [(&'static str, Type); 4] = [
+    ("w_iter", Type::Ref),
+    ("w_set", Type::Ref),
+    ("w_item", Type::Ref),
+    ("wrap_hash_error", Type::Int),
+];
+
+/// jd8 symbolic state at the `update_set_driver` merge point.
 ///
 /// `setobject.py` `reds='auto'` names the Python objects `w_set` and
-/// `w_iter` and the live `w_item`. The extracted Rust portal cannot keep
-/// those objects as traced locals, so they live on the shadow stack and
-/// `reds='auto'` names `root_base`, `item_slot`, `wrap_hash_error`, and
-/// `RootScope.save_point`. JUMP / enter must match the extracted banks.
+/// `w_iter` and the live `w_item`, plus `wrap_hash_error`.
 pub struct UpdateSetSym {
     /// `setobject.py` `jit_merge_point(tp=tp)` green.
     pub tp: PyObjectRef,
     /// `setobject.py` `jit_merge_point(strategy=w_set.strategy)` green.
     pub strategy: i64,
-    /// Shadow-stack slot of the pinned iterator.
-    pub root_base: OpRef,
-    /// Shadow-stack slot of the pinned item (`root_base + 2`).
-    pub item_slot: OpRef,
+    /// Iterator drained by the portal (`w_iter`).
+    pub w_iter: OpRef,
+    /// Set being updated (`w_set`).
+    pub w_set: OpRef,
+    /// Live item to add (`w_item`).
+    pub w_item: OpRef,
     /// `wrap_hash_error` as 0/1 (`_update_from_iterable`).
     pub wrap_hash_error: OpRef,
-    /// `RootScope.save_point`. Equal to `root_base` in this portal
-    /// (`push_roots` then `pin_roots` with nothing in between).
-    pub save_point: OpRef,
 }
 
 impl JitCodeSym for UpdateSetSym {
@@ -65,23 +93,29 @@ impl JitCodeSym for UpdateSetSym {
             .expect("jd8 portal jitcode must be registered");
         crate::jitcode_runtime::decoded_ops(&canonical.code)
             .find(|op| op.opname == "jit_merge_point")
-            .expect("jd8 drain body must contain a jit_merge_point")
+            .expect("jd8 portal body must contain a jit_merge_point")
             .pc
     }
 
     fn set_redboxes(&mut self, redboxes: &[(OpRef, Type)]) {
-        // pyjitpl.py opimpl_jit_merge_point → reached_loop_header redboxes
-        if let Some(&(op, _)) = redboxes.first() {
-            self.save_point = op;
-        }
-        if let Some(&(op, _)) = redboxes.get(1) {
-            self.root_base = op;
-        }
-        if let Some(&(op, _)) = redboxes.get(2) {
-            self.item_slot = op;
-        }
-        if let Some(&(op, _)) = redboxes.get(3) {
-            self.wrap_hash_error = op;
+        // pyjitpl.py `opimpl_jit_merge_point` → `reached_loop_header(greenboxes, redboxes)`:
+        // the boxes held by the merge point's red registers, in rewritten
+        // list order (`handle_jit_marker__jit_merge_point` / `make_three_lists`).
+        let recorded = update_set_recorded_reds();
+        assert_eq!(
+            redboxes.len(),
+            recorded.len(),
+            "update_set merge-point red count, got {redboxes:?}"
+        );
+        for ((name, ty), (op, got_ty)) in recorded.iter().zip(redboxes) {
+            assert_eq!(*got_ty, *ty, "update_set red `{name}`");
+            match *name {
+                "w_iter" => self.w_iter = *op,
+                "w_set" => self.w_set = *op,
+                "w_item" => self.w_item = *op,
+                "wrap_hash_error" => self.wrap_hash_error = *op,
+                other => panic!("unknown update_set marker red `{other}`"),
+            }
         }
     }
 }
@@ -93,30 +127,6 @@ pub struct UpdateSetJitState {
     pub tp: PyObjectRef,
     /// The merge-point Int green pinned for this driver activation.
     pub strategy: i64,
-}
-
-/// Shadow-stack slot of the iterator pinned by `update_set_portal`.
-///
-/// The portal pins `[w_iter, w_set, w_item, tp]`. Call this only while
-/// those four pins are still the top of the stack. The merge-point hook
-/// prefers the portal's live `root_base` local over this reconstruction.
-pub fn jd8_root_base() -> i64 {
-    pyre_object::gc_roots::shadow_stack_len().saturating_sub(4) as i64
-}
-
-/// Loop-carried reds in merge-point bank order (four Ints).
-///
-/// `jtransform.py` `sort_vars` keeps declaration order when every red is
-/// the int bank. The portal declares `_roots` / `root_base` / `item_slot`
-/// / `wrap_hash_error`, so the extracted registers are save_point,
-/// root_base, item_slot, wrap_hash_error.
-pub fn jd8_live_values_at(root_base: i64, wrap_hash_error: i64) -> Vec<Value> {
-    vec![
-        Value::Int(root_base),
-        Value::Int(root_base),
-        Value::Int(root_base + 2),
-        Value::Int(wrap_hash_error),
-    ]
 }
 
 /// Declared greens `(strategy, tp)` — Int then Ref.
@@ -135,38 +145,138 @@ pub fn update_set_green_hash(strategy: i64, tp: PyObjectRef) -> u64 {
     majit_metainterp::green_key_hash_typed(&[strategy, tp as i64], &UPDATE_SET_GREEN_TYPES)
 }
 
-/// `warmstate.py JitCell.get_jitcell`: resolve the cell once for the door.
+fn update_set_recorded_reds() -> Vec<(&'static str, Type)> {
+    crate::jitcode_runtime::compiled_reds(UPDATE_SET_PORTAL_KEY, &UPDATE_SET_MARKER_REDS)
+}
+
+fn update_set_marker_boxes(sym: &UpdateSetSym) -> [(OpRef, Type); 4] {
+    [
+        (sym.w_iter, UPDATE_SET_MARKER_REDS[0].1),
+        (sym.w_set, UPDATE_SET_MARKER_REDS[1].1),
+        (sym.w_item, UPDATE_SET_MARKER_REDS[2].1),
+        (sym.wrap_hash_error, UPDATE_SET_MARKER_REDS[3].1),
+    ]
+}
+
+fn update_set_sym_from_recorded() -> UpdateSetSym {
+    let mut w_iter = None;
+    let mut w_set = None;
+    let mut w_item = None;
+    let mut wrap_hash_error = None;
+    for (slot, (name, ty)) in update_set_recorded_reds().into_iter().enumerate() {
+        let op = OpRef::input_arg_typed(slot as u32, ty);
+        match name {
+            "w_iter" => w_iter = Some(op),
+            "w_set" => w_set = Some(op),
+            "w_item" => w_item = Some(op),
+            "wrap_hash_error" => wrap_hash_error = Some(op),
+            other => panic!("unknown update_set marker red `{other}`"),
+        }
+    }
+    UpdateSetSym {
+        tp: PY_NULL,
+        strategy: 0,
+        w_iter: w_iter.expect("update_set marker red `w_iter`"),
+        w_set: w_set.expect("update_set marker red `w_set`"),
+        w_item: w_item.expect("update_set marker red `w_item`"),
+        wrap_hash_error: wrap_hash_error.expect("update_set marker red `wrap_hash_error`"),
+    }
+}
+
+/// Reds in rewritten merge-point order, from marker extras.
+pub fn update_set_live_values(
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+) -> Vec<Value> {
+    crate::jitcode_runtime::permute_marker_reds_on(
+        update_set_driver(),
+        &[
+            Value::Ref(GcRef(w_iter as usize)),
+            Value::Ref(GcRef(w_set as usize)),
+            Value::Ref(GcRef(w_item as usize)),
+            Value::Int(wrap_hash_error),
+        ],
+    )
+}
+
+/// Trace `red_args` in rewritten slot order.
+pub fn update_set_trace_red_args(
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+) -> Vec<(JitArgKind, OpRef, i64)> {
+    let live = update_set_live_values(w_iter, w_set, w_item, wrap_hash_error);
+    update_set_recorded_reds()
+        .into_iter()
+        .enumerate()
+        .map(|(slot, (_, ty))| {
+            (
+                JitArgKind::from_type(ty).expect("update_set red is I/R/F"),
+                OpRef::input_arg_typed(slot as u32, ty),
+                crate::jitcode_runtime::red_value_word(&live[slot]),
+            )
+        })
+        .collect()
+}
+
+/// Retry `red_args` after `set_redboxes`: loop-carried OpRefs in recorded
+/// order, concrete words from `live`.
+pub fn update_set_trace_red_args_from_sym(
+    sym: &UpdateSetSym,
+    live: &[Value],
+) -> Vec<(JitArgKind, OpRef, i64)> {
+    crate::jitcode_runtime::permute_marker_reds_on(
+        update_set_driver(),
+        &update_set_marker_boxes(sym),
+    )
+    .into_iter()
+    .zip(live)
+    .map(|((op, ty), value)| {
+        (
+            JitArgKind::from_type(ty).expect("update_set red is I/R/F"),
+            op,
+            crate::jitcode_runtime::red_value_word(value),
+        )
+    })
+    .collect()
+}
+
+/// CRN I/R banks → marker extras `(w_iter, w_set, w_item, wrap_hash_error)`.
 ///
-/// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
-/// this builds no [`GreenKey`]. The caller hashes first and passes the greens
-/// re-read from their pin, because hashing a ref can collect
-/// (`incminimark.py _find_shadow`).
-#[inline]
-pub fn update_set_resolve_jit_cell(
-    warm: &majit_metainterp::warmstate::WarmEnterState,
-    hash: u64,
-    strategy: i64,
-    tp: PyObjectRef,
-) -> majit_metainterp::warmstate::ResolvedJitCell {
-    let greenargs = [strategy, tp as i64];
-    warm.resolve_jit_cell(hash, &greenargs, &UPDATE_SET_GREEN_TYPES)
+/// `jitexc.py` `ContinueRunningNormally` carries kind banks;
+/// `warmspot.py` `handle_jitexception` walks the rewritten marker list.
+pub fn update_set_portal_args(
+    ints: &[i64],
+    refs: &[i64],
+) -> (PyObjectRef, PyObjectRef, PyObjectRef, i64) {
+    let driver = update_set_driver();
+    let live = crate::jitcode_runtime::compiled_red_values_from_kind_banks_on(driver, ints, refs);
+    let marker = crate::jitcode_runtime::marker_reds_from_recorded_on(driver, &live);
+    let ref_at = |idx: usize| match marker.get(idx) {
+        Some(Some(Value::Ref(GcRef(ptr)))) => *ptr as PyObjectRef,
+        other => panic!("update_set marker red {idx}, got {other:?}"),
+    };
+    let wrap_hash_error = match marker.get(3) {
+        Some(Some(Value::Int(v))) => *v,
+        Some(None) | None => 0,
+        other => panic!("update_set marker red 3, got {other:?}"),
+    };
+    (ref_at(0), ref_at(1), ref_at(2), wrap_hash_error)
 }
 
 impl UpdateSetJitState {
     /// jd8 (`update_set_driver`) portal descriptor.
     /// Declared greens `(strategy, tp)`, `reds='auto'`.
     /// Upstream `greens=['tp', 'strategy']`; `strategy` is an Int here.
-    /// The extracted body names `root_base`, `item_slot`,
-    /// `wrap_hash_error`, and `RootScope.save_point`.
+    /// The extracted body names `w_iter`, `w_set`, `w_item`, and
+    /// `wrap_hash_error`.
     pub fn update_set_driver_descriptor() -> JitDriverStaticData {
         let mut sd = JitDriverStaticData::new(
             vec![("strategy", Type::Int), ("tp", Type::Ref)],
-            vec![
-                ("save_point", Type::Int),
-                ("root_base", Type::Int),
-                ("item_slot", Type::Int),
-                ("wrap_hash_error", Type::Int),
-            ],
+            update_set_recorded_reds(),
         );
         // setobject.py update_set_driver = jit.JitDriver(name='update_set', ...)
         sd.name = "update_set".into();
@@ -207,14 +317,7 @@ impl JitState for UpdateSetJitState {
 
     fn create_sym(meta: &Self::Meta, header_pc: usize) -> Self::Sym {
         let _ = (meta, header_pc);
-        UpdateSetSym {
-            tp: PY_NULL,
-            strategy: 0,
-            save_point: OpRef::input_arg_typed(0, Type::Int),
-            root_base: OpRef::input_arg_typed(1, Type::Int),
-            item_slot: OpRef::input_arg_typed(2, Type::Int),
-            wrap_hash_error: OpRef::input_arg_typed(3, Type::Int),
-        }
+        update_set_sym_from_recorded()
     }
 
     fn is_compatible(&self, meta: &Self::Meta) -> bool {
@@ -227,12 +330,13 @@ impl JitState for UpdateSetJitState {
     }
 
     fn collect_jump_args(sym: &Self::Sym) -> Vec<OpRef> {
-        vec![
-            sym.save_point,
-            sym.root_base,
-            sym.item_slot,
-            sym.wrap_hash_error,
-        ]
+        crate::jitcode_runtime::permute_marker_reds_on(
+            update_set_driver(),
+            &update_set_marker_boxes(sym),
+        )
+        .into_iter()
+        .map(|(op, _)| op)
+        .collect()
     }
 
     fn validate_close(sym: &Self::Sym, meta: &Self::Meta) -> bool {
@@ -266,19 +370,34 @@ mod tests {
         assert_eq!(banks.green_f.len(), 0);
         assert_eq!(
             banks.red_i.len(),
-            4,
-            "extracted portal carries root_base, item_slot, wrap_hash_error, and save_point as red Ints"
+            1,
+            "extracted portal carries wrap_hash_error as a red Int"
         );
         assert_eq!(
             banks.red_r.len(),
-            0,
-            "RootScope.save_point lives in the int bank"
+            3,
+            "extracted portal carries w_iter, w_set, w_item as red Refs"
         );
         assert_eq!(banks.red_f.len(), 0);
 
         crate::jitcode_runtime::install_global_build_descr_pool();
         let jitcode = JitCode::from_canonical((*canonical).clone());
         assert!(jitcode.exec.descrs.is_empty());
+
+        let dump = canonical.dump();
+        for needle in [
+            "shadow_stack_get",
+            "shadow_stack_set",
+            "shadow_stack_len",
+            "push_roots",
+            "pin_roots",
+            "pin_root",
+        ] {
+            assert!(
+                !dump.contains(needle),
+                "jd8 portal jitcode dump still names {needle}:\n{dump}"
+            );
+        }
 
         let inline = crate::jitcode_runtime::decoded_ops(&canonical.code)
             .find(|op| op.opname.starts_with("inline_call_"))

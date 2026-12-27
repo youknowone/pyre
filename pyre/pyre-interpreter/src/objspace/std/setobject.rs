@@ -163,7 +163,7 @@ impl UpdateSetJitDriver {
     /// `update_set_driver.jit_merge_point(strategy=..., tp=...)`.
     /// Upstream's greens are `['tp', 'strategy']`; `strategy` is an Int
     /// here, and `decode_hp_hint_args` wants ints first.
-    /// `wrap_hash_error` and `root_base` are extracted Int reds
+    /// Marker reds are `w_iter`, `w_set`, `w_item`, `wrap_hash_error`
     /// (`reds='auto'`).
     #[inline]
     fn jit_merge_point(
@@ -174,17 +174,8 @@ impl UpdateSetJitDriver {
         w_set: PyObjectRef,
         w_item: PyObjectRef,
         wrap_hash_error: i64,
-        root_base: i64,
-    ) -> Option<Result<i64, crate::PyError>> {
-        crate::call::update_set_merge_point(
-            strategy,
-            tp,
-            w_iter,
-            w_set,
-            w_item,
-            wrap_hash_error,
-            root_base,
-        )
+    ) -> Option<Box<crate::call::UpdateSetJitExit>> {
+        crate::call::update_set_merge_point(strategy, tp, w_iter, w_set, w_item, wrap_hash_error)
     }
 }
 
@@ -207,27 +198,20 @@ pub unsafe fn w_set_strategy_addr(w_set: PyObjectRef) -> i64 {
     }
 }
 
-/// Store the next item into the portal's item slot (`root_base+2`).
-///
-/// The read has to happen here rather than in the drain's `Ok` arm.
-/// `try_fuse_drain_match` recognises that arm only when the `Result`
-/// payload feeds the arm's single call directly.
-fn update_set_store_item(slot: usize, w_item: PyObjectRef) {
-    pyre_object::gc_roots::shadow_stack_set(slot, w_item);
-}
-
 /// `W_BaseSetObject.add` with the `_update_from_iterable` error mapping.
 /// `w_set_add_checked` can collect and move the item, so both the add and
 /// `map_set_add_status` read from the live shadow-stack slots.
 fn update_set_add_item(
-    set_slot: usize,
-    item_slot: usize,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
     wrap_hash_error: i64,
 ) -> Result<(), crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[w_set, w_item]);
     let status = unsafe {
         pyre_object::setobject::w_set_add_checked(
-            pyre_object::gc_roots::shadow_stack_get(set_slot),
-            pyre_object::gc_roots::shadow_stack_get(item_slot),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         )
     };
     if status == pyre_object::setobject::SET_ADD_OK {
@@ -235,7 +219,7 @@ fn update_set_add_item(
     } else {
         Err(if wrap_hash_error != 0 {
             crate::baseobjspace::map_set_add_status(
-                pyre_object::gc_roots::shadow_stack_get(item_slot),
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
                 status,
             )
         } else {
@@ -285,7 +269,7 @@ pub(crate) fn _update_from_iterable(
             return Err(e);
         }
     };
-    update_set_portal(
+    crate::call::update_set_portal_runner(
         pyre_object::gc_roots::shadow_stack_get(tp_slot),
         pyre_object::gc_roots::shadow_stack_get(iter_slot),
         pyre_object::gc_roots::shadow_stack_get(set_slot),
@@ -297,8 +281,8 @@ pub(crate) fn _update_from_iterable(
 
 /// Split-portal body of `_update_from_iterable`: the loop that starts
 /// at `jit_merge_point` with the item already live. Pin order
-/// `[w_iter, w_set, w_item, tp]`; the item stays in slot `root_base+2`
-/// so the extracted reds are all Int.
+/// `[w_iter, w_set, w_item, tp]`; marker reds are those objects plus
+/// `wrap_hash_error`.
 ///
 /// `strategy` is re-read each iteration (`w_set.strategy`): Empty switches
 /// to Integer on the first add and the next merge-point is a new green.
@@ -310,38 +294,50 @@ pub fn update_set_portal(
     wrap_hash_error: i64,
 ) -> Result<i64, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::pin_roots(&[w_iter, w_set, w_item, tp]) as i64;
-    let item_slot = root_base + 2;
-    // Redeclare after `item_slot` so autoreds are save_point, root_base, item_slot, wrap_hash_error.
-    let wrap_hash_error = wrap_hash_error;
+    let base = pyre_object::gc_roots::pin_roots(&[w_iter, w_set, w_item, tp]);
+    let mut wrap_hash_error = wrap_hash_error;
     loop {
-        let strategy = unsafe {
-            w_set_strategy_addr(pyre_object::gc_roots::shadow_stack_get(
-                (root_base + 1) as usize,
-            ))
-        };
-        if let Some(result) = update_set_driver.jit_merge_point(
+        let strategy =
+            unsafe { w_set_strategy_addr(pyre_object::gc_roots::shadow_stack_get(base + 1)) };
+        if let Some(exit) = update_set_driver.jit_merge_point(
             strategy,
-            pyre_object::gc_roots::shadow_stack_get((root_base + 3) as usize),
-            pyre_object::gc_roots::shadow_stack_get(root_base as usize),
-            pyre_object::gc_roots::shadow_stack_get((root_base + 1) as usize),
-            pyre_object::gc_roots::shadow_stack_get(item_slot as usize),
+            pyre_object::gc_roots::shadow_stack_get(base + 3),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
             wrap_hash_error,
-            root_base,
         ) {
-            return result;
+            match *exit {
+                crate::call::UpdateSetJitExit::Done(result) => return result,
+                crate::call::UpdateSetJitExit::ContinueRunningNormally {
+                    tp,
+                    w_iter,
+                    w_set,
+                    w_item,
+                    wrap_hash_error: next_wrap,
+                } => {
+                    // The portal starts at the merge point (`split_before_jit_merge_point`):
+                    // continuing the loop with the new values is `portal_ptr(*args)`
+                    // after `warmspot.py handle_jitexception` unwound this activation.
+                    pyre_object::gc_roots::shadow_stack_set(base, w_iter);
+                    pyre_object::gc_roots::shadow_stack_set(base + 1, w_set);
+                    pyre_object::gc_roots::shadow_stack_set(base + 2, w_item);
+                    pyre_object::gc_roots::shadow_stack_set(base + 3, tp);
+                    wrap_hash_error = next_wrap;
+                    continue;
+                }
+            }
         }
         update_set_add_item(
-            (root_base + 1) as usize,
-            item_slot as usize,
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
             wrap_hash_error,
         )?;
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(root_base as usize))
-        {
-            Ok(w_item) => update_set_store_item(item_slot as usize, w_item),
+        match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(base)) {
+            Ok(w_item) => pyre_object::gc_roots::shadow_stack_set(base + 2, w_item),
             Err(e) => {
                 let (stop, e) = e.matches_stop_iteration_keep();
                 if stop {
