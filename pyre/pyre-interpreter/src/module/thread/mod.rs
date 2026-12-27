@@ -862,15 +862,22 @@ pub(crate) fn after_fork_child() {
         }
         contexts.retain(|thread_ident, _| *thread_ident == ident);
         if let Some(&ec) = contexts.get(&ident) {
-            for &wref in unsafe { (*(ec as *const crate::PyExecutionContext)).thread_local_refs() }
-            {
-                let local = unsafe {
-                    pyre_object::weakref::w_weakref_deref(
-                        wref as *const pyre_object::weakref::Weakref,
-                    )
-                };
-                if let Some(local) = W_Local::from_obj(local) {
-                    local.after_fork_reinit();
+            let tlobjs = unsafe { (*(ec as *const crate::PyExecutionContext)).thread_local_objs() };
+            if !tlobjs.is_null() {
+                unsafe {
+                    let n = pyre_object::rlist::ll_length(pyre_object::rshrinklist::items(tlobjs));
+                    for i in 0..n {
+                        let wref = pyre_object::rlist::ll_getitem_fast(
+                            pyre_object::rshrinklist::items(tlobjs),
+                            i,
+                        );
+                        let local = pyre_object::weakref::w_weakref_deref(
+                            wref as *const pyre_object::weakref::Weakref,
+                        );
+                        if let Some(local) = W_Local::from_obj(local) {
+                            local.after_fork_reinit();
+                        }
+                    }
                 }
             }
         }
@@ -1664,7 +1671,7 @@ mod local_class {
             // still reachable through `self.dicts`, and a moving collection
             // would relocate it there while this frame's copy kept the pre-move
             // address for `current_dict` to cache and return.
-            register_local_in_current_ec(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+            register_local_in_current_ec(pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
             let w_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
             drop(roots);
             Ok(w_dict)
@@ -1851,7 +1858,7 @@ mod local_class {
             pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
             let obj_slot = pyre_object::gc_roots::shadow_stack_len();
             let obj = pyre_object::gc_roots::pin_root(obj);
-            register_local_in_current_ec(obj);
+            register_local_in_current_ec(obj)?;
             let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             drop(roots);
             Ok(obj)
@@ -1966,23 +1973,58 @@ pub(crate) fn is_local(obj: PyObjectRef) -> bool {
     W_Local::from_obj(obj).is_some()
 }
 
-/// `os_local.py:Local._register_in_ec`.
-fn register_local_in_current_ec(local: PyObjectRef) {
+/// `os_local.py Local._register_in_ec`.
+#[majit_macros::dont_look_inside]
+fn register_local_in_current_ec(local: PyObjectRef) -> Result<(), crate::PyError> {
     let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
     if ec.is_null() {
-        return;
+        return Ok(());
     }
-    let root = pyre_object::gc_roots::push_roots();
-    let local = pyre_object::gc_roots::pin_root(local);
-    let wref = unsafe { pyre_object::weakref::w_weakref_new(local) as PyObjectRef };
-    unsafe { (*ec).push_thread_local_ref(wref) };
-    drop(root);
+    let roots = pyre_object::gc_roots::push_roots();
+    let local_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(local);
+    unsafe {
+        if (*ec).thread_local_objs().is_null() {
+            let objs = pyre_object::rshrinklist::new();
+            if objs.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            (*ec).set_thread_local_objs(objs);
+        }
+        let wref = pyre_object::weakref::w_weakref_new(pyre_object::gc_roots::shadow_stack_get(
+            local_slot,
+        )) as PyObjectRef;
+        if wref.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        if !pyre_object::rshrinklist::append((*ec).thread_local_objs(), wref) {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+    }
+    drop(roots);
+    Ok(())
 }
 
-/// `os_local.py:thread_is_stopping`.
+/// `os_local.py thread_is_stopping`.
 fn thread_is_stopping(ec: &mut crate::PyExecutionContext) {
     let ident = current_ident();
-    for wref in ec.take_thread_local_refs() {
+    let tlobjs = ec.thread_local_objs();
+    if tlobjs.is_null() {
+        return;
+    }
+    ec.set_thread_local_objs(std::ptr::null_mut());
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[tlobjs as PyObjectRef]);
+    let n = unsafe {
+        pyre_object::rlist::ll_length(pyre_object::rshrinklist::items(
+            roots.get(slot) as *mut pyre_object::rshrinklist::WRefShrinkList
+        ))
+    };
+    for i in 0..n {
+        let wref = unsafe {
+            let tlobjs = roots.get(slot) as *mut pyre_object::rshrinklist::WRefShrinkList;
+            pyre_object::rlist::ll_getitem_fast(pyre_object::rshrinklist::items(tlobjs), i)
+        };
         let local = unsafe {
             pyre_object::weakref::w_weakref_deref(wref as *const pyre_object::weakref::Weakref)
         };
