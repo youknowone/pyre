@@ -17629,6 +17629,111 @@ fn foreign_opaque_associated_constructor_is_harvested() {
     );
 }
 
+fn i64_scalar() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+}
+
+fn foreign_free_function_fixture(
+    path: &[&str],
+    generics: Option<serde_json::Value>,
+    body: serde_json::Value,
+) -> Llbc {
+    let i64_ty = i64_scalar();
+    let mut fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(path),
+        "signature": mir_json::signature(serde_json::json!([i64_ty.clone()]), &i64_ty),
+        "body": body,
+    });
+    if let Some(generics) = generics {
+        fun.as_object_mut()
+            .expect("fun decl object")
+            .insert("generics".to_string(), generics);
+    }
+    let file = mir_json::krate("fixture", serde_json::json!({"fun_decls": [fun]}));
+    Llbc::from_slice(file.to_string().as_bytes())
+        .expect("foreign free function fixture Llbc parses")
+}
+
+fn opaque_free_fn_body() -> serde_json::Value {
+    serde_json::json!("Opaque")
+}
+
+fn unstructured_identity_i64_body() -> serde_json::Value {
+    let ty = i64_scalar();
+    let span = span();
+    mir_json::unstructured(
+        &span,
+        1,
+        serde_json::json!([local(0, None, &ty), local(1, Some("x"), &ty)]),
+        serde_json::json!([mir_json::block(&span, serde_json::json!([]), "Return")]),
+    )
+}
+
+/// Foreign bodyless non-generic free function: `extfunc.py`
+/// `register_external` / `rffi.py` `llexternal` of one symbol.
+#[test]
+fn foreign_opaque_free_function_is_harvested() {
+    let llbc =
+        foreign_free_function_fixture(&["othercrate", "m", "f"], None, opaque_free_fn_body());
+    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    assert_eq!(
+        harvested.len(),
+        1,
+        "one row for othercrate::m::f: {harvested:?}"
+    );
+    let (segments, _, result_ty, _) = &harvested[0];
+    assert_eq!(
+        segments,
+        &["othercrate".to_string(), "m".to_string(), "f".to_string()]
+    );
+    assert_eq!(result_ty, &crate::model::ValueType::Int);
+}
+
+#[test]
+fn foreign_opaque_generic_free_function_is_not_harvested() {
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T", "variance": "Covariant"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let llbc = foreign_free_function_fixture(
+        &["othercrate", "m", "f"],
+        Some(generics),
+        opaque_free_fn_body(),
+    );
+    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    assert!(
+        harvested.is_empty(),
+        "a generic template has no single symbol: {harvested:?}"
+    );
+}
+
+#[test]
+fn sysroot_opaque_free_function_is_not_harvested() {
+    let llbc = foreign_free_function_fixture(&["core", "m", "f"], None, opaque_free_fn_body());
+    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    assert!(
+        harvested.is_empty(),
+        "core rows are FOREIGN_STDLIB_EXTERNALS: {harvested:?}"
+    );
+}
+
+#[test]
+fn bodyful_foreign_free_function_is_not_harvested() {
+    let llbc = foreign_free_function_fixture(
+        &["othercrate", "m", "f"],
+        None,
+        unstructured_identity_i64_body(),
+    );
+    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    assert!(
+        harvested.is_empty(),
+        "a function with a body is not an Opaque import: {harvested:?}"
+    );
+}
+
 /// Foreign opaque `HashMap` method returning pointer-niche `Option<P>`.
 fn hashmap_opaque_option_method_fixture(
     method: &str,

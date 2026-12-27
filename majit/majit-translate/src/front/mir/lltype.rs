@@ -2240,10 +2240,12 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 /// `Place::Global` folds a compile-time constant from the Charon
 /// initializer (`flowcontext.py` `find_global` `const(value)`); otherwise
 /// the read stays the unregistered residual (`extfunc.py`
-/// `register_external` requires a real function). An Opaque import of a
-/// local-crate free function is the same residual when this artefact has
-/// no body; `register_external` is non-overwriting, so a graph the
-/// defining crate lowered still wins.
+/// `register_external` requires a real function). A bodyless free
+/// function is harvested by [`opaque_free_function_external`]: a
+/// local-crate Opaque import as before, and a foreign non-generic
+/// function whose crate is not `core` / `alloc` / `std`.
+/// `register_external` is non-overwriting, so a graph the defining
+/// crate lowered still wins.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn collect_foreign_opaque_method_externals(
     llbc: &Llbc,
@@ -2330,7 +2332,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             out.push((harvest, signature, result_ty, fun_decl_identity));
             continue;
         }
-        if let Some(row) = local_crate_opaque_import_external(llbc, fd, struct_fields) {
+        if let Some(row) = opaque_free_function_external(llbc, fd, struct_fields) {
             out.push(row);
         }
     }
@@ -2351,12 +2353,20 @@ pub(in crate::front::mir) fn fundecl_stub_argnames(fd: &FunDecl) -> Vec<String> 
         .collect()
 }
 
-/// Opaque import of a free function defined in another extracted crate.
-/// The callsite keeps the crate-qualified spelling
-/// (`CallControl.guess_call_kind`); a graph the defining crate lowered
-/// still wins at register time (`extfunc.py` `register_external`).
+/// Bodyless free function registered as `extfunc.py` `register_external`
+/// / `rffi.py` `llexternal`. The callsite keeps the crate-qualified
+/// spelling (`CallControl.guess_call_kind`); a graph the defining crate
+/// lowered still wins at register time (`register_external` is
+/// non-overwriting).
+///
+/// A local-crate Opaque import is harvested as before. A foreign
+/// function is harvested only when it has a single symbol: no type or
+/// const generic parameters (a generic template has none), and its crate
+/// is not `core` / `alloc` / `std` (those rows are
+/// `FOREIGN_STDLIB_EXTERNALS`). Lifetime parameters do not count. The
+/// result type still has to pass [`foreign_opaque_method_result_valuetype`].
 #[cfg(any(test, feature = "mir-frontend"))]
-pub(in crate::front::mir) fn local_crate_opaque_import_external(
+pub(in crate::front::mir) fn opaque_free_function_external(
     llbc: &Llbc,
     fd: &FunDecl,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
@@ -2369,7 +2379,16 @@ pub(in crate::front::mir) fn local_crate_opaque_import_external(
         return None;
     };
     if !crate::local_crates::is_local_crate_root(root) {
-        return None;
+        if matches!(root.as_str(), "core" | "alloc" | "std") {
+            return None;
+        }
+        if fd
+            .generics
+            .as_ref()
+            .is_some_and(|g| g.has_types || g.has_const_generics)
+        {
+            return None;
+        }
     }
     let result_ty =
         foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?;
