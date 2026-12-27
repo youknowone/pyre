@@ -197,6 +197,35 @@ fn stat_value(stderr: &str, name: &str) -> u64 {
         .unwrap_or_else(|err| panic!("invalid {name}= in wasm JIT stats: {err}\n{stderr}"))
 }
 
+/// `compiles` is the host's module-compile tally: one per loop, one per
+/// accepted bridge, and one more each time a region merged into its owner
+/// re-emits it. A byte-identical loop hits `compile_module_cached` and
+/// increments `compile_cache_hits` instead, while `cl_ok` still counts
+/// it. Loops follow `cl_ok`; bridges follow `BRIDGE_OK` (entered minus
+/// declines), not the guest `bridges_compiled` snapshot. `reemit_ok` is
+/// the merge count. The identity is compiles + cache hits.
+#[track_caller]
+fn assert_compiles_are_accounted_for(stderr: &str) {
+    let loops = stat_value(stderr, "cl_ok");
+    let bridges = stat_value(stderr, "BRIDGE_OK");
+    let reemits = stat_value(stderr, "reemit_ok");
+    let compiles = stat_value(stderr, "compiles");
+    let cache_hits = stat_value(stderr, "compile_cache_hits");
+    assert!(
+        reemits <= bridges,
+        "more owner re-emissions ({reemits}) than bridges to have merged:\n{stderr}"
+    );
+    // A merge that re-emits an already-cached owner increments `reemit_ok`
+    // without another host compile. ubuntu-24.04 read compiles=30 against
+    // loops+bridges+1 with one cache hit.
+    assert_eq!(
+        compiles + cache_hits,
+        loops + bridges + reemits,
+        "compiles={compiles} cache_hits={cache_hits} loops={loops} \
+         bridges={bridges} reemits={reemits}\n{stderr}"
+    );
+}
+
 /// CALL_ASSEMBLER must not refill a frame on the bump path. The inline
 /// bump leaves `jf_gcmap` unset. Expected `memory.fill`s are the entry
 /// home clear of marked slots, leftover `NEW_ARRAY_CLEAR` ZERO_ARRAY,
@@ -545,19 +574,18 @@ fn recursive_call_assembler_does_not_refill_zeroed_nursery_frames() {
     let stderr = String::from_utf8_lossy(&wasm_run.stderr);
     assert_ran_ok("wasm recursive fib", &wasm_run);
     assert_same_stdout("wasm recursive fib", &wasm_run, &dynasm_run);
-    // `compiles` is the host's module-compile tally, one per loop and one per
-    // bridge, and `BRIDGE_OK` counts the bridges the backend accepted — the
-    // same event `bridges_compiled` counts, since both are bumped only on the
-    // `Ok` side of `compile_bridge`. So both follow from the committed
-    // baseline `check.py` gates the wasm leg of this bench against, and are
-    // read from it rather than restated here.
+    // `cl_ok` counts the loops and `BRIDGE_OK` the bridges the backend
+    // accepted, the same events `loops_compiled` and `bridges_compiled` count.
+    // So both follow from the committed baseline `check.py` gates the wasm leg
+    // of this bench against, and are read from it rather than restated here.
     let baseline_path = root.join("pyre/bench/fib_recursive.jitstats");
     let baseline = std::fs::read_to_string(&baseline_path)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", baseline_path.display()));
     let loops = stat_value(&baseline, "loops_compiled");
     let bridges = stat_value(&baseline, "bridges_compiled");
-    assert_eq!(stat_value(&stderr, "compiles"), loops + bridges);
+    assert_eq!(stat_value(&stderr, "cl_ok"), loops);
     assert_eq!(stat_value(&stderr, "BRIDGE_OK"), bridges);
+    assert_compiles_are_accounted_for(&stderr);
     assert_no_call_assembler_frame_fill(&stderr);
 }
 
@@ -593,31 +621,7 @@ fn fannkuch_blackhole_helpers_do_not_reflect_through_the_host() {
     let stderr = String::from_utf8_lossy(&wasm_run.stderr);
     assert_ran_ok("wasm fannkuch", &wasm_run);
     assert_same_stdout("wasm fannkuch", &wasm_run, &dynasm_run);
-    // `compiles` is the host's module-compile tally: one per loop, one per
-    // accepted bridge, and one more each time a region merged into its owner
-    // re-emits it. A byte-identical loop hits `compile_module_cached` and
-    // increments `compile_cache_hits` instead, while `cl_ok` still counts
-    // it. Loops follow `cl_ok`; bridges follow `BRIDGE_OK` (entered minus
-    // declines), not the guest `bridges_compiled` snapshot. `reemit_ok` is
-    // the merge count. The identity is compiles + cache hits.
-    let loops = stat_value(&stderr, "cl_ok");
-    let bridges = stat_value(&stderr, "BRIDGE_OK");
-    let reemits = stat_value(&stderr, "reemit_ok");
-    let compiles = stat_value(&stderr, "compiles");
-    let cache_hits = stat_value(&stderr, "compile_cache_hits");
-    assert!(
-        reemits <= bridges,
-        "more owner re-emissions ({reemits}) than bridges to have merged:\n{stderr}"
-    );
-    // A merge that re-emits an already-cached owner increments `reemit_ok`
-    // without another host compile. ubuntu-24.04 read compiles=30 against
-    // loops+bridges+1 with one cache hit.
-    assert_eq!(
-        compiles + cache_hits,
-        loops + bridges + reemits,
-        "compiles={compiles} cache_hits={cache_hits} loops={loops} \
-         bridges={bridges} reemits={reemits}\n{stderr}"
-    );
+    assert_compiles_are_accounted_for(&stderr);
     assert!(
         stat_value(&stderr, "jit_calls") < 100,
         "uniform-i64 blackhole helpers still reflected through the host:\n{stderr}"
@@ -2850,6 +2854,179 @@ fn inlined_bridge_without_owner_loop_label_declines() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("no local loop LABEL"));
+}
+
+/// `[int_add(input, addend), <ops>, finish(result)]` as a region entered by the
+/// guard at `source_fail_index`, with ids from `base` up.
+fn finish_region(
+    source_fail_index: u32,
+    outside_loop: bool,
+    base: u32,
+    addend: i64,
+    guard_below: Option<i64>,
+    arena: &std::rc::Rc<CompileArena>,
+) -> codegen::InlinedBridge {
+    let input = OpRef::input_arg_int(base);
+    let sum = OpRef::int_op(base + 1);
+    let below = OpRef::int_op(base + 2);
+    let mut ops = vec![make_op(
+        OpCode::IntAdd,
+        &[input, OpRef::const_int(addend)],
+        sum,
+        arena,
+    )];
+    if let Some(limit) = guard_below {
+        ops.push(make_op(
+            OpCode::IntLt,
+            &[sum, OpRef::const_int(limit)],
+            below,
+            arena,
+        ));
+        ops.push(make_guard(OpCode::GuardTrue, &[below], &[sum], arena));
+    }
+    ops.push(make_guard(OpCode::Finish, &[sum], &[sum], arena));
+    codegen::InlinedBridge {
+        external_jump: None,
+        source_fail_index,
+        outside_loop,
+        param_dispatch: false,
+        trace_id: 1,
+        inputargs: vec![InputArg::from_type_rc(Type::Int, base)],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        arena: std::rc::Rc::clone(arena),
+    }
+}
+
+/// A recursive function's trace has no LABEL: the owner and the bridges on its
+/// guards all run to a `FINISH`. Every exit of the merged module has to stay
+/// its own, the regions' guards included.
+#[test]
+fn finish_regions_merge_into_an_owner_without_a_loop() {
+    // The owner reads 0 and adds `addend`; exits 0 and 1 are its guards, 2 its
+    // FINISH, 3 and 4 the first region's, 5 the second one's.
+    for (addend, exit, value) in [(1, 2, 101), (7, 1, 7), (20, 4, 1020), (60, 5, 6060)] {
+        let arena = CompileArena::new();
+        let below = |limit, pos| {
+            make_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(limit)],
+                OpRef::int_op(pos),
+                &arena,
+            )
+        };
+        let guard = |pos| {
+            make_guard(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(pos)],
+                &[OpRef::int_op(1)],
+                &arena,
+            )
+        };
+        let add = |arg, by, pos| {
+            make_op(
+                OpCode::IntAdd,
+                &[arg, OpRef::const_int(by)],
+                OpRef::int_op(pos),
+                &arena,
+            )
+        };
+        let ops = vec![
+            add(OpRef::input_arg_int(0), addend, 1),
+            below(10, 2),
+            guard(2),
+            below(5, 3),
+            guard(3),
+            add(OpRef::int_op(1), 100, 4),
+            make_guard(
+                OpCode::Finish,
+                &[OpRef::int_op(4)],
+                &[OpRef::int_op(4)],
+                &arena,
+            ),
+        ];
+        let inputs = inline_region_inputs(
+            &[InputArg::from_type_rc(Type::Int, 0)],
+            ops,
+            vec![
+                finish_region(0, true, 10, 1000, Some(1050), &arena),
+                finish_region(3, true, 20, 5000, None, &arena),
+            ],
+            std::rc::Rc::clone(&arena),
+        );
+        let (exit_index, slot, _, _) = run_inline_region_trace(&inputs);
+        assert_eq!((exit_index, slot), (exit, value), "addend {addend}");
+    }
+}
+
+/// The same region reached from a peeled loop: from the preamble, whose guards
+/// sit outside the `loop`, and from the body in either placement.
+#[test]
+fn finish_region_merges_into_a_peeled_loop() {
+    // `i2 = 2` enters the loop when it exceeds `floor`, and `i3` counts up to
+    // the limit of 8 there.
+    for (floor, source, outside, value) in
+        [(10, 0, true, 5002), (0, 1, true, 5008), (0, 1, false, 5008)]
+    {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let descr0 = majit_ir::make_loop_target_descr(50, false);
+        let descr1 = majit_ir::make_loop_target_descr(51, false);
+        let label0 = Op::new(OpCode::Label, &[rb(OpRef::int_op(1))]);
+        label0.setdescr(descr0);
+        let label1 = Op::new(OpCode::Label, &[rb(OpRef::int_op(2))]);
+        label1.setdescr(descr1.clone());
+        let jump = Op::new(OpCode::Jump, &[rb(OpRef::int_op(3))]);
+        jump.setdescr(descr1);
+        let op = |opcode, arg, konst, pos| {
+            make_op(
+                opcode,
+                &[OpRef::int_op(arg), OpRef::const_int(konst)],
+                OpRef::int_op(pos),
+                &arena,
+            )
+        };
+        let guard = |cond, arg| {
+            make_guard(
+                OpCode::GuardTrue,
+                &[OpRef::int_op(cond)],
+                &[OpRef::int_op(arg)],
+                &arena,
+            )
+        };
+        let ops = vec![
+            make_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+                OpRef::int_op(1),
+                &arena,
+            ),
+            label0,
+            op(OpCode::IntAdd, 1, 1, 2),
+            op(OpCode::IntGt, 2, floor, 4),
+            guard(4, 2),
+            label1,
+            op(OpCode::IntAdd, 2, 1, 3),
+            op(OpCode::IntLt, 3, 8, 5),
+            guard(5, 3),
+            jump,
+        ];
+        let inputs = inline_region_inputs(
+            &[InputArg::from_type_rc(Type::Int, 0)],
+            ops,
+            vec![finish_region(source, outside, 10, 5000, None, &arena)],
+            std::rc::Rc::clone(&arena),
+        );
+        let (exit_index, slot, _, _) = run_inline_region_trace(&inputs);
+        assert_eq!(
+            (exit_index, slot),
+            (2, value),
+            "floor {floor}, source {source}, outside {outside}"
+        );
+    }
 }
 
 fn test_ca_token() -> std::sync::Arc<majit_backend::JitCellToken> {
@@ -9514,6 +9691,53 @@ fn assert_valid_owner_defers_inline_trial(case: &str, preamble: bool, large_head
     assert!(
         generation.load(std::sync::atomic::Ordering::Acquire),
         "case {case}"
+    );
+}
+
+/// A bridge that ends in `FINISH` waits for its merge into an owner without a
+/// loop, and so does the bridge on one of its own guards, whose merge needs the
+/// first one's.
+#[test]
+fn finish_bridges_of_a_loopless_owner_wait_for_their_merge() {
+    use majit_backend::Backend;
+
+    let _serialized = HOST_COMPILE_LOCK.lock();
+    let backend = majit_backend_wasm::WasmBackend::new();
+    let token = std::sync::Arc::new(majit_backend::JitCellToken::new(9_910_510));
+    token
+        .compiled_loop_token_expect()
+        .set_loop_token_wref(std::sync::Arc::downgrade(&token));
+    let arena = CompileArena::new();
+    let straight = |base: u32| {
+        let args = [OpRef::input_arg_int(base), OpRef::input_arg_int(base + 1)];
+        vec![
+            OpRc::new(make_guard(OpCode::GuardTrue, &args[..1], &args, &arena)),
+            OpRc::new(make_guard(OpCode::Finish, &args[1..], &args[1..], &arena)),
+        ]
+    };
+    let owner_ops = straight(0);
+    let first_ops = straight(40);
+    let owner_guard = stamp_host_fail_descr(&owner_ops);
+    let first_guard = stamp_host_fail_descr(&first_ops);
+    backend
+        .compile_loop(&host_loop_inputargs(), &owner_ops, &token)
+        .expect("the owner compiles");
+
+    majit_backend_wasm::set_inline_trip_helper_slot(1);
+    let mut compiled = Vec::new();
+    for (guard, ops) in [(&owner_guard, first_ops), (&first_guard, straight(40))] {
+        let result = backend.compile_bridge(guard.as_ref(), &host_bridge_inputargs(), &ops, &token);
+        compiled.push((
+            result.is_ok(),
+            majit_backend_wasm::pending_inline_count(&token),
+        ));
+    }
+    majit_backend_wasm::set_inline_trip_helper_slot(0);
+    assert_eq!(
+        compiled,
+        [(true, 1), (true, 2)],
+        "{}",
+        majit_backend_wasm::inline_declines()
     );
 }
 

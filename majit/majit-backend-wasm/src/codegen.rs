@@ -5767,6 +5767,22 @@ pub fn merged_stream_has_loop_label(inputs: &ModuleBuildInputs) -> bool {
     find_loop_label_index(&ops).is_some_and(|label_idx| label_idx < inputs.ops.len())
 }
 
+/// Whether a bridge runs straight to its `FINISH`: no JUMP to follow and no
+/// LABEL to come back to.
+pub fn ends_in_finish(ops: &[Op]) -> bool {
+    ops.last().is_some_and(|op| op.opcode == OpCode::Finish)
+        && !ops
+            .iter()
+            .any(|op| matches!(op.opcode, OpCode::Label | OpCode::Jump))
+}
+
+/// Whether control that enters this region never returns to the owner's ops.
+/// Such a region needs only a forward `br` to its own block, so it can be
+/// placed outside the header `loop`, or in an owner that has none.
+fn region_leaves_owner(region: &InlinedBridge) -> bool {
+    region.external_jump.is_some() || ends_in_finish(&region.ops)
+}
+
 /// Whether the guard at exit ordinal `fail_index` sits in the peeled preamble,
 /// ahead of the loop header LABEL.
 ///
@@ -6206,10 +6222,15 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     park_guard_value_counters(&mut guards, inputargs.len());
     record_physical_fail_locs(&mut guards, *frame);
 
-    // An inlined bridge branches back into the owner with wasm `br`.  The
-    // merged stream must therefore contain the local LABEL that opens the
-    // wasm loop; a label-less cross-loop bridge has no in-function target.
-    if !inlined_bridges.is_empty() && !merged_stream_has_loop_label(inputs) {
+    // An inlined bridge that closes into the owner branches back with wasm
+    // `br`.  The merged stream must therefore contain the local LABEL that
+    // opens the wasm loop.  A region that leaves the owner has no such target
+    // and is placed past the owner's ops.
+    if inlined_bridges
+        .iter()
+        .any(|bridge| !(bridge.outside_loop && region_leaves_owner(bridge)))
+        && !merged_stream_has_loop_label(inputs)
+    {
         return Err(BackendError::Unsupported(
             "wasm backend: inlined bridge stream has no local loop LABEL".into(),
         ));
@@ -6346,8 +6367,13 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             .enumerate()
             .filter(|(_, op)| op.opcode.is_guard() || op.opcode == OpCode::Finish)
             .enumerate()
-            .any(|(exit, (op_idx, _))| {
-                !InlinedRegionSpan::param_dispatch_at(&region_spans, *bridge_param_dispatch, op_idx)
+            .any(|(exit, (op_idx, op))| {
+                op.opcode != OpCode::Finish
+                    && !InlinedRegionSpan::param_dispatch_at(
+                        &region_spans,
+                        *bridge_param_dispatch,
+                        op_idx,
+                    )
                     && !inlined_bridges
                         .iter()
                         .any(|bridge| bridge.source_fail_index as usize == exit)
@@ -7652,7 +7678,10 @@ fn build_function(
             .iter()
             .map(|bridge| bridge.ops.len())
             .sum::<usize>();
-    if outside_region_count > 0 && !key_dispatch {
+    let outside_region_reenters = inlined_bridges[body_region_count..]
+        .iter()
+        .any(|bridge| !region_leaves_owner(bridge));
+    if outside_region_reenters && !key_dispatch {
         return Err(BackendError::Unsupported(
             "wasm backend: an outside-loop inline region needs an entry dispatch".into(),
         ));
@@ -7698,7 +7727,7 @@ fn build_function(
     // header). A preamble-sourced region always leaves by that route: it is
     // emitted past the `end` of the header `loop`, so no `br` reaches it.
     let resume_dispatch = key_dispatch
-        && (outside_region_count > 0
+        && (outside_region_reenters
             || ops.iter().any(|op| {
                 op.opcode == OpCode::Jump && jump_resume_ordinal(ops, op, num_labels).is_some()
             }));
@@ -8074,13 +8103,13 @@ fn build_function(
         }
         sink.end(); // end loaded
         sink.loop_(BlockType::Empty); // R $resume
-        // One block per preamble-sourced region, outside the (B_j, C_j) label
-        // pairs and outside the header `loop`, so a guard anywhere in the
-        // function can `br` to it. Region 0 is innermost, matching the order
-        // the `end`s below close them in.
-        for _ in 0..outside_region_count {
-            sink.block(BlockType::Empty); // P_k
-        }
+    }
+    // One block per outside region, outside the (B_j, C_j) label pairs and
+    // outside the header `loop`, so a guard anywhere in the function can `br`
+    // to it. Region 0 is innermost, matching the order the `end`s below close
+    // them in.
+    for _ in 0..outside_region_count {
+        sink.block(BlockType::Empty); // P_k
     }
     if key_dispatch {
         // Per resumable label j (opened outermost = the loop header):
@@ -8250,7 +8279,7 @@ fn build_function(
         let in_outside_region = outside_region_count > 0 && op_idx >= outside_start;
         let mut started_body_regions = 0usize;
         let mut started_outside_regions = 0usize;
-        if has_loop && op_idx >= bridge_start {
+        if op_idx >= bridge_start {
             let mut start = bridge_start;
             for (region, bridge) in inlined_bridges.iter().enumerate() {
                 let outside_placed = region >= body_region_count;
@@ -8304,27 +8333,18 @@ fn build_function(
         // exits `br` to, counted outward from this operation: the
         // (B_j, C_j) pairs a preamble segment still sits inside, the header
         // `loop`, the region blocks open here, the resume `loop`, and block A.
-        // Without `key_dispatch` the preamble is at 0, and a straight-line
-        // trace uses the universal hot exit block at 0.
-        let block_exit_depth = if !has_loop {
-            if open_bridge_blocks + open_outside_blocks != 0 {
-                return Err(BackendError::Unsupported(
-                    "wasm backend: inlined bridge regions require a local loop LABEL".into(),
-                ));
-            }
-            0u32
+        // Without `key_dispatch` and without regions the preamble and a
+        // straight-line trace are at 0, the universal hot exit block.
+        let label_blocks = if key_dispatch && !in_loop_body {
+            2 * (num_labels - labels_passed) as u32
         } else {
-            let label_blocks = if key_dispatch && !in_loop_body {
-                2 * (num_labels - labels_passed) as u32
-            } else {
-                0
-            };
-            label_blocks
-                + u32::from(in_loop_body)
-                + open_bridge_blocks
-                + open_outside_blocks
-                + u32::from(resume_dispatch)
+            0
         };
+        let block_exit_depth = label_blocks
+            + u32::from(in_loop_body)
+            + open_bridge_blocks
+            + open_outside_blocks
+            + u32::from(resume_dispatch);
         // A region's block, from this operation's statement level. Region 0 is
         // the innermost of each family, so the ordinal adds to the base.
         let outside_region_base =
@@ -13396,7 +13416,9 @@ fn emit_guard_exit(
     // parameter-dispatch for its guards: that family is interned at the
     // tail-call site. Off, or no cell array, is the frame-entry recovery path
     // (Assembler386.generate_quick_failure).
-    let param_guard = dispatch.enabled && dispatch.param_dispatch;
+    // No bridge is ever attached to a FINISH.
+    let has_bridge_cell = op.opcode != OpCode::Finish;
+    let param_guard = has_bridge_cell && dispatch.enabled && dispatch.param_dispatch;
     if param_guard {
         // The recovery spill below is deliberately after the cell test, so a
         // bridge crossing performs no frame spill.
@@ -13410,7 +13432,7 @@ fn emit_guard_exit(
         // values and reloads it at each use on the hot path. The epilogue
         // calls the slot with the frame-entry type, so a parameter-entry
         // guard hands it 0, as does a guard with no cell.
-        let cell_addr = if param_guard {
+        let cell_addr = if param_guard || !has_bridge_cell {
             0
         } else {
             dispatch_cell_addr(dispatch, guard_idx)
