@@ -2681,27 +2681,26 @@ mod ssl_socket_methods {
             }
         }
 
-        fn write(&self, mut data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
-            pyre_object::with_roots!(data => get_socket(self))?;
-            pyre_object::with_roots!(data => reject_if_got_eof(self))?;
+        fn write(&self, data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
+            // `_str_to_ffi_buffer` runs before `_write_with_length` looks at
+            // the socket. The bytes are a copy, so the export ends here and
+            // its root bracket does not span the errors below.
+            let data = pyre_interpreter::baseobjspace::simple_buffer_bytes(data)?
+                .ok_or_else(|| {
+                    pyre_interpreter::PyError::type_error("a bytes-like object is required")
+                })?
+                .into_bytes();
+            get_socket(self)?;
+            reject_if_got_eof(self)?;
             if self.shutdown_started.get() {
                 return Err(ssl_error("TLS/SSL connection has been closed"));
             }
-            pyre_object::with_roots!(data => ensure_connection(self))?;
-            let buffer =
-                pyre_interpreter::baseobjspace::simple_buffer_bytes(data)?.ok_or_else(|| {
-                    pyre_interpreter::PyError::type_error("a bytes-like object is required")
-                })?;
-            let result = unsafe {
-                pyre_native::ssl::connection_write_plain(self.backend.get(), buffer.as_bytes())
-            };
+            ensure_connection(self)?;
+            let result =
+                unsafe { pyre_native::ssl::connection_write_plain(self.backend.get(), &data) };
             if let Err((code, _)) = &result {
                 latch_eof_code(self, *code);
             }
-            // `rffi.scoped_nonmovingbuffer`: close the export before
-            // instantiating the exception so `pop_roots` cannot discard a
-            // pin appended above it.
-            buffer.release();
             let written = tls_result(result)?;
             flush_transport(self)?;
             Ok(written)
@@ -2734,12 +2733,8 @@ mod ssl_socket_methods {
                     "size should not be negative",
                 ));
             }
-            pyre_object::with_roots!(w_buffer => get_socket(self))?;
-            pyre_object::with_roots!(w_buffer => reject_if_got_eof(self))?;
+            // `_read_buf` takes the buffer before it looks at the socket.
             let output_buffer = (!w_buffer.is_null()).then_some(w_buffer);
-            if requested == 0 && output_buffer.is_none() {
-                return Ok(w_bytes_from_bytes(&[]));
-            }
             let mut writable = if let Some(buffer) = output_buffer {
                 Some(
                     unsafe { pyre_interpreter::builtins::WritableBuffer::acquire(buffer) }
@@ -2752,6 +2747,11 @@ mod ssl_socket_methods {
             } else {
                 None
             };
+            get_socket(self)?;
+            reject_if_got_eof(self)?;
+            if requested == 0 && writable.is_none() {
+                return Ok(w_bytes_from_bytes(&[]));
+            }
             let size = if let Some(buffer) = writable.as_mut() {
                 let capacity = unsafe { buffer.as_mut_slice() }.len();
                 // `_read_buf`: a length that is not positive, or larger than

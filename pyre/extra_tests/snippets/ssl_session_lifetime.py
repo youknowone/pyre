@@ -232,6 +232,13 @@ for close in (False, True):
             assert error.strerror.startswith("Underlying socket connection gone")
         else:
             raise AssertionError("the socket is gone")
+    # The arguments are converted before the socket is looked at.
+    for operation, expected in (
+        (lambda: connection.write(object()), TypeError),
+        (lambda: connection.read(1, object()), TypeError),
+        (lambda: connection.read(-1), ValueError),
+    ):
+        assert raised(operation)[0] is expected
     peer.close()
 
 # An operation looks at the socket first, so a finished connection sees that it
