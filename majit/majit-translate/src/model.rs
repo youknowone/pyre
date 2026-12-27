@@ -5985,6 +5985,23 @@ pub(crate) fn lltype_fixed_malloc_flavor(target: &CallTarget) -> Option<&str> {
     .then_some(leaf)
 }
 
+/// `lltype::malloc_raw(value)` or `Box::new(value)`: the native call copies
+/// the value into the block it takes from the global allocator, which is the
+/// allocator that `Box::from_raw` frees it with.
+pub(crate) fn is_raw_malloc_of_value(target: &CallTarget) -> bool {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return false;
+    };
+    let Some((leaf, owner)) = segments.split_last() else {
+        return false;
+    };
+    match crate::front::clause_spec::template_callable_leaf(leaf) {
+        "malloc_raw" => function_path_ends_with(owner, &["lltype"]),
+        "new" => function_path_ends_with(owner, &["boxed", "Box"]),
+        _ => false,
+    }
+}
+
 pub(crate) fn typed_malloc_arg_vars(graph: &FunctionGraph) -> std::collections::HashSet<u64> {
     graph
         .blocks
