@@ -16076,32 +16076,6 @@ pub(in crate::front::mir) fn tyref_is_raw_u8_ptr(ty: &TyRef, llbc: &Llbc) -> boo
         == Some("u8")
 }
 
-/// Whether a value of type `ty` can hold an address borrowed from another
-/// value: a reference, a `*const u8`, or an ADT with a lifetime argument, at
-/// any depth of the type arguments.
-pub(in crate::front::mir) fn tyref_carries_borrow(ty: &TyRef, llbc: &Llbc) -> bool {
-    if tyref_is_raw_u8_ptr(ty, llbc) {
-        return true;
-    }
-    let mut pending: Vec<&serde_json::Value> = tyref_node(ty, llbc).into_iter().collect();
-    while let Some(node) = pending.pop() {
-        let Some(node) = strip_ty_indirections(node, llbc) else {
-            continue;
-        };
-        if node.get("Ref").is_some() {
-            return true;
-        }
-        if let Some(generics) = node.get("Adt").and_then(|adt| adt.get("generics")) {
-            let args = |key: &str| generics.get(key).and_then(serde_json::Value::as_array);
-            if args("regions").is_some_and(|regions| !regions.is_empty()) {
-                return true;
-            }
-            pending.extend(args("types").into_iter().flatten());
-        }
-    }
-    false
-}
-
 /// `*const u8` / `*mut u8` after `type T = U` (`TypeDeclKind::Alias`) on
 /// the pointer and on the pointee. `rffi.py` `CCHARP`.
 pub(in crate::front::mir) fn tyref_is_raw_u8_ptr_through_aliases(ty: &TyRef, llbc: &Llbc) -> bool {
