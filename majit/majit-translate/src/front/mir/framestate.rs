@@ -1809,7 +1809,7 @@ pub(in crate::front::mir) fn mark_place_use(
     }
 }
 
-fn mark_cell_or_place_write(
+pub(in crate::front::mir) fn mark_cell_or_place_write(
     place: &Place,
     uses: &mut LocalSet,
     defs: &mut LocalSet,

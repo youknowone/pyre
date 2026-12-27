@@ -31960,6 +31960,17 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
             block(vec![borrow(q_field)], goto(1)),
         ],
     );
+    let merged_borrow_after_an_overwritten_unsupported_borrow = mk_fn(
+        63,
+        "merged_borrow_after_an_overwritten_unsupported_borrow",
+        vec![
+            block(vec![], switch.clone()),
+            block(vec![borrow(p_field.clone()), borrow(a.clone())], goto(3)),
+            block(vec![borrow(b.clone())], goto(3)),
+            block(vec![], consume_r(4)),
+            return_a.clone(),
+        ],
+    );
     let mut cell_or_plain = mk_fn(
         16,
         "cell_or_plain_borrow",
@@ -32869,7 +32880,8 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 merged_refused_also_borrows,
                 merged_raw_borrowed,
                 latch_field_borrow_read,
-                latch_field_borrow_store
+                latch_field_borrow_store,
+                merged_borrow_after_an_overwritten_unsupported_borrow
             ],
             "trait_decls": [
                 fixture_gctype_trait_decl(),
@@ -33347,7 +33359,17 @@ fn assert_promoted_gc_cells_lower(
     n_promoted: usize,
     kind: MergedGcCellUse,
 ) {
-    for framestate in [true, false] {
+    assert_promoted_gc_cells_lower_modes(llbc, name, n_promoted, kind, [true, false]);
+}
+
+fn assert_promoted_gc_cells_lower_modes(
+    llbc: &Llbc,
+    name: &str,
+    n_promoted: usize,
+    kind: MergedGcCellUse,
+    modes: impl IntoIterator<Item = bool>,
+) {
+    for framestate in modes {
         let graph = lower_fixture_in_one_mode(llbc, name, framestate)
             .unwrap_or_else(|err| panic!("{name} (framestate {framestate}) must lower: {err:?}"));
         let ops = graph_ops(&graph);
@@ -34173,6 +34195,31 @@ fn merged_borrow_whose_local_a_refused_class_also_borrows_allocates_no_cell() {
 fn merged_borrow_with_a_raw_borrowed_local_allocates_no_cell() {
     let llbc = gc_mut_ref_borrow_referent_fixture();
     assert_no_gc_cell_local(&llbc, "merged_borrow_with_a_raw_borrowed_local");
+}
+
+/// `r = &mut (*p).f; r = if c { &mut a } else { &mut b }; consume(r)`: the
+/// unsupported field borrow is overwritten before use, so a and b promote.
+/// Fallback `seed_conflicting_borrow_referents` still sees the dead assign.
+#[test]
+fn merged_borrow_after_an_overwritten_unsupported_borrow() {
+    let llbc = gc_mut_ref_borrow_referent_fixture();
+    let name = "merged_borrow_after_an_overwritten_unsupported_borrow";
+    let body = llbc
+        .local_fn(name)
+        .and_then(|fd| fd.unstructured_shared())
+        .expect("the fixture function has a body");
+    let inputs = LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, name);
+    let n_cells = lowering
+        .cell_descr
+        .iter()
+        .filter(|d| matches!(d, Some(super::CellDescr::GcRef { .. })))
+        .count();
+    assert_eq!(
+        n_cells, 2,
+        "{name}: overwritten unsupported borrow must not block promotion"
+    );
+    assert_promoted_gc_cells_lower_modes(&llbc, name, 2, MergedGcCellUse::Consume, [true]);
 }
 
 /// A body whose every `&mut` local has one referent allocates no entry cell.

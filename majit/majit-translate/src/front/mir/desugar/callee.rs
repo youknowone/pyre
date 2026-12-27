@@ -3206,16 +3206,12 @@ fn gc_mut_ref_dest_used_after(
     dest: usize,
     n_locals: usize,
 ) -> bool {
-    for succ in successor_blocks(llbc, body, bb, false) {
-        if live_in.get(succ).is_some_and(|set| set.contains(dest)) {
-            return true;
-        }
-    }
     let Some(block) = body.body().get(bb) else {
         return false;
     };
     let mut uses = LocalSet::new();
-    let defs = LocalSet::new();
+    let mut defs = LocalSet::new();
+    let empty_cells = bit_set::BitSet::new();
     for later in block.statements.iter().skip(stmt.saturating_add(1)) {
         let Ok(kind) = later.stmt_kind_ref() else {
             continue;
@@ -3223,9 +3219,7 @@ fn gc_mut_ref_dest_used_after(
         match kind {
             StmtKind::Assign(place, rvalue) => {
                 mark_rvalue_uses(rvalue, &mut uses, &defs, n_locals);
-                if !matches!(place.kind, PlaceKind::Local(_)) {
-                    mark_place_use(place, &mut uses, &defs, n_locals);
-                }
+                mark_cell_or_place_write(place, &mut uses, &mut defs, n_locals, &empty_cells);
             }
             StmtKind::PlaceMention(place) => mark_place_use(place, &mut uses, &defs, n_locals),
             StmtKind::Assert(assert) => mark_operand_use(&assert.cond, &mut uses, &defs, n_locals),
@@ -3235,15 +3229,18 @@ fn gc_mut_ref_dest_used_after(
             | StmtKind::Unknown => {}
         }
     }
-    if let Ok(term) = block.term_ref(llbc) {
+    // The terminator is after every statement. A Call assignment is the
+    // terminator itself (`stmt == statements.len()`), so its dest write
+    // is this assignment, not a later def.
+    if stmt < block.statements.len()
+        && let Ok(term) = block.term_ref(llbc)
+    {
         match term {
             TermKind::Return => mark_local_use(0, &mut uses, &defs, n_locals),
             TermKind::Switch { discr, .. } => mark_operand_use(discr, &mut uses, &defs, n_locals),
             TermKind::Call { call, .. } => {
                 mark_call_uses(call, &mut uses, &defs, n_locals);
-                if !matches!(call.dest.kind, PlaceKind::Local(_)) {
-                    mark_place_use(&call.dest, &mut uses, &defs, n_locals);
-                }
+                mark_cell_or_place_write(&call.dest, &mut uses, &mut defs, n_locals, &empty_cells);
             }
             TermKind::Assert { assert, .. } => {
                 mark_operand_use(&assert.cond, &mut uses, &defs, n_locals)
@@ -3258,7 +3255,11 @@ fn gc_mut_ref_dest_used_after(
             | TermKind::Unknown => {}
         }
     }
-    uses.contains(dest)
+    let live_out = !defs.contains(dest)
+        && successor_blocks(llbc, body, bb, false)
+            .into_iter()
+            .any(|succ| live_in.get(succ).is_some_and(|set| set.contains(dest)));
+    uses.contains(dest) || live_out
 }
 
 /// Locals of a GC handle whose `&mut` is merged with another Whole or Cell
