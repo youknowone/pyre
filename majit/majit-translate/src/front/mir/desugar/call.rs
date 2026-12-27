@@ -12535,7 +12535,20 @@ impl<'a> Lowering<'a> {
                 crate::front::checked_arith::signed_ovf_width_reaches(dest_atom, [op0, op1])
             }
         {
-            self.checked_arith_call_results.push(result_var.clone());
+            let dest_payload =
+                crate::front::result_exc::tyref_option_payload(dest_class_ty, self.llbc).or_else(
+                    || crate::front::result_exc::tyref_option_payload(&call.dest.ty, self.llbc),
+                );
+            let option = self.resolve_checked_arith_option(
+                dest_class_ty,
+                dest_payload.as_ref(),
+                [first_arg_ty.as_ref(), second_arg_ty.as_ref()],
+            )?;
+            self.checked_arith_call_results
+                .push(crate::front::checked_arith::CheckedArithSite {
+                    opt: result_var.clone(),
+                    option,
+                });
         }
         // Capture list-family `Vec::pop()` results (`Option<T>`-typed) for
         // the vec-pop rewiring pass (`front::vec_pop`), which rewrites each
@@ -12642,20 +12655,18 @@ impl<'a> Lowering<'a> {
             if let Some(bits) =
                 crate::front::checked_arith_uint::checked_uint_atom(dest_atom, [op0, op1])
             {
-                let payload_hint = dest_payload
-                    .as_ref()
-                    .filter(|ty| !tyref_is_type_parameter(ty, self.llbc))
-                    .or(peel0.as_ref())
-                    .or(peel1.as_ref())
-                    .or(first_arg_ty.as_ref())
-                    .or(second_arg_ty.as_ref());
-                if let Some(site) = self.recognize_checked_arith_uint_site(
+                if let Some(option) = self.resolve_checked_arith_option(
                     dest_class_ty,
-                    &result_var,
-                    payload_hint,
-                    bits,
+                    dest_payload.as_ref(),
+                    [first_arg_ty.as_ref(), second_arg_ty.as_ref()],
                 )? {
-                    self.checked_arith_uint_sites.push(site);
+                    self.checked_arith_uint_sites.push(
+                        crate::front::checked_arith_uint::CheckedArithUintSite {
+                            opt: result_var.clone(),
+                            option,
+                            bits,
+                        },
+                    );
                 }
             }
         }
