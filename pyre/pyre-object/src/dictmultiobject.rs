@@ -8284,6 +8284,15 @@ pub const W_DICT_VIEW_GC_TYPE_ID: u32 = 39;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_DictViewObject`.
 pub static W_DICT_VIEW_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_DICT_VIEW_GC_TYPE_ID);
+/// GC type id of [`W_DictViewKeysObject`], assigned at registration.
+pub static W_DICT_VIEW_KEYS_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
+    crate::lltype::TypeIdCell::auto();
+/// GC type id of [`W_DictViewValuesObject`], assigned at registration.
+pub static W_DICT_VIEW_VALUES_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
+    crate::lltype::TypeIdCell::auto();
+/// GC type id of [`W_DictViewItemsObject`], assigned at registration.
+pub static W_DICT_VIEW_ITEMS_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
+    crate::lltype::TypeIdCell::auto();
 
 pub const W_DICT_VIEW_OBJECT_SIZE: usize = std::mem::size_of::<W_DictViewObject>();
 
@@ -8321,21 +8330,21 @@ pub struct W_DictViewItemsObject {
 
 impl crate::lltype::GcType for W_DictViewKeysObject {
     fn type_id() -> u32 {
-        W_DICT_VIEW_GC_TYPE_ID
+        W_DICT_VIEW_KEYS_GC_TYPE_ID_CELL.get()
     }
     const SIZE: usize = std::mem::size_of::<Self>();
 }
 
 impl crate::lltype::GcType for W_DictViewValuesObject {
     fn type_id() -> u32 {
-        W_DICT_VIEW_GC_TYPE_ID
+        W_DICT_VIEW_VALUES_GC_TYPE_ID_CELL.get()
     }
     const SIZE: usize = std::mem::size_of::<Self>();
 }
 
 impl crate::lltype::GcType for W_DictViewItemsObject {
     fn type_id() -> u32 {
-        W_DICT_VIEW_GC_TYPE_ID
+        W_DICT_VIEW_ITEMS_GC_TYPE_ID_CELL.get()
     }
     const SIZE: usize = std::mem::size_of::<Self>();
 }
