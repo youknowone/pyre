@@ -14254,9 +14254,9 @@ fn as_star_into_option_dest_is_not_a_view_noop() {
 }
 
 /// Heap `String::as_bytes` / `String::as_ref` into a shared `&[u8]`
-/// parameter keeps the residual call; the receiver is not a W1 STR.
+/// parameter is the window of the `String` itself, without a copy.
 #[test]
-fn heap_string_bytes_into_window_param_keeps_call() {
+fn heap_string_bytes_into_window_param_is_the_window_of_the_string() {
     for (name, method) in [
         ("string_as_bytes_window_param", "as_bytes"),
         ("string_as_ref_window_param", "as_ref"),
@@ -14338,15 +14338,25 @@ fn heap_string_bytes_into_window_param_keeps_call() {
         });
         let leafs = window_call_leafs(&graph);
         assert!(
-            leafs.iter().any(|leaf| leaf == method),
-            "{name}: heap String::{method} keeps the residual call; leafs={leafs:?} graph={}",
+            !leafs.iter().any(|leaf| leaf == method),
+            "{name}: String::{method} is lowered; leafs={leafs:?} graph={}",
             graph.dump()
         );
+        for word in [
+            crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING,
+            "__strlen",
+        ] {
+            assert!(
+                leafs.iter().any(|leaf| leaf == word),
+                "{name}: {word} reads the String; leafs={leafs:?} graph={}",
+                graph.dump()
+            );
+        }
         assert!(
-            !leafs
-                .iter()
-                .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
-            "{name}: heap String::{method} is not get_raw_address_of_string; leafs={leafs:?} graph={}",
+            !window_graph_ops(&graph).iter().any(
+                |op| matches!(&op.kind, crate::model::OpKind::UnaryOp { op, .. } if op == "str")
+            ),
+            "{name}: the String is not copied; graph={}",
             graph.dump()
         );
     }
@@ -64159,9 +64169,10 @@ fn format_string_as_bytes_into_window_param_binds_the_str() {
 }
 
 /// The `String` local is also defined by `String::new` on another
-/// `If` arm, so it is not a format_str local and `as_bytes` stays.
+/// `If` arm, so it is not a format_str local: the codewriter picks the
+/// layout the window words are read from.
 #[test]
-fn mixed_format_and_heap_string_as_bytes_keeps_call() {
+fn mixed_format_and_heap_string_as_bytes_is_a_window_of_the_join() {
     let string = string_adt();
     let args_ty = fmt_arguments_adt();
     let unit = unit_ty();
@@ -64256,15 +64267,15 @@ fn mixed_format_and_heap_string_as_bytes_keeps_call() {
         ],
     );
     assert!(
-        has_path_leaf(&graph, "as_bytes"),
-        "mixed format/new String::as_bytes keeps the residual call: {graph:#?}"
+        !has_path_leaf(&graph, "as_bytes"),
+        "mixed format/new String::as_bytes is lowered: {graph:#?}"
     );
     assert!(
-        !has_path_leaf(
+        has_path_leaf(
             &graph,
             crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING
         ),
-        "mixed format/new as_bytes is not get_raw_address_of_string: {graph:#?}"
+        "mixed format/new as_bytes is a window of the joined string: {graph:#?}"
     );
 }
 

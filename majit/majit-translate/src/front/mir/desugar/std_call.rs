@@ -8000,9 +8000,13 @@ impl<'a> Lowering<'a> {
             return Ok((self.ensure_window_ccharp(mir_bb, args[0].clone()), len));
         }
         let first_ty = arg_tys.first().and_then(Option::as_ref);
+        // The bytes of a rust-heap `String` are its own buffer. The codewriter
+        // reads both words from the `{cap, ptr, len}` header when the value is
+        // one (`rewrite_rust_heap_string_word`).
         let w1_str = first_ty.is_some_and(|ty| {
             tyref_is_string_value(ty, self.llbc)
                 || tyref_raw_ptr_pointee_is_string_value(ty, self.llbc)
+                || tyref_is_rust_heap_string(ty, self.llbc)
         });
         let str_src = args.len() == 1
             && ((self.is_string_as_bytes_identity(reg, first_ty, dest_ty) && w1_str)
@@ -8354,9 +8358,9 @@ impl<'a> Lowering<'a> {
         // yields Unicode scalars (`Utf8StringIterator`), so it is not a
         // byte view and keeps the ordinary call.
         // `<String as AsRef<[u8]>>::as_ref` is `as_bytes`.
-        // A Rust-heap `String` receiver keeps the pre-existing `as_bytes`
-        // identity for len / eq / iteration consumers; its window conversion
-        // is a separate follow-up.
+        // A Rust-heap `String` receiver keeps the `as_bytes` identity for
+        // len / eq / iteration consumers; a window dest reads the words of
+        // its header ([`Self::lower_window_dest_call`]).
         let byte_view = leaf == Some("as_bytes")
             || (leaf == Some("bytes") && path.contains("str"))
             || is_as_ref_byte_view(leaf, dest_ty, self.llbc);

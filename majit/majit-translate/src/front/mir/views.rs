@@ -13101,8 +13101,8 @@ fn place_slice_reborrow_local(place: &Place) -> Option<usize> {
 /// Dest of W1 STR `as_bytes` / `str::bytes`: the receiver is already the
 /// rstr `STR` word (`tyref_is_w1_str_receiver`), so the `&[u8]` dest is
 /// that same header, not a host pair. A rust-heap
-/// `alloc::string::String` is `{cap, ptr, len}` and keeps a window dest
-/// (`heap_string_as_bytes_into_window_param_keeps_call`).
+/// `alloc::string::String` is `{cap, ptr, len}`: its window dest is the
+/// buffer and length words of that header (`lower_window_dest_call`).
 fn call_dest_is_string_as_bytes_view(llbc: &Llbc, call: &CallPayload) -> bool {
     if !tyref_slice_elem_is_u8(&call.dest.ty, llbc) {
         return false;

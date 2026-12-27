@@ -10449,6 +10449,11 @@ impl<'a> Transformer<'a> {
     /// binds the result for later SSA uses; tracing and the blackhole
     /// refuse at the abort.
     fn abort_unwired_ref_result(&self, op: &SpaceOperation) -> RewriteResult {
+        self.abort_unwired_result(op, OpKind::ConstRefNull)
+    }
+
+    /// Abort the block at `op` and define its result as `placeholder`.
+    fn abort_unwired_result(&self, op: &SpaceOperation, placeholder: OpKind) -> RewriteResult {
         eprintln!("[unwired-ref-result] operation={:?}", op.kind);
         let mut ops = vec![SpaceOperation {
             result: None,
@@ -10461,10 +10466,39 @@ impl<'a> Transformer<'a> {
         if let Some(result) = op.result.clone() {
             ops.push(SpaceOperation {
                 result: Some(result),
-                kind: OpKind::ConstRefNull,
+                kind: placeholder,
             });
         }
         RewriteResult::Replace(ops)
+    }
+
+    /// `rffi.get_raw_address_of_string(s)` / `len(s)` of a rust-heap
+    /// `String`: the buffer pointer or the length word of its `{cap, ptr,
+    /// len}` header, which is a `Vec<u8>` header (`rlist.py` `ll_items` /
+    /// `ll_length`). The buffer is raw memory the `String` owns, so its
+    /// address is stable and nothing is copied. `None` when `s` is not that
+    /// header. A join of the header with an rstr `STR` has no single read.
+    fn rewrite_rust_heap_string_word(
+        &mut self,
+        op: &SpaceOperation,
+        string: &crate::flowspace::model::Variable,
+        header_word: usize,
+        graph: &mut FunctionGraph,
+    ) -> Option<RewriteResult> {
+        if operand_is_rstr_str(graph, string) {
+            return None;
+        }
+        if phi_joins_rstr_str(graph, string) && phi_joins_rust_heap_string(graph, string) {
+            return Some(self.abort_unwired_result(op, OpKind::ConstInt(0)));
+        }
+        if !crate::front::mir::interpolant_is_rust_heap_string(graph, string) {
+            return None;
+        }
+        let word = crate::layout::target_word_size();
+        let offset = majit_ir::rvec::vec_word_offset(header_word, word);
+        let (header, mut ops) = self.coerce_operand_to_int(graph, string);
+        raw_list_header_load(graph, &mut ops, &header, offset, word, op.result.clone());
+        Some(RewriteResult::Replace(ops))
     }
 
     /// Whether `add` over `lhs` / `rhs` is `pair(StringRepr, StringRepr).rtype_add`
@@ -15210,6 +15244,21 @@ impl<'a> Transformer<'a> {
             && args.len() == 2
         {
             return self.rewrite_string_byte_getitem(op, &args[0], &args[1], graph_name, graph);
+        }
+        // The string is a rust-heap `String` header, not an rstr `STR`.
+        if let CallTarget::FunctionPath { segments, .. } = target
+            && args.len() == 1
+            && let Some(header_word) = if segments.as_slice() == ["__strlen"] {
+                Some(majit_ir::rvec::VEC_LEN_WORD)
+            } else if crate::codewriter::get_raw_address::is_get_raw_address_path(segments) {
+                Some(majit_ir::rvec::VEC_PTR_WORD)
+            } else {
+                None
+            }
+            && let Some(rewritten) =
+                self.rewrite_rust_heap_string_word(op, &args[0], header_word, graph)
+        {
+            return rewritten;
         }
         // `len(s)` / `Wtf8::len` / `as_bytes().len()` on a string-byte-view
         // is `ll_strlen`.  The rtyper path routes `__len` / `__strlen`
@@ -24619,15 +24668,30 @@ fn phi_joins_rstr_str(
     graph: &crate::model::FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
-    phi_joins_rstr_str_visited(graph, var, &mut Vec::new())
+    phi_joins(graph, var, &mut Vec::new(), &|arg| match arg {
+        LinkArg::Value(v) => operand_is_rstr_str(graph, v),
+        LinkArg::Const(c) => matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_)),
+    })
 }
 
-fn phi_joins_rstr_str_visited(
+/// Whether an incoming link of the inputarg `var` passes a rust-heap
+/// `String` header, directly or through another join.
+fn phi_joins_rust_heap_string(
+    graph: &crate::model::FunctionGraph,
+    var: &crate::flowspace::model::Variable,
+) -> bool {
+    phi_joins(graph, var, &mut Vec::new(), &|arg| {
+        matches!(arg, LinkArg::Value(v)
+            if crate::front::mir::interpolant_is_rust_heap_string(graph, v))
+    })
+}
+
+fn phi_joins(
     graph: &crate::model::FunctionGraph,
     var: &crate::flowspace::model::Variable,
     visited: &mut Vec<u64>,
+    is_definition: &impl Fn(&LinkArg) -> bool,
 ) -> bool {
-    use crate::model::LinkArg;
     if visited.contains(&var.id()) {
         return false;
     }
@@ -24643,14 +24707,12 @@ fn phi_joins_rstr_str_visited(
         .iter()
         .flat_map(|block| &block.exits)
         .filter(|link| link.target == owner)
-        .any(|link| match link.args.get(pos) {
-            Some(LinkArg::Value(v)) => {
-                operand_is_rstr_str(graph, v) || phi_joins_rstr_str_visited(graph, v, visited)
-            }
-            Some(LinkArg::Const(c)) => {
-                matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_))
-            }
-            None => false,
+        .any(|link| {
+            link.args.get(pos).is_some_and(|arg| {
+                is_definition(arg)
+                    || matches!(arg, LinkArg::Value(v)
+                        if phi_joins(graph, v, visited, is_definition))
+            })
         })
 }
 
@@ -47516,6 +47578,121 @@ mod tests {
             }
             other => panic!("expected LoweredBlackholeOp, got {other:?}"),
         }
+    }
+
+    /// The buffer address and the length of a rust-heap `String` are words
+    /// of its header (`rlist.py` `ll_items` / `ll_length`); an rstr `STR`
+    /// keeps `rffi.get_raw_address_of_string` and `ll_strlen`.
+    #[test]
+    fn rust_heap_string_window_words_are_header_loads() {
+        let word = crate::layout::target_word_size();
+        for (leaf, header_word) in [
+            (
+                crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING,
+                majit_ir::rvec::VEC_PTR_WORD,
+            ),
+            ("__strlen", majit_ir::rvec::VEC_LEN_WORD),
+        ] {
+            let target = CallTarget::function_path([leaf]);
+            let rewrite = |is_str: bool| {
+                let (mut graph, s) = rust_string_str_graph();
+                if is_str {
+                    crate::front::mir::stamp_as_rstr_str(&s);
+                }
+                let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+                let op = SpaceOperation {
+                    result: Some(result.clone()),
+                    kind: OpKind::Call {
+                        target: target.clone(),
+                        args: crate::model::call_args(vec![s.clone()]),
+                        result_ty: ValueType::Int,
+                    },
+                };
+                let config = GraphTransformConfig::default();
+                let rewritten = Transformer::new(&config).rewrite_op_direct_call(
+                    &op,
+                    &target,
+                    std::slice::from_ref(&s),
+                    &ValueType::Int,
+                    leaf,
+                    &mut graph,
+                );
+                let ops = match rewritten {
+                    RewriteResult::Replace(ops) => ops,
+                    _ => vec![op],
+                };
+                (s, result, ops)
+            };
+
+            let (s, result, ops) = rewrite(false);
+            let [cast, offset, load] = ops.as_slice() else {
+                panic!("{leaf}: cast, offset and load: {ops:?}");
+            };
+            assert!(
+                matches!(&cast.kind, OpKind::UnaryOp { op, operand, .. }
+                    if op == "cast_ptr_to_int" && *operand == s),
+                "{leaf}: {cast:?}"
+            );
+            let header_offset = majit_ir::rvec::vec_word_offset(header_word, word) as i64;
+            assert!(
+                matches!(offset.kind, OpKind::ConstInt(n) if n == header_offset),
+                "{leaf}: {offset:?}"
+            );
+            assert!(
+                matches!(&load.kind, OpKind::RawLoad { base, offset: at, itemsize, .. }
+                    if Some(base) == cast.result.as_ref()
+                        && Some(at) == offset.result.as_ref()
+                        && *itemsize == word),
+                "{leaf}: {load:?}"
+            );
+            assert_eq!(load.result, Some(result));
+
+            let (_, _, ops) = rewrite(true);
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op.kind, OpKind::RawLoad { .. })),
+                "{leaf} of Ptr(STR) is not a header load: {ops:?}"
+            );
+        }
+    }
+
+    /// A join of a rust-heap `String` header with an rstr `STR` has no
+    /// single layout, so neither word of it can be read.
+    #[test]
+    fn strlen_of_a_string_header_joined_with_str_aborts() {
+        let (mut graph, header) = rust_string_str_graph();
+        let start = graph.startblock;
+        let str_var = graph
+            .push_op_var(start, OpKind::ConstStr(b"x".to_vec()), true)
+            .unwrap();
+        crate::front::mir::stamp_as_rstr_str(&str_var);
+        let cond = graph.push_op_var(start, OpKind::ConstInt(1), true).unwrap();
+        let (join, inputs) = graph.create_block_with_arg_vars(1);
+        let joined = inputs[0].clone();
+        FunctionGraph::set_concretetype_of_inline(&joined, ConcreteType::GcRef);
+        graph.set_branch(start, cond, join, vec![header], join, vec![str_var]);
+        let target = CallTarget::function_path(["__strlen"]);
+        let op = SpaceOperation {
+            result: Some(graph.alloc_value_var_with_type(ConcreteType::Signed)),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![joined.clone()]),
+                result_ty: ValueType::Int,
+            },
+        };
+        let config = GraphTransformConfig::default();
+        let RewriteResult::Replace(ops) = Transformer::new(&config).rewrite_op_direct_call(
+            &op,
+            &target,
+            std::slice::from_ref(&joined),
+            &ValueType::Int,
+            "joined",
+            &mut graph,
+        ) else {
+            panic!("expected Replace");
+        };
+        assert!(matches!(ops[0].kind, OpKind::Abort { .. }), "{ops:?}");
+        assert!(matches!(ops[1].kind, OpKind::ConstInt(0)), "{ops:?}");
     }
 
     /// `jtransform.py:116-118` + `:176-179
