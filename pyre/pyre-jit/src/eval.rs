@@ -9924,8 +9924,6 @@ fn list_extend_maybe_compile_and_run(
         procedure_token,
         strategy_type,
         greenkey,
-        w_iterator,
-        w_list,
         i,
         root_base,
     )
@@ -10086,9 +10084,6 @@ fn update_set_maybe_compile_and_run(
         procedure_token,
         strategy,
         tp,
-        w_iter,
-        w_set,
-        w_item,
         wrap_hash_error,
         root_base,
     )
@@ -10133,7 +10128,7 @@ fn filter_merge_point_jit(
     callable_greenkey: pyre_object::PyObjectRef,
     greenkey: pyre_object::PyObjectRef,
     w_iterable: pyre_object::PyObjectRef,
-    w_predicate: pyre_object::PyObjectRef,
+    _w_predicate: pyre_object::PyObjectRef,
     root_base: i64,
 ) -> Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> {
     if !driver_jit_enabled() {
@@ -10217,8 +10212,6 @@ fn filter_merge_point_jit(
         reverse,
         callable_greenkey,
         greenkey,
-        w_iterable,
-        w_predicate,
         root_base,
     )
 }
@@ -10309,8 +10302,6 @@ fn unpack_into_merge_point_jit(
         tracing,
         procedure_token,
         pycode,
-        w_gen,
-        w_list,
         root_base,
     )
 }
@@ -13149,8 +13140,6 @@ fn drive_list_extend_trace(
     procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
     strategy_type: i64,
     greenkey_raw: pyre_object::PyObjectRef,
-    w_iterator: pyre_object::PyObjectRef,
-    w_list: pyre_object::PyObjectRef,
     count: i64,
     portal_root_base: i64,
 ) -> Result<Option<Result<i64, pyre_interpreter::PyError>>, ListExtendContinue> {
@@ -13167,7 +13156,7 @@ fn drive_list_extend_trace(
         };
 
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[greenkey_raw, w_iterator, w_list]);
+    let base = roots.pin_roots(&[greenkey_raw]);
     let (driver, _) = driver_pair();
     let jd_no = jitcode
         .jitdriver_sd()
@@ -13178,6 +13167,16 @@ fn drive_list_extend_trace(
         .is_some_and(|cell| cell.is_tracing())
     {
         return Ok(None);
+    }
+    // warmstate.py bound_reached steps 1-3 before MetaInterp() /
+    // NestedTraceGuard::enter.
+    if tracing {
+        let gk =
+            pyre_jit_trace::extend_state::list_extend_green_key(strategy_type, roots.get(base));
+        let live_values = pyre_jit_trace::extend_state::jd3_live_values_at(portal_root_base, count);
+        if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
+            return Ok(None);
+        }
     }
     let mut driver = NestedTraceGuard::enter(driver);
     let greenkey_raw = roots.get(base);
@@ -13228,7 +13227,10 @@ fn drive_list_extend_trace(
         // `majit_gc::shadow_stack`, which is not `gc_roots`. FINISH
         // `root_scope_close_word` truncates `list_slot`; this pin stays
         // live for the length delta on that path.
-        let list_pin = majit_metainterp::GreenRefPin::pin_one(roots.get(base + 2) as usize);
+        // `list_extend_portal` pins `[w_iterator, w_list, greenkey]`.
+        let list_pin = majit_metainterp::GreenRefPin::pin_one(
+            pyre_object::gc_roots::shadow_stack_get(portal_root_base as usize + 1) as usize,
+        );
         drop(roots);
         // `jd3_live_values_at`: items_slot is `root_base + 1` (the pinned list).
         let list_slot = portal_root_base as usize + 1;
@@ -13912,9 +13914,6 @@ fn drive_update_set_trace(
     procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
     strategy: i64,
     tp_raw: pyre_object::PyObjectRef,
-    w_iter: pyre_object::PyObjectRef,
-    w_set: pyre_object::PyObjectRef,
-    w_item: pyre_object::PyObjectRef,
     wrap_hash_error: i64,
     portal_root_base: i64,
 ) -> Result<Option<Result<i64, pyre_interpreter::PyError>>, UpdateSetContinue> {
@@ -13931,7 +13930,7 @@ fn drive_update_set_trace(
         };
 
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[tp_raw, w_iter, w_set, w_item]);
+    let base = roots.pin_roots(&[tp_raw]);
     let (driver, _) = driver_pair();
     let jd_no = jitcode
         .jitdriver_sd()
@@ -13985,6 +13984,14 @@ fn drive_update_set_trace(
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
         pyre_interpreter::call::clear_call_error();
         return result;
+    }
+    // warmstate.py bound_reached steps 1-3 before MetaInterp() /
+    // NestedTraceGuard::enter.
+    let gk = pyre_jit_trace::update_set_state::update_set_green_key(strategy, roots.get(base));
+    let live_values =
+        pyre_jit_trace::update_set_state::jd8_live_values_at(portal_root_base, wrap_hash_error);
+    if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
+        return Ok(None);
     }
     let mut driver = NestedTraceGuard::enter(driver);
     let tp_raw = roots.get(base);
@@ -14214,8 +14221,6 @@ fn drive_filter_trace(
     reverse: i64,
     callable_greenkey: pyre_object::PyObjectRef,
     greenkey_raw: pyre_object::PyObjectRef,
-    w_iterable: pyre_object::PyObjectRef,
-    w_predicate: pyre_object::PyObjectRef,
     portal_root_base: i64,
 ) -> Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> {
     use majit_metainterp::BackEdgeAction;
@@ -14230,7 +14235,7 @@ fn drive_filter_trace(
     };
 
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[callable_greenkey, greenkey_raw, w_iterable, w_predicate]);
+    let base = roots.pin_roots(&[callable_greenkey, greenkey_raw]);
     let (driver, _) = driver_pair();
     let jd_no = jitcode
         .jitdriver_sd()
@@ -14242,11 +14247,22 @@ fn drive_filter_trace(
     {
         return None;
     }
+    // warmstate.py bound_reached steps 1-3 before MetaInterp() /
+    // NestedTraceGuard::enter.
+    if tracing {
+        let gk = pyre_jit_trace::filter_state::filter_green_key(
+            reverse,
+            roots.get(base),
+            roots.get(base + 1),
+        );
+        let live_values = pyre_jit_trace::filter_state::jd4_live_values_at(portal_root_base);
+        if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
+            return None;
+        }
+    }
     let mut driver = NestedTraceGuard::enter(driver);
     let callable_greenkey = roots.get(base);
     let greenkey_raw = roots.get(base + 1);
-    let _w_iterable = roots.get(base + 2);
-    let _w_predicate = roots.get(base + 3);
     let live_values = pyre_jit_trace::filter_state::jd4_live_values_at(portal_root_base);
     let gk =
         pyre_jit_trace::filter_state::filter_green_key(reverse, callable_greenkey, greenkey_raw);
@@ -14741,8 +14757,6 @@ fn drive_unpack_into_trace(
     tracing: bool,
     procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
     pycode: pyre_object::PyObjectRef,
-    w_gen: pyre_object::PyObjectRef,
-    w_list: pyre_object::PyObjectRef,
     portal_root_base: i64,
 ) -> Option<Result<(), pyre_interpreter::PyError>> {
     use majit_metainterp::BackEdgeAction;
@@ -14758,7 +14772,7 @@ fn drive_unpack_into_trace(
         };
 
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[pycode, w_gen, w_list]);
+    let base = roots.pin_roots(&[pycode]);
     let (driver, _) = driver_pair();
     let jd_no = jitcode
         .jitdriver_sd()
@@ -14770,10 +14784,18 @@ fn drive_unpack_into_trace(
     {
         return None;
     }
+    // warmstate.py bound_reached steps 1-3 before MetaInterp() /
+    // NestedTraceGuard::enter.
+    if tracing {
+        let gk = pyre_jit_trace::unpack_into_state::unpack_into_green_key(roots.get(base));
+        let live_values =
+            pyre_jit_trace::unpack_into_state::unpack_into_live_values_at(portal_root_base);
+        if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
+            return None;
+        }
+    }
     let mut driver = NestedTraceGuard::enter(driver);
     let pycode = roots.get(base);
-    let _w_gen = roots.get(base + 1);
-    let _w_list = roots.get(base + 2);
     let mut live_values =
         pyre_jit_trace::unpack_into_state::unpack_into_live_values_at(portal_root_base);
     let gk = pyre_jit_trace::unpack_into_state::unpack_into_green_key(pycode);
