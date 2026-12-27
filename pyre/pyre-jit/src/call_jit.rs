@@ -5323,6 +5323,8 @@ enum NovablePortal {
     UnpackInto,
     /// `update_set_driver`.
     UpdateSet,
+    /// `unpackiterable_driver`.
+    UnpackIterable,
 }
 
 impl NovablePortal {
@@ -5333,6 +5335,7 @@ impl NovablePortal {
             pyre_jit_trace::filter_state::FILTER_JD_INDEX => Some(Self::Filter),
             pyre_jit_trace::unpack_into_state::UNPACK_INTO_JD_INDEX => Some(Self::UnpackInto),
             pyre_jit_trace::update_set_state::UPDATE_SET_JD_INDEX => Some(Self::UpdateSet),
+            pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX => Some(Self::UnpackIterable),
             _ => None,
         }
     }
@@ -5344,6 +5347,7 @@ impl NovablePortal {
             Self::Filter => pyre_jit_trace::filter_state::FILTER_JD_INDEX,
             Self::UnpackInto => pyre_jit_trace::unpack_into_state::UNPACK_INTO_JD_INDEX,
             Self::UpdateSet => pyre_jit_trace::update_set_state::UPDATE_SET_JD_INDEX,
+            Self::UnpackIterable => pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX,
         }
     }
 }
@@ -5781,6 +5785,13 @@ fn trace_bridge_via_interpret(
                     tp: PY_NULL,
                     strategy: 0,
                 },
+                green_key,
+                &mainjitcode,
+            );
+        }
+        NovablePortal::UnpackIterable => {
+            return walk_int_red_bridge(
+                pyre_jit_trace::unpack_state::UnpackJitState { greenkey: PY_NULL },
                 green_key,
                 &mainjitcode,
             );

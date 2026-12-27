@@ -75,13 +75,13 @@ impl JitCodeSym for UnpackSym {
     fn set_redboxes(&mut self, redboxes: &[(OpRef, Type)]) {
         // pyjitpl.py opimpl_jit_merge_point → reached_loop_header redboxes
         if let Some(&(op, _)) = redboxes.first() {
-            self.root_base = op;
+            self.save_point = op;
         }
         if let Some(&(op, _)) = redboxes.get(1) {
-            self.items_slot = op;
+            self.root_base = op;
         }
         if let Some(&(op, _)) = redboxes.get(2) {
-            self.save_point = op;
+            self.items_slot = op;
         }
     }
 }
@@ -255,6 +255,32 @@ mod tests {
     use majit_jitcode::jitcode::BhDescr;
     use majit_metainterp::warmstate::WarmEnterState;
     use majit_metainterp::{JitCode, RuntimeBhDescr};
+
+    #[test]
+    fn set_redboxes_follows_the_live_value_order() {
+        // pyjitpl.py `opimpl_jit_merge_point` reads the live `%I`/`%R`
+        // boxes and `reached_loop_header` / `compile_loop` uses
+        // `live_arg_boxes = greenboxes + redboxes`. The CloseLoop JUMP is
+        // `collect_jump_args`, so `set_redboxes` must replace the portal
+        // InputArgs with the loop-carried values the body just wrote.
+        let meta = UnpackJitState { greenkey: PY_NULL }.build_meta(0, &PyreEnv);
+        let mut sym = UnpackJitState::create_sym(&meta, 0);
+        let save_point = OpRef::input_arg_typed(10, Type::Int);
+        let root_base = OpRef::input_arg_typed(11, Type::Int);
+        let items_slot = OpRef::input_arg_typed(12, Type::Int);
+        JitCodeSym::set_redboxes(
+            &mut sym,
+            &[
+                (save_point, Type::Int),
+                (root_base, Type::Int),
+                (items_slot, Type::Int),
+            ],
+        );
+        assert_eq!(
+            UnpackJitState::collect_jump_args(&sym),
+            vec![save_point, root_base, items_slot],
+        );
+    }
 
     #[test]
     fn unpackiterable_green_key_matches_descriptor_green_args_spec() {
