@@ -2157,6 +2157,21 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    /// Bind `value` to `local` (`flowcontext.py` `STORE_FAST`). A cell local keeps its cell pointer; the cell
+    /// takes the value.
+    pub(in crate::front::mir) fn bind_local_word(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        value: Variable,
+    ) -> Result<(), LowerError> {
+        if self.is_cell_local(local) {
+            return self.emit_cell_store(mir_bb, local, value);
+        }
+        self.local_var[local] = Some(LocalValue::One(value));
+        Ok(())
+    }
+
     pub(in crate::front::mir) fn emit_cell_store(
         &mut self,
         mir_bb: usize,
@@ -3360,7 +3375,7 @@ impl<'a> Lowering<'a> {
         // shell; on the payload word it names a field of the
         // payload object.
         if let Some(owner) = self.niche_option_some_payload_owner(place) {
-            self.local_var[owner] = Some(LocalValue::One(loaded));
+            self.bind_local_word(mir_bb, owner, loaded)?;
             return Ok(());
         }
         let PlaceKind::Projection(inner, elem) = &place.kind else {

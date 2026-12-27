@@ -4815,7 +4815,7 @@ impl<'a> Lowering<'a> {
             BorrowReferent::Place { place, locals } => {
                 match &place.kind {
                     PlaceKind::Local(borrowed) => {
-                        self.local_var[*borrowed as usize] = Some(LocalValue::One(value.clone()));
+                        self.bind_local_word(mir_bb, *borrowed as usize, value.clone())?;
                     }
                     PlaceKind::Projection(inner, elem) => {
                         self.with_captured_locals(mir_bb, locals, |this| {
@@ -6078,6 +6078,7 @@ impl<'a> Lowering<'a> {
     /// cell writes `value` (`emit_error_carrier_deref_store`). Independent
     /// copies keep the old word; `shadowcolor.py` `expand_one_pop_roots`
     /// restores each live variable at its reload site (`PyError::reload`).
+    /// A promoted local's cell takes the word.
     fn emit_error_carrier_dest_assignment(
         &mut self,
         mir_bb: usize,
@@ -6085,6 +6086,12 @@ impl<'a> Lowering<'a> {
         mutref_cell: Option<Variable>,
         retagged: Variable,
     ) -> Result<Option<OpKind>, LowerError> {
+        if let Some(local) = dest_local
+            && self.gc_cell_root(local).is_some()
+        {
+            self.emit_cell_store(mir_bb, local, retagged)?;
+            return Ok(None);
+        }
         if let Some(local) = dest_local
             && let Some(root) = self
                 .gc_mut_ref_cell_root(local)

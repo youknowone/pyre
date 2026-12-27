@@ -32623,6 +32623,84 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
     let payload_store_borrow = mk_fn(47, "payload_store_through_a_borrow", payload_store(7));
     let payload_store_rebound_cell =
         next_through_cell(48, "payload_store_through_a_rebound_cell", payload_store(4));
+    let read_deref_r = assign(place(0, &handle_ty), read(deref_r.clone()));
+    let identity_decl = interior_opaque(
+        67,
+        &["core", "convert", "identity"],
+        vec![handle_ty.clone()],
+        handle_ty.clone(),
+    );
+    let merged_read_then_replace_result = merged_then(
+        64,
+        "merged_read_then_replace_result",
+        block(
+            vec![
+                read_deref_r.clone(),
+                assign(
+                    place(10, &mut_ref),
+                    serde_json::json!({"Ref": {
+                        "place": p_field.clone(),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}),
+                ),
+            ],
+            mir_json::call(
+                mir_json::fun(
+                    8,
+                    serde_json::json!({
+                        "regions": [], "types": [handle_ty.clone()],
+                        "const_generics": [], "trait_refs": []
+                    }),
+                ),
+                serde_json::json!([{"Move": place(10, &mut_ref)}, {"Read": b.clone()}]),
+                place(1, &handle_ty),
+                4u64,
+                4u64,
+            ),
+        ),
+    );
+    let merged_read_then_identity_result = merged_then(
+        65,
+        "merged_read_then_identity_result",
+        block(
+            vec![read_deref_r.clone()],
+            mir_json::call(
+                mir_json::fun(
+                    67,
+                    serde_json::json!({
+                        "regions": [], "types": [handle_ty.clone()],
+                        "const_generics": [], "trait_refs": []
+                    }),
+                ),
+                serde_json::json!([{"Read": b.clone()}]),
+                place(1, &handle_ty),
+                4u64,
+                4u64,
+            ),
+        ),
+    );
+    let merged_read_then_payload_store = merged_then(
+        66,
+        "merged_read_then_payload_store",
+        block(
+            vec![
+                read_deref_r,
+                assign(place(11, &raw_ty), read(g_place.clone())),
+                assign(
+                    serde_json::json!({
+                        "kind": {"Projection": [
+                            place(1, &handle_ty),
+                            {"Field": [null, 0]}
+                        ]},
+                        "ty": raw_ty
+                    }),
+                    read(place(11, &raw_ty)),
+                ),
+            ],
+            goto(4),
+        ),
+    );
     let merged_read = merged_then(
         17,
         "merged_read",
@@ -32881,7 +32959,11 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 merged_raw_borrowed,
                 latch_field_borrow_read,
                 latch_field_borrow_store,
-                merged_borrow_after_an_overwritten_unsupported_borrow
+                merged_borrow_after_an_overwritten_unsupported_borrow,
+                merged_read_then_replace_result,
+                merged_read_then_identity_result,
+                merged_read_then_payload_store,
+                identity_decl
             ],
             "trait_decls": [
                 fixture_gctype_trait_decl(),
@@ -34569,6 +34651,207 @@ fn error_carrier_store_through_merged_borrow_writes_the_merged_cell() {
         "merged_store",
         2,
         MergedGcCellUse::Store,
+    );
+}
+
+/// Like [`flatten_merge_roots`], and a join that copies the same cell on
+/// every arm follows that cell instead of treating the phi as a root.
+fn cell_merge_roots(graph: &FunctionGraph, var: &Variable) -> Vec<u64> {
+    let mut stack = vec![var.clone()];
+    let mut roots = Vec::new();
+    let mut seen = Vec::new();
+    while let Some(cur) = stack.pop() {
+        if seen.contains(&cur.id()) {
+            continue;
+        }
+        seen.push(cur.id());
+        let src = single_source(graph, &cur);
+        let incoming = phi_incoming(graph, &src);
+        if incoming.len() > 1 {
+            stack.extend(incoming);
+        } else if let [only] = incoming.as_slice()
+            && only.id() != src.id()
+        {
+            stack.push(only.clone());
+        } else {
+            roots.push(src.id());
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
+fn mut_ref_cell_filled_from_input(graph: &FunctionGraph, input: &Variable) -> Variable {
+    graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::FieldWrite {
+                base, field, value, ..
+            } if is_mut_ref_value_field(field)
+                && value.as_variable().map(Variable::id) == Some(input.id()) =>
+            {
+                Some(base.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "start fills a MutRef cell from input {}; ops={:?}",
+                input.id(),
+                graph_ops(graph)
+            )
+        })
+}
+
+fn assert_promoted_local_keeps_its_cell(
+    llbc: &Llbc,
+    name: &str,
+    stored_from: impl Fn(&FunctionGraph, &Variable) -> bool,
+) {
+    for framestate in [true, false] {
+        let graph = lower_fixture_in_one_mode(llbc, name, framestate)
+            .unwrap_or_else(|err| panic!("{name} (framestate {framestate}) must lower: {err:?}"));
+        let ops = graph_ops(&graph);
+        let start = graph.block(graph.startblock);
+        let ctors = mut_ref_ctors_in_start(&graph);
+        assert_eq!(
+            ctors.len(),
+            2,
+            "{name} (framestate {framestate}): two MutRef constructors in the start block; ops={ops:?}"
+        );
+        let ctor_ids: Vec<u64> = ctors.iter().map(Variable::id).collect();
+        let a_cell = mut_ref_cell_filled_from_input(&graph, &start.inputargs[0]);
+        assert!(
+            ctor_ids.contains(&a_cell.id()),
+            "{name} (framestate {framestate}): the cell of a is a start constructor; a_cell={} ctors={ctor_ids:?} ops={ops:?}",
+            a_cell.id()
+        );
+        for op in &ops {
+            let base = match &op.kind {
+                OpKind::FieldRead { base, field, .. } | OpKind::FieldWrite { base, field, .. }
+                    if is_mut_ref_value_field(field) =>
+                {
+                    base
+                }
+                _ => continue,
+            };
+            let roots = cell_merge_roots(&graph, base);
+            assert!(
+                !roots.is_empty() && roots.iter().all(|id| ctor_ids.contains(id)),
+                "{name} (framestate {framestate}): every MutRef value FieldRead/FieldWrite base is a cell; roots={roots:?} ctors={ctor_ids:?} op={:?} ops={ops:?}",
+                op.kind
+            );
+        }
+        let stored = ops.iter().find_map(|op| {
+            let in_start = start.operations.iter().any(|o| std::ptr::eq(o, *op));
+            if in_start {
+                return None;
+            }
+            match &op.kind {
+                OpKind::FieldWrite {
+                    base, field, value, ..
+                } if is_mut_ref_value_field(field)
+                    && cell_merge_roots(&graph, base) == [a_cell.id()] =>
+                {
+                    value.as_variable().cloned()
+                }
+                _ => None,
+            }
+        });
+        let stored = stored.unwrap_or_else(|| {
+            panic!(
+                "{name} (framestate {framestate}): a FieldWrite of value outside start stores into the cell of a; a_cell={} ops={ops:?}",
+                a_cell.id()
+            )
+        });
+        assert!(
+            stored_from(&graph, &stored),
+            "{name} (framestate {framestate}): the value stored into the cell of a matches the assignment; stored={} ops={ops:?}",
+            stored.id()
+        );
+        let returned = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .find(|link| link.target == graph.returnblock)
+            .and_then(|link| link.args.first()?.as_variable().cloned())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name} (framestate {framestate}): a block links a value to the return block; ops={ops:?}"
+                )
+            });
+        let src = single_source(&graph, &returned);
+        let from_a_cell = ops.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { base, field, .. } if is_mut_ref_value_field(field) => {
+                op.result.as_ref().map(Variable::id) == Some(src.id())
+                    && cell_merge_roots(&graph, base) == [a_cell.id()]
+            }
+            _ => false,
+        });
+        assert!(
+            from_a_cell,
+            "{name} (framestate {framestate}): the returned value is FieldRead value of the cell of a; returned={} src={} a_cell={} ops={ops:?}",
+            returned.id(),
+            src.id(),
+            a_cell.id()
+        );
+    }
+}
+
+/// `r = if c { &mut a } else { &mut b }; _0 = *r; t = &mut (*p).f; a = replace(t, b); return a`.
+#[test]
+fn mem_replace_result_assigned_to_a_promoted_local_is_stored_in_its_cell() {
+    assert_promoted_local_keeps_its_cell(
+        &gc_mut_ref_borrow_referent_fixture(),
+        "merged_read_then_replace_result",
+        |graph, stored| {
+            let src = single_source(graph, stored);
+            graph_ops(graph).iter().any(|op| {
+                op.result.as_ref().map(Variable::id) == Some(src.id())
+                    && matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "f")
+            })
+        },
+    );
+}
+
+/// `r = if c { &mut a } else { &mut b }; _0 = *r; a = identity(b); return a`.
+#[test]
+fn identity_result_assigned_to_a_promoted_local_is_stored_in_its_cell() {
+    let llbc = gc_mut_ref_borrow_referent_fixture();
+    assert_promoted_local_keeps_its_cell(
+        &llbc,
+        "merged_read_then_identity_result",
+        |graph, stored| {
+            let src = single_source(graph, stored);
+            let b_cell =
+                mut_ref_cell_filled_from_input(graph, &graph.block(graph.startblock).inputargs[1]);
+            graph_ops(graph).iter().any(|op| match &op.kind {
+                OpKind::FieldRead { base, field, .. } if is_mut_ref_value_field(field) => {
+                    op.result.as_ref().map(Variable::id) == Some(src.id())
+                        && cell_merge_roots(graph, base) == [b_cell.id()]
+                }
+                _ => false,
+            })
+        },
+    );
+}
+
+/// `r = if c { &mut a } else { &mut b }; _0 = *r; word = (*p).g; a.0 = word; return a`.
+#[test]
+fn error_carrier_payload_store_to_a_promoted_local_is_stored_in_its_cell() {
+    assert_promoted_local_keeps_its_cell(
+        &gc_mut_ref_borrow_referent_fixture_of(&["error", "PyError"]),
+        "merged_read_then_payload_store",
+        |graph, stored| {
+            let src = single_source(graph, stored);
+            graph_ops(graph).iter().any(|op| {
+                op.result.as_ref().map(Variable::id) == Some(src.id())
+                    && matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "g")
+            })
+        },
     );
 }
 
@@ -88034,6 +88317,94 @@ fn mut_raw_pointer_local_borrow_is_copied_in_and_out() {
         ops.iter()
             .any(|op| matches!(&op.kind, OpKind::RawFree { .. })),
         "the cell is freed; ops=\n{dump}"
+    );
+}
+
+/// `n = identity(x); observe(&mut n); n`. Identity is inlined; `n` is a raw
+/// cell because the residual call takes its address.
+#[test]
+fn inlined_call_result_assigned_to_a_raw_cell_local_is_stored_in_its_cell() {
+    let i64_ty = interior_i64();
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let n_place = interior_place(2, &i64_ty);
+    let p_place = interior_place(3, &mut_i64);
+    let caller = interior_caller(
+        "assign_then_borrow",
+        1,
+        vec![i64_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("x"), &i64_ty),
+            interior_local(2, Some("n"), &i64_ty),
+            interior_local(3, Some("p"), &mut_i64),
+            interior_local(4, Some("call_ret"), &unit),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(1, &i64_ty))],
+                    n_place.clone(),
+                    1,
+                    3,
+                    vec![i64_ty.clone()],
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    p_place.clone(),
+                    interior_mut_ref_rvalue(n_place.clone()),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(p_place)],
+                    interior_place(4, &unit),
+                    2,
+                    3,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(n_place),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let identity = interior_opaque(
+        1,
+        &["core", "convert", "identity"],
+        vec![i64_ty.clone()],
+        i64_ty.clone(),
+    );
+    let observe = interior_opaque(2, &["fixture", "observe"], vec![mut_i64], unit);
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, identity, observe]);
+    let graph = crate::test_support::lower_function(&llbc, "assign_then_borrow")
+        .expect("lower n = identity(x); observe(&mut n)");
+    let ops = graph_ops(&graph);
+    let dump = dump_graph_ops(&graph);
+    let cell = assert_scoped_raw_cell(&graph);
+    let x = graph_whole_input(&graph, 1, &dump);
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::RawStore { base, value, .. } if base == cell => {
+                value == x || single_source(&graph, value).id() == x.id()
+            }
+            _ => false,
+        }),
+        "identity result is RawStore'd into the cell; ops=\n{dump}"
+    );
+    assert!(
+        ops.iter().all(|op| match &op.kind {
+            OpKind::RawLoad { base, .. } | OpKind::RawStore { base, .. } => base != x,
+            _ => true,
+        }),
+        "no RawLoad/RawStore uses the value as the cell; ops=\n{dump}"
     );
 }
 

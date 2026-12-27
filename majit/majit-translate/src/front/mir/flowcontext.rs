@@ -369,6 +369,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// current call terminator is lowering (see
     /// [`Self::owner_root_reroot_call`]).
     pub(in crate::front::mir) owner_root_reroot: Option<CallPayload>,
+    /// Cell local the current assignment or call writes, with its cell pointer.
+    /// A lowering that binds the result directly leaves the value in `local_var`;
+    /// `settle_assigned_cell` stores it in the cell.
+    pub(in crate::front::mir) assigned_cell: Option<(usize, Variable)>,
     pub(in crate::front::mir) block_entry_local_var: Vec<PackedLocalRow>,
     /// Fresh block-input id → the predecessor Variable `FrameState.copy`
     /// minted it from. The target body is lowered before pass 2 writes
@@ -3235,6 +3239,7 @@ impl<'a> Lowering<'a> {
             root_bracket,
             owner_root: analyze_owner_roots(body, llbc),
             owner_root_reroot: None,
+            assigned_cell: None,
             pending_vec_frees: Vec::new(),
             erased_gc_root_locals,
             gc_root_effects: None,
@@ -4977,6 +4982,7 @@ impl<'a> Lowering<'a> {
         let bb: &BasicBlock = &self.body.body()[mir_bb];
         let row = self.block_id.row(mir_bb);
         self.local_var = self.hydrate_row(&self.block_entry_local_var[row]);
+        self.assigned_cell = None;
         // `FrameState.copy` mints a fresh Variable per slot
         // (`framestate.py` `_copy` / `Variable(v)`) and leaves
         // `concretetype` unset. Stamp `Ptr(STR)` from the local's
@@ -6207,6 +6213,46 @@ impl<'a> Lowering<'a> {
         Ok(!self.multi_assigned_locals.contains(&dest_local))
     }
 
+    pub(in crate::front::mir) fn open_assigned_cell(&mut self, local: usize) {
+        self.assigned_cell = if self.is_cell_local(local) {
+            match self.local_var.get(local) {
+                Some(Some(LocalValue::One(ptr))) => Some((local, ptr.clone())),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    }
+
+    fn settle_assigned_cell(&mut self, mir_bb: usize) -> Result<(), LowerError> {
+        let Some((local, ptr)) = self.assigned_cell.clone() else {
+            return Ok(());
+        };
+        let bound = self.local_var.get(local).and_then(Clone::clone);
+        match bound {
+            None => Ok(()),
+            Some(LocalValue::One(v) | LocalValue::Impossible(v)) if v == ptr => Ok(()),
+            Some(LocalValue::One(value) | LocalValue::Impossible(value)) => {
+                let bb = self.emit_bb(mir_bb);
+                // A diamond reserves the destination with a placeholder that no
+                // operation defines (`remap_diamond_goto_args`).
+                if !self.graph.variable_defined_in_block(bb, &value)
+                    || !self.graph.variable_defined_in_block(bb, &ptr)
+                {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: value of cell local {local} is not defined in the block that stores it"
+                    )));
+                }
+                self.assigned_cell = None;
+                self.local_var[local] = Some(LocalValue::One(ptr));
+                self.emit_cell_store(mir_bb, local, value)
+            }
+            Some(_) => Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: cell local {local} bound to a value that is not one word"
+            ))),
+        }
+    }
+
     pub(in crate::front::mir) fn lower_assign(
         &mut self,
         mir_bb: usize,
@@ -6221,14 +6267,26 @@ impl<'a> Lowering<'a> {
         // `r = &mut (*r).next` resolves the borrowed place with the word `r`
         // held before the assignment, and reads that word as what it was
         // (`flowcontext.py` `STORE_FAST` replaces the local last).
-        let borrowed = match dest.kind {
-            PlaceKind::Local(local) if self.gc_mut_ref_locals.contains(local as usize) => {
-                let local = local as usize;
+        let dest_local = match dest.kind {
+            PlaceKind::Local(local) => Some(local as usize),
+            _ => None,
+        };
+        let borrowed = match dest_local {
+            Some(local) if self.gc_mut_ref_locals.contains(local) => {
                 Some((local, self.borrow_referent_of_rvalue(local, &rvalue)))
             }
             _ => None,
         };
+        if let Some(local) = dest_local {
+            self.open_assigned_cell(local);
+        } else {
+            self.assigned_cell = None;
+        }
         self.lower_assign_value(mir_bb, dest, rvalue)?;
+        if dest_local.is_some() {
+            self.settle_assigned_cell(mir_bb)?;
+            self.assigned_cell = None;
+        }
         if let Some((local, referent)) = borrowed {
             self.record_borrow_referent(local, referent);
         }
@@ -7969,6 +8027,7 @@ impl<'a> Lowering<'a> {
         from_bb: usize,
         target_bb: usize,
     ) -> Result<Vec<Variable>, LowerError> {
+        self.settle_assigned_cell(from_bb)?;
         self.apply_terminator_whole_owner(from_bb);
         // A place `drop_unvalued_index_local` removed from `block_live_in`
         // is absent here. `ll_setitem_fast` has no loaded item to pass.
