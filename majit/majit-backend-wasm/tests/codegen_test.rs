@@ -1668,13 +1668,13 @@ fn guard_exit_one_home_stays_inline() {
     assert!(!body_has_loop(&bodies[0]));
 }
 
-/// A homed Ref failarg is spilled from its wasm local (`emit_resolve`), not
-/// from `i64.load` of the home. x86 `regalloc.py` `locs_for_fail` /
-/// `assembler.py` `_build_failure_recovery` / `genop_guard_*` read failargs
-/// from their current locations. The collecting call still reloads the home
-/// into the local; the guard-exit store must not load that offset again.
+/// x86 `regalloc.py` `locs_for_fail` / `assembler.py`
+/// `_build_failure_recovery` / `genop_guard_*` read failargs from their
+/// current locations. A Ref live across a collecting call is in the frame
+/// only until an operation reads it, so the exit spills it from its home and
+/// the passing path loads nothing.
 #[test]
-fn homed_ref_failarg_resolves_from_the_local() {
+fn homed_ref_failarg_resolves_from_the_home_after_a_call() {
     let bytes = guard_exit_module(1, true, 0);
     validate_wasm(&bytes);
     let frame = codegen::FrameGeometry::compact(8, 4, 0, 0);
@@ -1700,8 +1700,8 @@ fn homed_ref_failarg_resolves_from_the_local() {
         )
     });
     assert!(
-        !home_then_spill,
-        "the guard-exit path must not i64.load the homed failarg at {home}"
+        home_then_spill,
+        "the guard-exit path loads the homed failarg at {home}"
     );
 }
 
@@ -15787,7 +15787,8 @@ fn void_force_call_store_does_not_skip_a_live_ref_whose_id_equals_the_void_count
 
 /// Two residual CALLs with one Ref live across both: `_sync_var_to_stack` /
 /// `before_call` store the home once, before the first. The second call's
-/// gcmap still marks it; the local is reloaded after both.
+/// gcmap still marks it. Neither call reloads the local: FINISH is the first
+/// to read it, and it reads what the second call left in the home.
 #[test]
 fn consecutive_collecting_calls_store_a_live_ref_home_once() {
     let arena = CompileArena::new();
@@ -15818,8 +15819,8 @@ fn consecutive_collecting_calls_store_a_live_ref_home_once() {
     );
     assert_eq!(
         count_ofs(&loads, home),
-        2,
-        "the local is reloaded after both calls: {loads:?}"
+        1,
+        "FINISH loads the home, the calls do not: {loads:?}"
     );
 
     const LIVE: i64 = 0x4000;
@@ -15893,6 +15894,164 @@ fn consecutive_collecting_calls_store_a_live_ref_home_once() {
     assert_eq!(*store.data(), 2, "both residual calls ran");
 }
 
+/// Where the header of [`run_moving_loop`] gets its Ref from.
+#[derive(Clone, Copy, PartialEq)]
+enum LoopRef {
+    LabelArg,
+    /// Live into the LABEL without being its argument, so no back edge
+    /// rebinds its local.
+    LiveIn,
+}
+
+/// `loop: call(); i += 1; guard(i < 3); [guard(i != 2)]; jump`, with a call
+/// that moves the one live Ref: it adds 8 to every copy it finds in the home.
+/// With `region` the second guard is there, and its bridge is merged as an
+/// inlined region that closes at the header. Returns the Ref the exit spills.
+fn run_moving_loop(kind: LoopRef, region: bool) -> i64 {
+    const LIVE: i64 = 0x4000;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(2, false);
+    let p0 = OpRef::input_arg_ref(0);
+    let i0 = OpRef::input_arg_int(1);
+    let i3 = OpRef::int_op(3);
+    let header_args = |i: OpRef, p: OpRef| match kind {
+        LoopRef::LabelArg => vec![rb(p), rb(i)],
+        LoopRef::LiveIn => vec![rb(i)],
+    };
+    let label = Op::new(OpCode::Label, &header_args(i0, p0));
+    label.setdescr(descr.clone());
+    let jump = Op::new(OpCode::Jump, &header_args(i3, p0));
+    jump.setdescr(descr.clone());
+    let mut ops = vec![
+        label,
+        collecting_may_force_i(OpRef::int_op(2), 1, &arena),
+        make_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)], i3, &arena),
+        make_op(
+            OpCode::IntLt,
+            &[i3, OpRef::const_int(3)],
+            OpRef::int_op(4),
+            &arena,
+        ),
+        make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &[p0, i3], &arena),
+    ];
+    let mut regions = Vec::new();
+    if region {
+        ops.push(make_op(
+            OpCode::IntNe,
+            &[i3, OpRef::const_int(2)],
+            OpRef::int_op(5),
+            &arena,
+        ));
+        ops.push(make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(5)],
+            &[p0, i3],
+            &arena,
+        ));
+        let region_jump = Op::new(
+            OpCode::Jump,
+            &header_args(OpRef::input_arg_int(11), OpRef::input_arg_ref(10)),
+        );
+        region_jump.setdescr(descr);
+        let region_ops = vec![region_jump];
+        regions.push(codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 1,
+            outside_loop: false,
+            param_dispatch: false,
+            trace_id: 1,
+            inputargs: vec![
+                InputArg::from_type_rc(Type::Ref, 10),
+                InputArg::from_type_rc(Type::Int, 11),
+            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        });
+    }
+    ops.push(jump);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Ref, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let label_refs = codegen::label_ref_capture_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, regions, std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(12, 4, label_refs, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0) as usize;
+    let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).unwrap();
+    validate_wasm(&bytes);
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, 0usize);
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let callee = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, usize>| -> i64 {
+            *caller.data_mut() += 1;
+            let mut word = [0; 8];
+            memory.read(&caller, home, &mut word).unwrap();
+            let moved = i64::from_le_bytes(word) + 8;
+            memory
+                .write(&mut caller, home, &moved.to_le_bytes())
+                .unwrap();
+            0
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(callee)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &LIVE.to_le_bytes(),
+        )
+        .unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(*store.data(), 3, "the loop calls three times");
+    let mut word = [0; 8];
+    memory
+        .read(&store, codegen::FRAME_SLOT_BASE as usize, &mut word)
+        .unwrap();
+    i64::from_le_bytes(word) - LIVE
+}
+
+/// A Ref that a call moved is read at its new address by the exit, by the back
+/// edge, and by the next iteration, whichever way it reaches the header.
+#[test]
+fn a_ref_moved_by_a_call_in_a_loop_is_never_read_from_before_the_call() {
+    for kind in [LoopRef::LabelArg, LoopRef::LiveIn] {
+        for region in [false, true] {
+            assert_eq!(
+                run_moving_loop(kind, region),
+                24,
+                "label arg: {}, inlined region: {region}",
+                kind == LoopRef::LabelArg
+            );
+        }
+    }
+}
+
 /// Call, inlined `CallMallocNursery` (overflow arm only), call. p0 is clean
 /// from the first call so the second skips it; a Ref defined after the first
 /// call is stored at the second.
@@ -15947,8 +16106,8 @@ fn collecting_call_after_inlined_malloc_skips_clean_and_stores_new_ref() {
     );
     assert_eq!(
         count_ofs(&loads, home0),
-        3,
-        "p0 reloads after both residual calls and on the malloc overflow arm: {loads:?}"
+        1,
+        "p0 stays in the frame from the first call to FINISH: {loads:?}"
     );
 }
 

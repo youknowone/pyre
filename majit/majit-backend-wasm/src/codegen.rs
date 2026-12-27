@@ -956,6 +956,117 @@ enum GcmapCtrl {
     If(i64),
 }
 
+/// The Refs whose current value is in the frame only: a collecting call has
+/// run since their wasm local was written, and nothing has read them since.
+///
+/// `regalloc.py` `before_call` leaves a value that is live across a call in
+/// its frame location. `make_sure_var_in_reg` loads it back at the first
+/// operation that reads it, and `locs_for_fail` names the frame location in
+/// a guard that does not. Here an operation loads its own arguments back
+/// ([`FrameRefs::load_args`]), and every other read of such a local, on an
+/// exit edge or in an arm, is a load from the home ([`PeepSink::local_get`]).
+#[derive(Default)]
+struct FrameRefs {
+    /// Per wasm local, the frame offset of the home to read instead.
+    homes: Vec<Option<u64>>,
+    /// Per wasm local, whether a site has to reload it at once
+    /// ([`FrameRefs::reloaded_at_site`]).
+    reload_at_site: Vec<bool>,
+    /// Block depth at which the current operation is emitted, when its
+    /// collecting call runs on every path through it. A reload below that
+    /// depth is on one arm, and the local is current on the other.
+    site_depth: Option<usize>,
+}
+
+impl FrameRefs {
+    /// The locals a site cannot leave behind:
+    /// - one that several value ids map to (SAME_AS, JUMP to LABEL
+    ///   coalescing), as the other id reads or writes it under its own home;
+    /// - a value live into a LABEL that does not take it as an argument: the
+    ///   back edge does not rebind it, so the local itself carries it;
+    /// - a value that an inlined region reads without having it as an input.
+    fn reloaded_at_site(
+        value_types: &ValueLocals,
+        ops: &[Op],
+        regions: &[InlinedRegionSpan],
+        liveness: &HomeLiveness,
+    ) -> Vec<bool> {
+        let end = value_types.end_local() as usize;
+        let mut mapped = vec![false; end];
+        let mut reload = vec![false; end];
+        for &local in value_types.by_id.iter().flatten() {
+            let local = local as usize;
+            reload[local] |= std::mem::replace(&mut mapped[local], true);
+        }
+        let mut region: Option<&InlinedRegionSpan> = None;
+        for (at, op) in ops.iter().enumerate() {
+            region = regions.iter().find(|r| r.ops_start == at).or(region);
+            if op.opcode == OpCode::Label {
+                let args = op.getarglist();
+                for (raw, local) in value_types.by_id.iter().enumerate() {
+                    let Some(local) = *local else { continue };
+                    let raw = raw as u32;
+                    if liveness.def_pos(raw) < at as i32
+                        && liveness.last_use(raw) > at as i32
+                        && !args
+                            .iter()
+                            .any(|arg| value_box_raw(arg.to_opref()) == Some(raw))
+                    {
+                        reload[local as usize] = true;
+                    }
+                }
+            }
+            let Some(region) = region else { continue };
+            let args = op.getarglist();
+            let failargs = op.getfailargs();
+            for arg in args.iter().chain(failargs.iter().flat_map(|fa| fa.iter())) {
+                if let Some(raw) = value_box_raw(arg.to_opref())
+                    && liveness.def_pos(raw) < region.ops_start as i32 - 1
+                    && !region.inputarg_ids.contains(&raw)
+                    && let Some(local) = value_types.mapped_local(raw)
+                {
+                    reload[local as usize] = true;
+                }
+            }
+        }
+        reload
+    }
+
+    /// Load the arguments of the next operation back into their locals. The
+    /// position is unconditional, so they are current from here on.
+    fn load_args(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) {
+        for arg in op.getarglist().iter() {
+            let Some(local) =
+                value_box_raw(arg.to_opref()).and_then(|raw| value_types.mapped_local(raw))
+            else {
+                continue;
+            };
+            if sink.frame_refs.in_frame(local) {
+                sink.local_get(local);
+                sink.local_set(local);
+                sink.frame_refs.homes[local as usize] = None;
+            }
+        }
+    }
+
+    fn in_frame(&self, local: u32) -> bool {
+        matches!(self.homes.get(local as usize), Some(Some(_)))
+    }
+
+    /// Leave `local` behind at the current site; `false` when the site has
+    /// to reload it.
+    fn leave_in_frame(&mut self, local: u32, home_ofs: u64, depth: usize) -> bool {
+        if self.site_depth != Some(depth) || self.reload_at_site[local as usize] {
+            return false;
+        }
+        if self.homes.len() <= local as usize {
+            self.homes.resize(local as usize + 1, None);
+        }
+        self.homes[local as usize] = Some(home_ofs);
+        true
+    }
+}
+
 struct PeepSink<'sink, 'buf> {
     sink: &'sink mut InstructionSink<'buf>,
     pending: Vec<PendingInstruction>,
@@ -973,6 +1084,7 @@ struct PeepSink<'sink, 'buf> {
     frame_wb: Option<FrameWriteBarrier>,
     /// [`ModuleBuildInputs::wide_arithmetic`].
     wide_arithmetic: bool,
+    frame_refs: FrameRefs,
 }
 
 /// The jitframe barrier operands: `wasm_jit_write_barrier`, its
@@ -1043,6 +1155,7 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
             gcmap_ctrl: Vec::new(),
             frame_wb: None,
             wide_arithmetic: false,
+            frame_refs: FrameRefs::default(),
         }
     }
 
@@ -1092,6 +1205,9 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
     }
 
     fn local_get(&mut self, local: u32) -> &mut Self {
+        if let Some(&Some(home_ofs)) = self.frame_refs.homes.get(local as usize) {
+            return self.local_get(0).i64_load(mem64(home_ofs));
+        }
         if matches!(self.pending.last(), Some(PendingInstruction::LocalSet(previous)) if *previous == local)
         {
             self.pending.pop();
@@ -3844,9 +3960,18 @@ fn emit_reload_refs_from_homes(
         if Some(raw) == skip_raw {
             continue;
         }
+        let local = value_types.local(raw);
+        let home_ofs = frame.home_ofs(h as u64);
+        if sink.frame_refs.in_frame(local)
+            || sink
+                .frame_refs
+                .leave_in_frame(local, home_ofs, sink.gcmap_ctrl.len())
+        {
+            continue;
+        }
         sink.local_get(0);
-        sink.i64_load(mem64(frame.home_ofs(h as u64)));
-        sink.local_set(value_types.local(raw));
+        sink.i64_load(mem64(home_ofs));
+        sink.local_set(local);
     }
     // assembler.py `pop_gcmap` after `_reload_frame_if_necessary`.
     emit_pop_site(sink, site_gcmap, at_op);
@@ -8062,10 +8187,24 @@ fn build_function(
             Vec::new()
         };
 
+    sink.frame_refs.reload_at_site =
+        FrameRefs::reloaded_at_site(value_types, ops, &region_spans, &liveness);
     for (op_idx, op) in ops.iter().enumerate() {
+        if region_spans.iter().any(|region| region.ops_start == op_idx) {
+            // Entered from its guard, with its own inputs only.
+            sink.frame_refs.homes.clear();
+        }
         if skip_nursery_tid_store_at == Some(op_idx) {
             skip_nursery_tid_store_at = None;
             continue;
+        }
+        if !liveness.is_dead(op) {
+            FrameRefs::load_args(&mut sink, value_types, op);
+        }
+        if op.opcode == OpCode::Label {
+            // Another path joins here. What is live past it is an argument,
+            // just loaded, or was never left behind.
+            sink.frame_refs.homes.clear();
         }
         if op.opcode == OpCode::Label && key_dispatch && labels_passed < num_labels {
             // End of the segment before label j (key-0 / earlier-label path).
@@ -8207,6 +8346,8 @@ fn build_function(
             exit_store_homes: &exit_store_homes,
             ..guard_dispatch
         };
+        sink.frame_refs.site_depth =
+            site_store_runs_unconditionally(op, nursery.is_some()).then(|| sink.gcmap_ctrl.len());
         // The guard whose condition the previous op already pushed and tested.
         // `block_exit_depth` is unchanged across the pair: only a LABEL moves
         // `labels_passed` or opens the `loop`, and a guard is neither.
