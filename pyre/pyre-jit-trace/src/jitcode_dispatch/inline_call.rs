@@ -5654,13 +5654,13 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
     };
 
     // `pyframe.py execute_frame`: stack check / `ec.enter(self)` then
-    // `executioncontext.call_trace(self)`. Charge and the frame-chain enter
-    // run first so `f_backref` is the caller's vref (or `vref_None` at the
-    // chain end) before the prologue walk; a body that reads `f_back` then
-    // `force_vref`s that slot, not the constructor-default NULL. Callee-
-    // prologue resume stays at this CALL (`HelperReturn::CalleePrologue`);
-    // the frame box is the generated body's second red
-    // (`call_trace_jit_abi(ec, frame)`). `enter` records no guards.
+    // `executioncontext.call_trace(self)`. Charge still runs first (the
+    // stack check in front of `enter`). Walk `call_trace` next: a guard
+    // of it resumes at this CALL (`HelperReturn::CalleePrologue`) and
+    // repeats the call, so the snapshot describes the caller as
+    // `topframeref` with no callee `virtual_ref` pair open. Hooks are
+    // unset here, so nothing reads `f_backref` in between. The frame box
+    // is the generated body's second red (`call_trace_jit_abi(ec, frame)`).
     let concrete_frame = match ctx.trace_ctx.concrete_of_opref(callee_frame) {
         Some(majit_ir::Value::Ref(gcref)) if gcref.0 != 0 => {
             gcref.0 as *mut pyre_interpreter::PyFrame
@@ -5692,11 +5692,9 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
     // `vrefs_after_residual_call` before `GUARD_NOT_FORCED`.
     let concrete_ec =
         pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
-    let callee_vref =
-        record_ec_enter_frame_chain(ctx.trace_ctx, callee_frame, ec, concrete_frame, concrete_ec);
-    // `pyframe.py execute_frame`: `enter` then `call_trace`. Walk the
-    // generated `call_trace` JitCode with this door's `ec` box (the same
-    // box enter just stored into), not a freshly interned context box.
+    // `pyframe.py execute_frame` runs `enter` then `call_trace`. Walk the
+    // generated `call_trace` JitCode with this door's `ec` box, not a
+    // freshly interned context box, before `record_ec_enter_frame_chain`.
     // Converted / CalleePrologue guards still resume at this CALL
     // (`HelperReturn::CalleePrologue`); `enter` records no guards.
     walker_inline_execute_frame_call_trace(
@@ -5707,6 +5705,14 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
         concrete_ec,
         concrete_frame,
     )?;
+    let concrete_frame = match ctx.trace_ctx.concrete_of_opref(callee_frame) {
+        Some(majit_ir::Value::Ref(gcref)) if gcref.0 != 0 => {
+            gcref.0 as *mut pyre_interpreter::PyFrame
+        }
+        _ => std::ptr::null_mut(),
+    };
+    let callee_vref =
+        record_ec_enter_frame_chain(ctx.trace_ctx, callee_frame, ec, concrete_frame, concrete_ec);
 
     // do_residual_call step 1 (`pyjitpl.py`): FORCE_TOKEN +
     // SETFIELD_GC(vable_token) before the assembler call.
@@ -11126,12 +11132,14 @@ fn walker_ec_enter(
 /// the `profilefunc is not None` test land in this walk.
 ///
 /// `pyframe.py execute_frame` runs `enter` then `call_trace`. Doors that
-/// enter a callee record `walker_ec_enter` before this walk, so a body that
-/// reads `f_back` sees the caller's vref (or `vref_None` at the chain end),
-/// not the constructor-default NULL. Converted / CalleePrologue guards
-/// still resume at the CALL entry (`HelperReturn::CalleePrologue` /
-/// `HelperResume::CallEntry`): pyre has no `execute_frame` frame to pause
-/// past `call_trace`. Compact tests that omit `snapshot_sym` skip.
+/// enter a callee walk this before `walker_ec_enter` /
+/// `record_ec_enter_frame_chain`: a guard of `call_trace` resumes at the
+/// CALL and repeats it, so the snapshot describes the caller as
+/// `topframeref` with no callee `virtual_ref` pair open. Converted /
+/// CalleePrologue guards still resume at the CALL entry
+/// (`HelperReturn::CalleePrologue` / `HelperResume::CallEntry`): pyre has
+/// no `execute_frame` frame to pause past `call_trace`. Compact tests that
+/// omit `snapshot_sym` skip.
 pub(crate) fn walker_inline_execute_frame_call_trace<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -11209,7 +11217,7 @@ fn caller_frame_box_for(ctx: &TraceCtx, frame_ptr: usize) -> Option<OpRef> {
 /// `call_trace` / `return_trace` / `leave`.  A hook installed AFTER the trace
 /// was recorded fails `gettrace()`'s `jit.promote` at that inlined entry;
 /// `CALL_ASSEMBLER` pins the same reads through
-/// `walker_inline_execute_frame_call_trace` after `record_ec_enter_frame_chain`;
+/// `walker_inline_execute_frame_call_trace` before `record_ec_enter_frame_chain`;
 /// `walk_generator_resume` pins them through `walker_call_trace_hook_reads`
 /// (that door does not enter again). A profiler uses the `is_being_profiled`
 /// green / back-edge read.
@@ -19585,18 +19593,30 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         if concrete_ec.is_null() {
             None
         } else {
-            // `pyframe.py execute_frame`: `enter` then `call_trace`. Record
-            // enter first so `f_backref` is the caller's vref (or `vref_None`
-            // at the chain end) before the prologue walk; a later
-            // `sys._getframe(...).f_back` then `force_vref`s that slot, not
-            // the constructor-default NULL. Converted / CalleePrologue
-            // guards still resume at this CALL (`HelperReturn::CalleePrologue`);
-            // `enter` records no guards. A declined prologue walk undoes the
-            // concrete chain this enter installed (`entered_ec` is still
-            // None, so the later leave would not run).
+            // `pyframe.py execute_frame` runs `enter` then `call_trace`.
+            // A guard of `call_trace` resumes at this CALL and repeats
+            // the call (`HelperReturn::CalleePrologue`), so it is recorded
+            // while the caller is still `topframeref` and no `virtual_ref`
+            // pair of the callee is open. The hooks are unset here, so
+            // nothing reads the callee's `f_backref` in between.
             // Frames move: re-read the callee frame before each use
             // (`shadowstack.py` `pop_roots`). The pin spans `enter` and
             // `call_trace`; both can minor-collect.
+            let call_trace_frame = concrete_frame_pin
+                .as_ref()
+                .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
+                .unwrap_or_else(|| {
+                    live_callee_frame(ctx.trace_ctx, ca_callee_frame, ca_concrete_frame)
+                });
+            let _keep_concrete_frame_pin = &concrete_frame_pin;
+            walker_inline_execute_frame_call_trace(
+                ctx,
+                op.pc,
+                ca_callee_ec,
+                ca_callee_frame,
+                concrete_ec,
+                call_trace_frame,
+            )?;
             let live_enter_frame = concrete_frame_pin
                 .as_ref()
                 .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
@@ -19610,30 +19630,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 live_enter_frame,
                 concrete_ec,
             );
-            let call_trace_frame = concrete_frame_pin
-                .as_ref()
-                .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
-                .unwrap_or_else(|| {
-                    live_callee_frame(ctx.trace_ctx, ca_callee_frame, ca_concrete_frame)
-                });
-            let _keep_concrete_frame_pin = &concrete_frame_pin;
-            if let Err(e) = walker_inline_execute_frame_call_trace(
-                ctx,
-                op.pc,
-                ca_callee_ec,
-                ca_callee_frame,
-                concrete_ec,
-                call_trace_frame,
-            ) {
-                let abandon_frame = concrete_frame_pin
-                    .as_ref()
-                    .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
-                    .unwrap_or_else(|| {
-                        live_callee_frame(ctx.trace_ctx, ca_callee_frame, ca_concrete_frame)
-                    });
-                abandon_entered_frame(ctx.trace_ctx, abandon_frame, concrete_ec);
-                return Err(e);
-            }
             // This inlined level is an activation `execute_frame` would have
             // charged the recursion counter for.  Counting it at RUN time is
             // what a recorded call would do, and that is exactly wrong here: a

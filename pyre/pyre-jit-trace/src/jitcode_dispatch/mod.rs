@@ -6750,7 +6750,7 @@ pub fn helper_section_catch_target(jitcode_index: i32, jitcode_pc: i32) -> Optio
 }
 
 /// `rclass.ll_issubclass` for `goto_if_exception_mismatch`. Same fallback
-/// as `Backend::bh_issubclass` / `MetaInterp::issubclass_of`: subclass
+/// as `Backend::bh_issubclass` / `default_issubclass`: subclass
 /// ranges when the GC descriptor published them, else exact typeptr.
 fn walker_ll_issubclass(typeptr: i64, bounding_class: i64) -> bool {
     if let (Some((cls_min, cls_max)), Some((subcls_min, _))) = (
@@ -14905,7 +14905,7 @@ fn fused_goto_if_not_int<Sym: WalkSym>(
 /// before recording any IR; the other half — a hook installed after the trace
 /// was recorded — is `gettrace()`'s `jit.promote` walked at an inlined
 /// callee entry (`walker_inline_execute_frame_call_trace`, also the
-/// `CALL_ASSEMBLER` door after `record_ec_enter_frame_chain`), the
+/// `CALL_ASSEMBLER` door before `record_ec_enter_frame_chain`), the
 /// [`walker_call_trace_hook_reads`] pin on generator resume, and the
 /// `is_being_profiled` green / back-edge read for a profiler.
 pub(crate) fn ec_hook_installed() -> bool {
@@ -15435,8 +15435,9 @@ pub(crate) fn inlined_loop_header_call_assembler(
 /// CALL (`HelperReturn::CalleePrologue` / `HelperResume::CallEntry`).
 ///
 /// `pyframe.py execute_frame` runs `enter` then `call_trace`. Doors that
-/// enter a callee record enter first, matching that order, so a body that
-/// reads `f_back` sees the caller's vref (or `vref_None` at the chain end).
+/// enter a callee walk this first: a guard of `call_trace` resumes at the
+/// CALL and repeats it, so the snapshot describes the caller as
+/// `topframeref` with no callee `virtual_ref` pair open.
 /// Callee-prologue resume stays at the CALL entry (no `execute_frame` frame
 /// to pause past `call_trace`).
 pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
@@ -15560,7 +15561,7 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
 /// resumed frame the door holds, then [`walker_walk_call_trace`].
 /// `CALL_ASSEMBLER` walks `call_trace` through
 /// `walker_inline_execute_frame_call_trace` with the assembler `ec` box
-/// after `record_ec_enter_frame_chain`.
+/// before `record_ec_enter_frame_chain`.
 pub(super) fn walker_call_trace_hook_reads<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
