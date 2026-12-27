@@ -21457,6 +21457,16 @@ pub fn exec_or_eval(
             }
         }
     }
+    // `exec_` rejects a closure for a non-code source ahead of
+    // `source_as_str`, so an unusable source does not mask the TypeError.
+    if !is_eval && !reload_ns(3).is_null() {
+        let source = reload_ns(0);
+        if source.is_null() || !unsafe { crate::is_code(source) } {
+            return Err(crate::PyError::type_error(
+                "closure can only be used when source is a code object",
+            ));
+        }
+    }
     // Resolve a runnable code object: accept a precompiled W_Code or
     // compile a str on the fly.  `source_is_code` records whether the
     // original argument was already a code object (vs a compiled str /
@@ -21681,38 +21691,30 @@ pub fn exec_or_eval(
     // frame; the `outer_func` carrier is built just before createframe so it
     // needs no GC rooting across the namespace-setup allocations below.
     let mut inject_closure = false;
-    if !is_eval {
-        if source_is_code {
-            let num_free = unsafe { (&*raw_code).freevars.len() };
-            if num_free == 0 {
-                // A code object without free variables accepts no closure.
-                if !closure.is_null() {
-                    return Err(crate::PyError::type_error(
-                        "cannot use a closure with this code object",
-                    ));
-                }
-            } else {
-                // The closure must be an exact tuple of `num_free` cells.
-                let closure_ok = !closure.is_null()
-                    && unsafe { pyre_object::is_tuple(closure) }
-                    && unsafe { pyre_object::w_tuple_len(closure) } == num_free
-                    && (0..num_free).all(|i| unsafe {
-                        pyre_object::w_tuple_getitem(closure, i as i64)
-                            .is_some_and(|cell| pyre_object::is_cell(cell))
-                    });
-                if !closure_ok {
-                    return Err(crate::PyError::type_error(format!(
-                        "code object requires a closure of exactly length {num_free}"
-                    )));
-                }
-                inject_closure = true;
+    if !is_eval && source_is_code {
+        let num_free = unsafe { (&*raw_code).freevars.len() };
+        if num_free == 0 {
+            // A code object without free variables accepts no closure.
+            if !closure.is_null() {
+                return Err(crate::PyError::type_error(
+                    "cannot use a closure with this code object",
+                ));
             }
-        } else if !closure.is_null() {
-            // A str/bytes source is compiled fresh (no free variables), so a
-            // closure is meaningless here.
-            return Err(crate::PyError::type_error(
-                "closure can only be used when source is a code object",
-            ));
+        } else {
+            // The closure must be an exact tuple of `num_free` cells.
+            let closure_ok = !closure.is_null()
+                && unsafe { pyre_object::is_tuple(closure) }
+                && unsafe { pyre_object::w_tuple_len(closure) } == num_free
+                && (0..num_free).all(|i| unsafe {
+                    pyre_object::w_tuple_getitem(closure, i as i64)
+                        .is_some_and(|cell| pyre_object::is_cell(cell))
+                });
+            if !closure_ok {
+                return Err(crate::PyError::type_error(format!(
+                    "code object requires a closure of exactly length {num_free}"
+                )));
+            }
+            inject_closure = true;
         }
     }
 
