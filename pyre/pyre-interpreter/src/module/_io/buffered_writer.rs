@@ -225,12 +225,12 @@ impl W_BufferedWriter {
     }
 
     fn raw_write(&mut self, data: &[u8]) -> Result<usize, crate::PyError> {
-        // `w_bytes_from_bytes` and the raw `write` each allocate. Pin
+        // `newbytes_collecting` and the raw `write` each allocate. Pin
         // before the first of those (`interp_bufferedio.py` `_write`) so
         // `abs_pos` is stored on the live object.
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let bytes = pyre_object::bytesobject::w_bytes_from_bytes(data);
+        let bytes = unsafe { crate::builtins::newbytes_collecting(data)? };
         let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(bytes);
         let raw_slot = pyre_object::gc_roots::shadow_stack_len();

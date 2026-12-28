@@ -1678,7 +1678,7 @@ fn memoryview_tobytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
         } else {
             memoryview_gather_bytes(mv)
         };
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&bytes))
+        newbytes_collecting(&bytes)
     }
 }
 
@@ -14369,7 +14369,9 @@ pub fn builtin_str(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     // `StdObjSpace.str` returns the ordinary movable `space.newtext` result.
     // The input is fully consumed above, so only the newly built WTF-8 value
     // must be rooted across this terminal collecting header allocation.
-    Ok(unsafe { pyre_object::w_str_from_wtf8_managed_collecting(w) })
+    crate::runtime_ops::obj_or_memory_error(unsafe {
+        pyre_object::w_str_from_wtf8_managed_collecting(w)
+    })
 }
 
 unsafe fn py_repr_obj(mut obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
@@ -15537,6 +15539,39 @@ pub fn builtin_list_ctor(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
 /// The message-less `MemoryError` an unsatisfiable reservation raises.
 pub fn reservation_failed() -> crate::PyError {
     crate::PyError::memory_error("")
+}
+
+/// Collecting `bytes` from a raw slice. Null means a MemoryError is pending.
+///
+/// # Safety
+/// `bytes` must not point into the GC heap. Callers root every managed
+/// reference they read afterwards.
+pub(crate) unsafe fn newbytes_collecting(bytes: &[u8]) -> Result<PyObjectRef, crate::PyError> {
+    crate::runtime_ops::obj_or_memory_error(unsafe {
+        pyre_object::bytesobject::w_bytes_from_raw_collecting(bytes)
+    })
+}
+
+/// Collecting rstr `STR` from a raw slice. `mallocstr` publishes nothing;
+/// a refused request is [`reservation_failed`].
+///
+/// # Safety
+/// `bytes` must not point into the GC heap. Callers root the returned STR
+/// before the next allocation.
+unsafe fn str_from_raw_collecting(bytes: &[u8]) -> Result<majit_ir::GcRef, crate::PyError> {
+    let block = pyre_object::lowlevel_string::mallocstr(bytes.len());
+    if block.is_null() {
+        return Err(reservation_failed());
+    }
+    unsafe {
+        pyre_object::lowlevel_string::copy_raw_to_string(
+            bytes.as_ptr(),
+            block as pyre_object::gc_hook::GCREF,
+            0,
+            bytes.len(),
+        );
+    }
+    Ok(majit_ir::GcRef(block as usize))
 }
 
 /// `_PY_READ_MAX` — the largest count one raw read is asked for.
@@ -27815,13 +27850,12 @@ fn fd_bytes_to_obj(
     data: Vec<u8>,
 ) -> Result<PyObjectRef, crate::PyError> {
     if pyre_object::with_roots!(self_obj => file_is_binary(self_obj)) {
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
+        unsafe { newbytes_collecting(&data) }
     } else {
         let (encoding, errors) = unsafe { stream_encoding_errors(self_obj) };
         let _roots = pyre_object::gc_roots::push_roots();
         let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ =
-            pyre_object::gc_roots::pin_root(pyre_object::bytesobject::w_bytes_from_bytes(&data));
+        let _ = pyre_object::gc_roots::pin_root(unsafe { newbytes_collecting(&data) }?);
         let enc_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(&encoding));
         let err_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -28069,9 +28103,7 @@ pub(crate) unsafe fn file_write_as_str(
             ));
         }
         let data = file_write_buffer_bytes(obj)?;
-        let block = pyre_object::bytesobject::try_alloc_bytes_block(&data)
-            .ok_or_else(reservation_failed)?;
-        Ok(majit_ir::GcRef(block as usize))
+        str_from_raw_collecting(&data)
     }
 }
 
@@ -28176,9 +28208,7 @@ fn file_method_write(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
                             &encoding,
                             &errors,
                         )?;
-                        let block = pyre_object::bytesobject::try_alloc_bytes_block(&encoded)
-                            .ok_or_else(reservation_failed)?;
-                        majit_ir::GcRef(block as usize)
+                        str_from_raw_collecting(&encoded)?
                     } else {
                         file_write_as_str(roots.get(base + 1))?
                     }

@@ -281,7 +281,7 @@ impl W_BufferedRandom {
     fn raw_write(&mut self, data: &[u8]) -> Result<usize, crate::PyError> {
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let bytes = pyre_object::bytesobject::w_bytes_from_bytes(data);
+        let bytes = unsafe { crate::builtins::newbytes_collecting(data)? };
         let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(bytes);
         let raw_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -530,7 +530,7 @@ impl W_BufferedRandom {
                 this.abs_pos += chunk.len() as i64;
             }
         }
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+        unsafe { crate::builtins::newbytes_collecting(&output) }
     }
 
     fn read_generic_unlocked(&mut self, n: usize) -> Result<Option<Vec<u8>>, crate::PyError> {
@@ -645,11 +645,11 @@ impl W_BufferedRandom {
             let _lock_roots = pyre_object::gc_roots::push_roots();
             let lock_slot = this.pin_self();
             if let Some(result) = Self::from_slot(lock_slot).read_fast(size) {
-                return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&result));
+                return unsafe { crate::builtins::newbytes_collecting(&result) };
             }
             Ok(
                 match Self::from_slot(lock_slot).read_generic_unlocked(size)? {
-                    Some(data) => pyre_object::bytesobject::w_bytes_from_bytes(&data),
+                    Some(data) => unsafe { crate::builtins::newbytes_collecting(&data)? },
                     None => w_none(),
                 },
             )
@@ -692,7 +692,7 @@ impl W_BufferedRandom {
                             Err(error) => return Err(error),
                         };
                     unsafe { out.set_len(read) };
-                    return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&out));
+                    return unsafe { crate::builtins::newbytes_collecting(&out) };
                 }
                 this.reader_reset_buf();
                 this.pos = 0;
@@ -707,7 +707,7 @@ impl W_BufferedRandom {
             let start = this.pos as usize;
             let data = this.buffer_bytes(start, start + take);
             this.pos += take as i64;
-            Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
+            unsafe { crate::builtins::newbytes_collecting(&data) }
         })
     }
 
@@ -933,7 +933,7 @@ impl W_BufferedRandom {
             }
             let this = Self::from_slot(lock_slot);
             let data = this.buffer_bytes(this.pos as usize, this.pos as usize + have);
-            Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
+            unsafe { crate::builtins::newbytes_collecting(&data) }
         })
     }
 
@@ -956,13 +956,11 @@ impl W_BufferedRandom {
             if let Some(index) = buffered.iter().position(|byte| *byte == b'\n') {
                 let end = index + 1;
                 this.pos += end as i64;
-                return Ok(pyre_object::bytesobject::w_bytes_from_bytes(
-                    &buffered[..end],
-                ));
+                return unsafe { crate::builtins::newbytes_collecting(&buffered[..end]) };
             }
             if limit >= 0 && have == limit as usize {
                 this.pos += have as i64;
-                return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&buffered));
+                return unsafe { crate::builtins::newbytes_collecting(&buffered) };
             }
             buffered
         };
@@ -1005,7 +1003,7 @@ impl W_BufferedRandom {
                     limit -= end as i64;
                 }
             }
-            Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+            unsafe { crate::builtins::newbytes_collecting(&output) }
         })
     }
 

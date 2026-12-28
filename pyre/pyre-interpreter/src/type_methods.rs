@@ -4927,11 +4927,8 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     } else {
         Some(errors_buf.as_str())
     };
-    Ok(pyre_object::w_bytes_from_bytes(&encode_object_with_errors(
-        reload(0),
-        &encoding,
-        errors,
-    )?))
+    let encoded = encode_object_with_errors(reload(0), &encoding, errors)?;
+    unsafe { crate::builtins::newbytes_collecting(&encoded) }
 }
 
 /// `unicodeobject.py W_UnicodeObject.descr_encode` → `encode_object`.
