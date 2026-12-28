@@ -534,4 +534,24 @@ for reader in (0, 1):
     for callback in (False, True):
         read_first(reader, callback)
 
+# A fatal alert of the peer is the reason of the error.
+for alert, reason in (
+    (40, "SSLV3_ALERT_HANDSHAKE_FAILURE"),
+    (42, "SSLV3_ALERT_BAD_CERTIFICATE"),
+    (46, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
+    (48, "TLSV1_ALERT_UNKNOWN_CA"),
+    (112, "TLSV1_UNRECOGNIZED_NAME"),
+    (120, "TLSV1_ALERT_NO_APPLICATION_PROTOCOL"),
+    (129, None),
+):
+    client, _, bios = connections(client_context, server_context)
+    assert raised(client.do_handshake)[0] is ssl.SSLWantReadError
+    bios[0].write(bytes((21, 3, 3, 0, 2, 2, alert)))
+    try:
+        client.do_handshake()
+    except ssl.SSLError as error:
+        assert (error.errno, error.library, error.reason) == (1, "SSL", reason)
+    else:
+        raise AssertionError("the alert is fatal")
+
 print("OK")

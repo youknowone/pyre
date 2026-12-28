@@ -3663,6 +3663,51 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, &'static
     (code, certificate_verify_message(code))
 }
 
+/// `ERR_LIB_SSL`, in the library bits of an OpenSSL error code.
+const ERR_LIB_SSL: u32 = 20;
+/// A received fatal alert is the reason `SSL_AD_REASON_OFFSET + alert`.
+const SSL_AD_REASON_OFFSET: u32 = 1000;
+
+/// The name of the reason that a received fatal alert is reported as.
+fn alert_reason(description: u8) -> Option<&'static str> {
+    Some(match description {
+        10 => "SSLV3_ALERT_UNEXPECTED_MESSAGE",
+        20 => "SSLV3_ALERT_BAD_RECORD_MAC",
+        21 => "TLSV1_ALERT_DECRYPTION_FAILED",
+        22 => "TLSV1_ALERT_RECORD_OVERFLOW",
+        30 => "SSLV3_ALERT_DECOMPRESSION_FAILURE",
+        40 => "SSLV3_ALERT_HANDSHAKE_FAILURE",
+        41 => "SSLV3_ALERT_NO_CERTIFICATE",
+        42 => "SSLV3_ALERT_BAD_CERTIFICATE",
+        43 => "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE",
+        44 => "SSLV3_ALERT_CERTIFICATE_REVOKED",
+        45 => "SSLV3_ALERT_CERTIFICATE_EXPIRED",
+        46 => "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+        47 => "SSLV3_ALERT_ILLEGAL_PARAMETER",
+        48 => "TLSV1_ALERT_UNKNOWN_CA",
+        49 => "TLSV1_ALERT_ACCESS_DENIED",
+        50 => "TLSV1_ALERT_DECODE_ERROR",
+        51 => "TLSV1_ALERT_DECRYPT_ERROR",
+        60 => "TLSV1_ALERT_EXPORT_RESTRICTION",
+        70 => "TLSV1_ALERT_PROTOCOL_VERSION",
+        71 => "TLSV1_ALERT_INSUFFICIENT_SECURITY",
+        80 => "TLSV1_ALERT_INTERNAL_ERROR",
+        86 => "TLSV1_ALERT_INAPPROPRIATE_FALLBACK",
+        90 => "TLSV1_ALERT_USER_CANCELLED",
+        100 => "TLSV1_ALERT_NO_RENEGOTIATION",
+        109 => "TLSV13_ALERT_MISSING_EXTENSION",
+        110 => "TLSV1_UNSUPPORTED_EXTENSION",
+        111 => "TLSV1_CERTIFICATE_UNOBTAINABLE",
+        112 => "TLSV1_UNRECOGNIZED_NAME",
+        113 => "TLSV1_BAD_CERTIFICATE_STATUS_RESPONSE",
+        114 => "TLSV1_BAD_CERTIFICATE_HASH_VALUE",
+        115 => "TLSV1_ALERT_UNKNOWN_PSK_IDENTITY",
+        116 => "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+        120 => "TLSV1_ALERT_NO_APPLICATION_PROTOCOL",
+        _ => return None,
+    })
+}
+
 fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
     if let rustls::Error::InvalidCertificate(certificate_error) = &error {
         let (verify_code, verify_message) = certificate_error_details(certificate_error);
@@ -3672,18 +3717,24 @@ fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
         );
     }
     if let rustls::Error::AlertReceived(alert) = &error {
-        let reason = match *alert {
-            rustls::AlertDescription::AccessDenied => "TLSV1_ALERT_ACCESS_DENIED",
-            rustls::AlertDescription::HandshakeFailure => "SSLV3_ALERT_HANDSHAKE_FAILURE",
-            rustls::AlertDescription::InternalError => "TLSV1_ALERT_INTERNAL_ERROR",
-            rustls::AlertDescription::ProtocolVersion => "TLSV1_ALERT_PROTOCOL_VERSION",
-            rustls::AlertDescription::UnknownCA => "TLSV1_ALERT_UNKNOWN_CA",
-            _ => "TLSV1_ALERT_UNKNOWN",
+        let description = u8::from(*alert);
+        let message = match alert_reason(description) {
+            Some(reason) => {
+                // `SSL_str_reasons`: the text of every one of these follows
+                // from its name.
+                let text = reason.to_ascii_lowercase().replace('_', " ");
+                let text = match text.strip_prefix("sslv3 ") {
+                    Some(rest) => format!("ssl/tls {rest}"),
+                    None => text,
+                };
+                format!("[SSL: {reason}] {text}")
+            }
+            None => format!(
+                "[SSL] unknown error ({:#x})",
+                (ERR_LIB_SSL << 23) | (SSL_AD_REASON_OFFSET + u32::from(description))
+            ),
         };
-        return (
-            TLS_ERROR_SSL,
-            format!("[SSL: {reason}] received fatal TLS alert"),
-        );
+        return (TLS_ERROR_SSL, message);
     }
     if matches!(
         error,
@@ -4796,6 +4847,29 @@ mod tests {
             certificate_subject_hash(&server_der()).unwrap(),
             0x2aff_206c
         );
+    }
+
+    #[test]
+    fn a_received_alert_is_reported_as_openssl_reports_it() {
+        for (description, expected) in [
+            (0, "[SSL] unknown error (0xa0003e8)"),
+            (
+                42,
+                "[SSL: SSLV3_ALERT_BAD_CERTIFICATE] ssl/tls alert bad certificate",
+            ),
+            (48, "[SSL: TLSV1_ALERT_UNKNOWN_CA] tlsv1 alert unknown ca"),
+            (
+                112,
+                "[SSL: TLSV1_UNRECOGNIZED_NAME] tlsv1 unrecognized name",
+            ),
+            (255, "[SSL] unknown error (0xa0004e7)"),
+        ] {
+            let error = rustls::Error::AlertReceived(description.into());
+            assert_eq!(
+                rustls_protocol_error(error),
+                (TLS_ERROR_SSL, expected.to_string())
+            );
+        }
     }
 
     #[cfg(feature = "host_env")]

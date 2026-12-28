@@ -138,34 +138,39 @@ pub struct W_Certificate {
     pub hash: i64,
 }
 
-/// The `library` and `reason` an OpenSSL-shaped `[library: reason] text`
-/// message carries.
-fn split_library_reason(message: &str) -> Option<(&str, &str)> {
-    let close = message.find(']')?;
+/// The `library` and `reason` an OpenSSL-shaped `[library: reason] text` or
+/// `[library] text` message carries.
+fn split_library_reason(message: &str) -> (Option<&str>, Option<&str>) {
     if !message.starts_with('[') {
-        return None;
+        return (None, None);
     }
-    message[1..close].split_once(": ")
+    let Some(close) = message.find(']') else {
+        return (None, None);
+    };
+    let prefix = &message[1..close];
+    match prefix.split_once(": ") {
+        Some((library, reason)) => (Some(library), Some(reason)),
+        None => (Some(prefix), None),
+    }
 }
 
+/// `fill_sslerror`: both attributes are set, to `None` when they are unknown.
 fn set_library_reason(exception: PyObjectRef, message: &str) {
-    if let Some((library, reason)) = split_library_reason(message) {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(exception);
-        let library_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(library));
+    let (library, reason) = split_library_reason(message);
+    let _roots = pyre_object::gc_roots::push_roots();
+    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(exception);
+    for (name, value) in [("library", library), ("reason", reason)] {
+        let w_value = match value {
+            Some(value) => w_str_new_managed(value),
+            None => w_none(),
+        };
+        let value_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_value);
         let _ = pyre_interpreter::baseobjspace::setattr_str(
             pyre_object::gc_roots::shadow_stack_get(exc_slot),
-            "library",
-            pyre_object::gc_roots::shadow_stack_get(library_slot),
-        );
-        let reason_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(reason));
-        let _ = pyre_interpreter::baseobjspace::setattr_str(
-            pyre_object::gc_roots::shadow_stack_get(exc_slot),
-            "reason",
-            pyre_object::gc_roots::shadow_stack_get(reason_slot),
+            name,
+            pyre_object::gc_roots::shadow_stack_get(value_slot),
         );
     }
 }
