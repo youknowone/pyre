@@ -59,6 +59,12 @@ struct CodecState {
     codec_need_encodings: AtomicBool,
 }
 
+/// `CodecState` is a leaked `Box`, never a GC object.
+/// `rclass.py getgcflavor` / `classdesc.py ClassDesc.get_param` read `_alloc_flavor_`.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _alloc_flavor_CodecState: &str = "raw";
+
 /// The registry is `space.fromcache(CodecState)` upstream — one instance per
 /// interpreter, not per thread — so `codecs.register` / `register_error` and
 /// the search cache stay visible to every reader.  Published once and never
