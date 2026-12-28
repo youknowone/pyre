@@ -2993,7 +2993,11 @@ struct ParsedSpec {
 /// delimiters.  A code point with no `char` (a lone surrogate) matches none of
 /// them, so substituting it changes no decision.
 fn spec_chars(spec: &Wtf8) -> Vec<char> {
-    spec.code_points().map(|cp| cp.to_char_lossy()).collect()
+    let mut chars = Vec::new();
+    for cp in spec.code_points() {
+        chars.push(cp.to_char_lossy());
+    }
+    chars
 }
 
 /// PyPy `newformat.py:_parse_int`: accumulate a decimal field only while it

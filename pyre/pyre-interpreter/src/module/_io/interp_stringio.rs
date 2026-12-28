@@ -94,12 +94,13 @@ impl W_StringIO {
     }
 
     fn codepoints(w_obj: PyObjectRef) -> Vec<u32> {
+        let mut out = Vec::new();
         unsafe {
-            pyre_object::w_str_get_wtf8(w_obj)
-                .code_points()
-                .map(CodePoint::to_u32)
-                .collect()
+            for cp in pyre_object::w_str_get_wtf8(w_obj).code_points() {
+                out.push(CodePoint::to_u32(cp));
+            }
         }
+        out
     }
 
     fn string_from_range(&self, start: usize, end: usize) -> PyObjectRef {

@@ -1567,10 +1567,10 @@ fn charmap_encode_impl(
     let errors_s = pyre_object::with_roots!(w_mapping, w_unicode =>
         codec_errors_arg("charmap_encode", 2, errors)
     )?;
-    let cps: Vec<u32> = unsafe { w_str_get_wtf8(w_unicode) }
-        .code_points()
-        .map(|cp| cp.to_u32())
-        .collect();
+    let mut cps = Vec::new();
+    for cp in unsafe { w_str_get_wtf8(w_unicode) }.code_points() {
+        cps.push(cp.to_u32());
+    }
     let char_len = cps.len();
     let mut out = Vec::new();
     // The code points are copied out above, so only the two objects have to
@@ -1712,11 +1712,11 @@ fn charmap_decode_impl(
     let sp = pyre_object::gc_roots::shadow_stack_len();
     let w_mapping = pyre_object::gc_roots::pin_root(w_mapping);
     let mapping_chars: Option<Vec<_>> = if unsafe { is_str(w_mapping) } {
-        Some(
-            unsafe { w_str_get_wtf8(w_mapping) }
-                .code_points()
-                .collect::<Vec<_>>(),
-        )
+        let mut chars = Vec::new();
+        for cp in unsafe { w_str_get_wtf8(w_mapping) }.code_points() {
+            chars.push(cp);
+        }
+        Some(chars)
     } else {
         None
     };
