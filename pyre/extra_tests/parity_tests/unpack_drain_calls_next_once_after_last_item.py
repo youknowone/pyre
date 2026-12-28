@@ -90,3 +90,5 @@ for n in range(95, 106):
         result = star(*it) if consume is star else consume(it)
         print("fresh", consume.__name__, n, result, it.calls - n, total(3000))
 
+print("OK")
+
