@@ -276,7 +276,6 @@ pub(crate) fn _update_from_iterable(
         w_item,
         wrap_hash_error as i64,
     )
-    .map(|_| ())
 }
 
 /// Split-portal body of `_update_from_iterable`: the loop that starts
@@ -292,7 +291,7 @@ pub fn update_set_portal(
     w_set: PyObjectRef,
     w_item: PyObjectRef,
     wrap_hash_error: i64,
-) -> Result<i64, crate::PyError> {
+) -> Result<(), crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[w_iter, w_set, w_item, tp]);
     let mut wrap_hash_error = wrap_hash_error;
@@ -319,10 +318,28 @@ pub fn update_set_portal(
                     // The portal starts at the merge point (`split_before_jit_merge_point`):
                     // continuing the loop with the new values is `portal_ptr(*args)`
                     // after `warmspot.py handle_jitexception` unwound this activation.
-                    pyre_object::gc_roots::shadow_stack_set(base, w_iter);
-                    pyre_object::gc_roots::shadow_stack_set(base + 1, w_set);
-                    pyre_object::gc_roots::shadow_stack_set(base + 2, w_item);
-                    pyre_object::gc_roots::shadow_stack_set(base + 3, tp);
+                    // Each store can collect, so the four values are rooted together first
+                    // (`framework.py gct_direct_call` push_roots / pop_roots).
+                    {
+                        let _fresh = pyre_object::gc_roots::push_roots();
+                        let fresh = pyre_object::gc_roots::pin_roots(&[w_iter, w_set, w_item, tp]);
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base,
+                            pyre_object::gc_roots::shadow_stack_get(fresh),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 1,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 1),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 2,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 2),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 3,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 3),
+                        );
+                    }
                     wrap_hash_error = next_wrap;
                     continue;
                 }
@@ -341,7 +358,7 @@ pub fn update_set_portal(
             Err(e) => {
                 let (stop, e) = e.matches_stop_iteration_keep();
                 if stop {
-                    return Ok(0);
+                    return Ok(());
                 }
                 return Err(e);
             }

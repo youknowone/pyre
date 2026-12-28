@@ -1296,8 +1296,8 @@ pub fn sortkey_portal_runner(
 /// What `update_set_driver`'s merge point hands back to the portal
 /// (`warmspot.py handle_jitexception`).
 pub enum UpdateSetJitExit {
-    /// `DoneWithThisFrameInt` / `ExitFrameWithException`: the portal's return value.
-    Done(Result<i64, crate::PyError>),
+    /// `DoneWithThisFrameVoid` / `ExitFrameWithException`: the portal's return value.
+    Done(Result<(), crate::PyError>),
     /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
     /// `portal_ptr(*args)` again with these greens and reds.
     ContinueRunningNormally {
@@ -1352,7 +1352,7 @@ pub fn update_set_merge_point(
 /// origportal stub; the runtime body below stays the `FnPtrCell` hook so
 /// every entry ticks `increment_function_threshold`.
 type UpdateSetPortalRunnerFn =
-    fn(PyObjectRef, PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<i64, crate::PyError>;
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<(), crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static UPDATE_SET_PORTAL_RUNNER_HOOK: UpdateSetPortalRunnerFn);
 
@@ -1370,7 +1370,7 @@ pub fn update_set_portal_runner(
     w_set: PyObjectRef,
     w_item: PyObjectRef,
     wrap_hash_error: i64,
-) -> Result<i64, crate::PyError> {
+) -> Result<(), crate::PyError> {
     match UPDATE_SET_PORTAL_RUNNER_HOOK.get() {
         Some(f) => f(tp, w_iter, w_set, w_item, wrap_hash_error),
         None => crate::objspace::std::setobject::update_set_portal(

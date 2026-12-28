@@ -7301,7 +7301,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // `jitdrivers_sd[8]`. Always on (no env gate). novable, no_loop_header.
     let mut jd8 =
         pyre_jit_trace::update_set_state::UpdateSetJitState::update_set_driver_descriptor();
-    jd8.result_type = majit_ir::Type::Int;
+    jd8.result_type = majit_ir::Type::Void;
     jd8.portal_runner_adr =
         pyre_interpreter::residual_word_addr!(6, ll_update_set_portal_runner_shim,) as i64;
     jd8.handle_jitexc_from_bh = Some(update_set_portal_runner);
@@ -13872,9 +13872,8 @@ fn drive_list_extend_trace(
 
 /// `warmspot.py ll_portal_runner` for `update_set_driver`:
 /// `EnterJitAssembler(procedure_token)`, then `handle_jitexception`.
-/// `Some` is the portal's own result (`DoneWithThisFrameInt`, or the raise
-/// of `ExitFrameWithExceptionRef`). `None` leaves the drain at its merge
-/// point with nothing executed.
+/// `Some` is the portal's own result, its raise, or `ContinueRunningNormally`.
+/// `None` only when no compiled code ran.
 fn run_compiled_update_set(
     green_key: u64,
     procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
@@ -13950,11 +13949,16 @@ fn run_compiled_update_set(
                 )));
             }
             break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                Ok(0),
+                Ok(()),
             )));
         }
         if !has_storage {
-            break None;
+            // compile.py PropagateExceptionDescr.handle_fail: raise the
+            // grabbed exception, or MemoryError when there is none.
+            break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
+                Err(portal_error_from_exc_ref(guard_exc)
+                    .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error(""))),
+            )));
         }
         let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(guard_exc);
         if let Some(ref descr_arc) = descr_arc {
@@ -13969,24 +13973,17 @@ fn run_compiled_update_set(
             match resolution {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                     let tp = roots.get(base);
-                    if let Some(exit) = update_set_crn_from_live(&live, tp) {
-                        break Some(exit);
-                    }
+                    break Some(
+                        update_set_crn_from_live(&live, tp)
+                            .expect("a compiled bridge continues with every portal red"),
+                    );
                 }
-                Some(crate::call_jit::BridgeResolution::Finished(cv)) => {
-                    match cv {
-                        pyre_jit_trace::state::ConcreteValue::Int(_) => {
-                            break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                                Ok(0),
-                            )));
-                        }
-                        pyre_jit_trace::state::ConcreteValue::Null => {
-                            // Empty abort without `DoneWithThisFrameInt`
-                            // (`warmspot.py` `ContinueRunningNormally`).
-                            break None;
-                        }
-                        _ => unreachable!("update_set_portal returns an Int"),
-                    }
+                Some(crate::call_jit::BridgeResolution::Finished(_)) => {
+                    // A void portal: every `cv` is the finish
+                    // (`DoneWithThisFrameVoid` arrives as `Finished(Null)`).
+                    break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
+                        Ok(()),
+                    )));
                 }
                 Some(crate::call_jit::BridgeResolution::FinishedException(cv)) => {
                     break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
@@ -14031,17 +14028,19 @@ fn run_compiled_update_set(
                     Err(err),
                 )));
             }
-            crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_) => {
+            crate::call_jit::BlackholeResult::DoneWithThisFrameVoid => {
                 break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                    Ok(0),
+                    Ok(()),
                 )));
             }
-            crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
+            crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
             | crate::call_jit::BlackholeResult::DoneWithThisFrameRef(_)
             | crate::call_jit::BlackholeResult::DoneWithThisFrameFloat(_) => {
-                unreachable!("update_set_portal returns an Int")
+                unreachable!("update_set_portal returns nothing")
             }
-            crate::call_jit::BlackholeResult::BailToInterpreter => break None,
+            crate::call_jit::BlackholeResult::BailToInterpreter => {
+                panic!("update_set: the blackhole left the portal without a continuation")
+            }
         }
     };
     if !matches!(
@@ -14095,7 +14094,7 @@ fn run_compiled_update_set(
 }
 
 /// Drive one jd8 trace of `update_set_portal`. Residuals run on the live
-/// iterator and set. A compiled finish returns `DoneWithThisFrameInt`
+/// iterator and set. A compiled finish returns `DoneWithThisFrameVoid`
 /// so `update_set_portal` returns and does not `space.next` again
 /// (`warmspot.py` `handle_jitexception`).
 fn drive_update_set_trace(
@@ -14227,11 +14226,11 @@ fn drive_update_set_trace(
         let drove =
             meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
 
-        let produced: Option<Result<i64, pyre_interpreter::error::PyError>> = match &drove {
+        let produced: Option<Result<(), pyre_interpreter::error::PyError>> = match &drove {
             Some(TraceAction::Finish {
                 exit_with_exception: false,
                 ..
-            }) => Some(Ok(0)),
+            }) => Some(Ok(())),
             Some(TraceAction::Finish {
                 exit_with_exception: true,
                 ..
@@ -14399,9 +14398,9 @@ fn drive_update_set_trace(
                         as pyre_object::PyObjectRef;
                     return Some(update_set_crn_from_banks(&args.red_int, &args.red_ref, tp));
                 }
-                JitException::DoneWithThisFrameInt(_) => {
+                JitException::DoneWithThisFrameVoid => {
                     return Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                        Ok(0),
+                        Ok(()),
                     )));
                 }
                 JitException::ExitFrameWithExceptionRef(value) => {
@@ -17760,7 +17759,7 @@ fn update_set_ll_portal_runner(
     w_set: pyre_object::PyObjectRef,
     w_item: pyre_object::PyObjectRef,
     wrap_hash_error: i64,
-) -> Result<i64, pyre_interpreter::error::PyError> {
+) -> Result<(), pyre_interpreter::error::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[tp, w_iter, w_set, w_item]);
     if let Some(exit) = update_set_function_entry_jit(
@@ -17824,7 +17823,8 @@ pub extern "C" fn ll_update_set_portal_runner_shim(
         w_set,
         w_item,
         wrap_hash_error,
-    ))
+    ));
+    0
 }
 
 /// `warmspot.py handle_jitexception` for `update_set_driver`.
@@ -17863,7 +17863,7 @@ fn update_set_portal_runner(
         w_item,
         wrap_hash_error,
     ) {
-        Ok(result) => Ok((BhReturnType::Int, result)),
+        Ok(()) => Ok((BhReturnType::Void, 0)),
         Err(mut err) => Err(PortalRunnerFailure::jit(
             JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
         )),
