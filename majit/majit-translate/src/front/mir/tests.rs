@@ -5725,6 +5725,215 @@ fn tuple_ctor_writes_an_empty_class_item() {
     assert_eq!(written, ["__pos_0"], "graph={}", graph.dump());
 }
 
+/// `(None, None)` of `(Option<Vec<*mut Header>>, Option<Vec<*mut Header>>)`.
+/// Shape taken from `baseobjspace::view_as_kwargs`: Option TypeDecl with
+/// layout, builtin-Tuple TypeDecl of two items, Opaque `alloc::vec::Vec`,
+/// and the three Aggregate statements (two `None`s then the pair).
+fn two_none_vec_tuple_llbc() -> Llbc {
+    let mut option_decl = option_enum(0);
+    option_decl["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 8,
+            "align": 8,
+            "variant_layouts": [
+                {"field_offsets": []},
+                {"field_offsets": [0]}
+            ],
+            "repr": {"repr_algo": "Rust", "transparent": false}
+        }
+    }]);
+    let vec_decl = opaque_type(1, &["alloc", "vec", "Vec"]);
+    let header_decl = code_struct(2, &["runtime", "object", "Header"]);
+    let global_decl = opaque_type(4, &["alloc", "alloc", "Global"]);
+    let header_ty = serde_json::json!({"Adt": {"id": 2, "generics": mir_json::no_generics()}});
+    let objptr = serde_json::json!({"RawPtr": [header_ty, "Mut"]});
+    let global_ty = serde_json::json!({"Adt": {"id": 4, "generics": mir_json::no_generics()}});
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [objptr, global_ty],
+                "const_generics": [],
+                "trait_refs": []
+            },
+            "builtin": null
+        }
+    });
+    let opt_ty = option_adt_node(0, vec_ty.clone());
+    let tuple_decl = serde_json::json!({
+        "def_id": 3,
+        "item_meta": {
+            "name": [{"Builtin": [{"Tuple": 2}, 0]}],
+            "span": interior_span(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false},
+            "is_local": false
+        },
+        "kind": {"Struct": [
+            {"name": "_0", "ty": opt_ty.clone(), "attr_info": null},
+            {"name": "_1", "ty": opt_ty.clone(), "attr_info": null}
+        ]},
+        "src": {"Builtin": "Tuple"},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0, 8]}],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }]
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "id": 3,
+            "generics": {
+                "regions": [],
+                "types": [opt_ty.clone(), opt_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            },
+            "builtin": "Tuple"
+        }
+    });
+    let none_agg = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [
+                {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [vec_ty.clone()],
+                        "const_generics": [],
+                        "trait_refs": []
+                    },
+                    "builtin": null
+                },
+                0,
+                null
+            ]},
+            []
+        ]
+    });
+    let pair_agg = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [
+                {
+                    "id": 3,
+                    "generics": {
+                        "regions": [],
+                        "types": [opt_ty.clone(), opt_ty.clone()],
+                        "const_generics": [],
+                        "trait_refs": []
+                    },
+                    "builtin": "Tuple"
+                },
+                null,
+                null
+            ]},
+            [
+                {"Move": interior_place(1, &opt_ty)},
+                {"Move": interior_place(2, &opt_ty)}
+            ]
+        ]
+    });
+    let caller = interior_caller(
+        "two_none_vecs",
+        0,
+        vec![],
+        tuple_ty.clone(),
+        vec![
+            interior_local(0, None, &tuple_ty),
+            interior_local(1, None, &opt_ty),
+            interior_local(2, None, &opt_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(interior_place(1, &opt_ty), none_agg.clone()),
+                interior_assign(interior_place(2, &opt_ty), none_agg),
+                interior_assign(interior_place(0, &tuple_ty), pair_agg),
+            ],
+            interior_return(),
+        )],
+    );
+    llbc_with_types(
+        "fixture",
+        vec![option_decl, vec_decl, header_decl, tuple_decl, global_decl],
+        vec![caller],
+    )
+}
+
+#[test]
+fn tuple_of_two_none_vecs_is_a_tuple() {
+    let llbc = two_none_vec_tuple_llbc();
+    let graph = crate::test_support::lower_function(&llbc, "two_none_vecs")
+        .expect("lower (None, None) of two Option<Vec>");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+    let returned = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find_map(|link| (link.target == graph.returnblock).then(|| link.args.first()))
+        })
+        .flatten()
+        .and_then(LinkArg::as_variable)
+        .expect("return value");
+    let producer = ops
+        .iter()
+        .find(|op| op.result.as_ref() == Some(returned))
+        .unwrap_or_else(|| panic!("return producer missing; graph={}", graph.dump()));
+    assert!(
+        !matches!(producer.kind, OpKind::ConstNone),
+        "(None, None) of two Option<Vec> is not ConstNone; graph={}",
+        graph.dump()
+    );
+    let ctor_name = match &producer.kind {
+        OpKind::Call {
+            target: CallTarget::SyntheticTransparentCtor { name, .. },
+            ..
+        } => name.as_str(),
+        OpKind::NewTuple { args } => {
+            assert_eq!(
+                args.len(),
+                2,
+                "NewTuple has two items; graph={}",
+                graph.dump()
+            );
+            return;
+        }
+        other => panic!(
+            "expected a tuple constructor, got {other:?}; graph={}",
+            graph.dump()
+        ),
+    };
+    assert!(
+        ctor_name == "Tuple" || ctor_name.starts_with("Tuple<") || ctor_name.contains("Tuple"),
+        "ctor name is a tuple, got {ctor_name}; graph={}",
+        graph.dump()
+    );
+    let n_items = ops
+        .iter()
+        .filter(|op| match &op.kind {
+            OpKind::FieldWrite { base, .. } => base == returned,
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        n_items,
+        2,
+        "tuple constructor writes two items; graph={}",
+        graph.dump()
+    );
+}
+
 /// `&T` for a TypeVar is one pointer word. TypeVar is not an unsized
 /// Slice/Str/Dyn node (`symbolic.py` `get_size`).
 #[test]
@@ -21355,11 +21564,12 @@ fn transmute_lowering_fixture() -> Llbc {
         serde_json::json!({
             "type_decls": [instruction, pair_struct],
             "fun_decls": [
-                caller(0, "transmute_u8_to_instruction", u8_ty, instruction_ty),
+                caller(0, "transmute_u8_to_instruction", u8_ty.clone(), instruction_ty),
                 caller(1, "transmute_u64_to_f64", u64_ty.clone(), f64_ty),
                 transmute,
                 caller(3, "transmute_rawptr_to_fnptr", raw_ptr_ty, fnptr_ty),
-                caller(4, "transmute_struct_to_u64", pair_struct_ty, u64_ty)
+                caller(4, "transmute_struct_to_u64", pair_struct_ty, u64_ty),
+                caller(5, "transmute_u8_to_u8", u8_ty.clone(), u8_ty)
             ],
         }),
     );
@@ -21472,10 +21682,80 @@ pub(in crate::front::mir) fn range_contains_fixture() -> Llbc {
 }
 
 #[test]
-fn same_size_int_bank_transmute_lowers_to_same_as() {
+fn same_size_transmute_across_signedness_is_intmask() {
     let llbc = transmute_lowering_fixture();
     let graph = crate::test_support::lower_function(&llbc, "transmute_u8_to_instruction")
         .expect("lower u8-to-Instruction transmute");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+
+    let input = ops
+        .iter()
+        .find_map(|op| match (&op.result, &op.kind) {
+            (Some(result), OpKind::Input { name, .. }) if name == "value" => Some(result),
+            _ => None,
+        })
+        .expect("value input");
+    let intmasks: Vec<_> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice() == ["rpython", "rlib", "rarithmetic", "intmask"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        intmasks.len(),
+        1,
+        "unsigned→signed same-bank transmute is one intmask; graph={}",
+        graph.dump()
+    );
+    let intmask = intmasks[0];
+    match &intmask.kind {
+        OpKind::Call {
+            args, result_ty, ..
+        } => {
+            assert_eq!(
+                result_ty,
+                &ValueType::Int,
+                "intmask result_ty is Int; graph={}",
+                graph.dump()
+            );
+            assert_eq!(
+                args.first().and_then(LinkArg::as_variable),
+                Some(input),
+                "intmask operand is the input; graph={}",
+                graph.dump()
+            );
+        }
+        other => panic!("expected Call, got {other:?}"),
+    }
+    let returned = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find_map(|link| (link.target == graph.returnblock).then(|| link.args.first()))
+        })
+        .flatten()
+        .and_then(LinkArg::as_variable);
+    assert_eq!(returned, intmask.result.as_ref());
+}
+
+#[test]
+fn same_size_same_signedness_transmute_aliases_the_input() {
+    let llbc = transmute_lowering_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "transmute_u8_to_u8")
+        .expect("lower u8-to-u8 transmute");
     let ops: Vec<_> = graph
         .blocks
         .iter()

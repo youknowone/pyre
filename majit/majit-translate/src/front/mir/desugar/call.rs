@@ -2582,7 +2582,31 @@ impl<'a> Lowering<'a> {
                         }
                         // Same bank and same size: the destination local is
                         // the argument. `remove_same_as` deletes this copy.
-                        self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                        // A pair of different signedness is `rarithmetic.intmask`
+                        // / `r_uint`.
+                        let dest_vt = self.value_type_of(&call.dest.ty);
+                        if matches!(
+                            (&src_vt, &dest_vt),
+                            (ValueType::Unsigned, ValueType::Int)
+                                | (ValueType::Int, ValueType::Unsigned)
+                        ) {
+                            let (kind, result) = signedness_retype_op(
+                                &mut self.graph,
+                                args[0].clone(),
+                                matches!(dest_vt, ValueType::Int),
+                            );
+                            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                result: Some(result.clone()),
+                                kind,
+                            });
+                            self.local_var[dest_local] = Some(LocalValue::One(result));
+                        } else {
+                            self.alias_dest_to_arg0_inherit(
+                                dest_local,
+                                args[0].clone(),
+                                &arg_locals,
+                            );
+                        }
                         let target_bb = self.block_id[target];
                         let link_args = self.edge_args(mir_bb, target)?;
                         self.graph.set_goto(bb_id, target_bb, link_args);
