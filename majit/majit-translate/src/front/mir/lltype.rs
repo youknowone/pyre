@@ -12529,6 +12529,12 @@ fn split_spelling_head_args(spelling: &str) -> (&str, Vec<&str>) {
     (head, split_top_level_type_args(inner))
 }
 
+/// `rustpython_wtf8::Wtf8CodePoints`, the iterator of `Wtf8::code_points`.
+/// A type of that name in another crate is not it.
+pub(in crate::front::mir) fn is_wtf8_code_points_path(path: &str) -> bool {
+    path == "rustpython_wtf8::Wtf8CodePoints"
+}
+
 /// Zero-alloc equivalent of `views::is_core_slice_reverse` on a `name_path_str`.
 pub(in crate::front::mir) fn is_core_slice_reverse_path(path: &str) -> bool {
     let mut parts = path.split("::");
@@ -15272,7 +15278,7 @@ pub(in crate::front::mir) fn adt_node_class_root_with(
     let td = llbc.type_by_id(def_id)?;
     // The value is a `rutf8.Utf8StringIterator` (`SomeIterator`), like
     // `Chars`; it has no classdef to cast to.
-    if td.item_meta.name_path_str().ends_with("Wtf8CodePoints") {
+    if is_wtf8_code_points_path(td.item_meta.name_path_str()) {
         return None;
     }
     // Pointer-shaped payloads stay on the wrapper (`PyError`).

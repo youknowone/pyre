@@ -70115,8 +70115,20 @@ fn wtf8_code_points_for_loop_does_not_cast_the_iterator() {
     assert_no_instance_cast(&graph, "Wtf8CodePoints");
 }
 
-/// `s.code_points()`, then `next` when `advanced`, then `count`.
-fn code_points_count_llbc(advanced: bool) -> Llbc {
+/// What runs between `s.code_points()` and `count`.
+#[derive(Clone, Copy, PartialEq)]
+enum BeforeCount {
+    Nothing,
+    /// `it.next()`.
+    Next,
+    /// `if flag { count } else { n }`.
+    Branch,
+    /// `count` runs again while `flag` holds.
+    Loop,
+}
+
+/// `s.code_points()`, then `before`, then `count`.
+fn code_points_count_llbc(before: BeforeCount) -> Llbc {
     let s_ty = str_ref_ty();
     let it_ty = interior_adt(2);
     let it_ref = serde_json::json!({"Ref": ["Erased", it_ty.clone(), "Mut"]});
@@ -70150,50 +70162,57 @@ fn code_points_count_llbc(advanced: bool) -> Llbc {
     );
     let call_count = interior_call(
         3,
-        vec![interior_copy(interior_place(2, &it_ty))],
+        vec![interior_copy(interior_place(6, &it_ty))],
         interior_place(0, &n_ty),
         4,
         3,
     );
-    let middle = if advanced {
-        interior_bb(
+    let flag = || interior_copy(interior_place(2, &interior_bool()));
+    let middle = match before {
+        BeforeCount::Next => interior_bb(
             vec![interior_assign(
-                interior_place(3, &it_ref),
-                interior_mut_ref_rvalue(interior_place(2, &it_ty)),
+                interior_place(4, &it_ref),
+                interior_mut_ref_rvalue(interior_place(6, &it_ty)),
             )],
             interior_call(
                 2,
-                vec![interior_copy(interior_place(3, &it_ref))],
-                interior_place(4, &opt_ty),
+                vec![interior_copy(interior_place(4, &it_ref))],
+                interior_place(5, &opt_ty),
                 2,
                 3,
             ),
-        )
-    } else {
-        interior_bb(
-            vec![],
-            serde_json::json!({"span": interior_span(), "kind": {"Goto": {"target": 2}}}),
-        )
+        ),
+        BeforeCount::Branch => interior_bb(vec![], interior_switch_if(flag(), 2, 4)),
+        BeforeCount::Nothing | BeforeCount::Loop => interior_bb(vec![], interior_goto(2)),
+    };
+    let last = match before {
+        BeforeCount::Loop => interior_switch_if(flag(), 2, 5),
+        _ => interior_goto(5),
     };
     let caller = interior_caller(
         "count_site",
-        1,
-        vec![s_ty.clone()],
+        3,
+        vec![s_ty.clone(), interior_bool(), n_ty.clone()],
         n_ty.clone(),
         vec![
             interior_local(0, None, &n_ty),
             interior_local(1, Some("s"), &s_ty),
-            interior_local(2, Some("it"), &it_ty),
-            interior_local(3, None, &it_ref),
-            interior_local(4, None, &opt_ty),
+            interior_local(2, Some("flag"), &interior_bool()),
+            interior_local(3, Some("n"), &n_ty),
+            interior_local(4, None, &it_ref),
+            interior_local(5, None, &opt_ty),
+            interior_local(6, Some("it"), &it_ty),
         ],
         vec![
             interior_bb(
-                vec![],
+                vec![interior_assign(
+                    interior_place(0, &n_ty),
+                    interior_use(interior_place(3, &n_ty)),
+                )],
                 interior_call(
                     1,
                     vec![interior_copy(interior_place(1, &s_ty))],
-                    interior_place(2, &it_ty),
+                    interior_place(6, &it_ty),
                     1,
                     3,
                 ),
@@ -70201,6 +70220,7 @@ fn code_points_count_llbc(advanced: bool) -> Llbc {
             middle,
             interior_bb(vec![], call_count),
             interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], last),
             interior_bb(vec![], interior_return()),
         ],
     );
@@ -70215,25 +70235,163 @@ fn code_points_count_llbc(advanced: bool) -> Llbc {
     )
 }
 
-/// `code_points().count()` is `rutf8.codepoints_in_utf8` of the string.
-/// Once `next` advanced the iterator, the string no longer answers how
-/// many items are left, so that `count` stays a call on the iterator.
+/// `code_points().count()` is `rutf8.codepoints_in_utf8` of the string, also
+/// when a branch may skip it. Once `next` advanced the iterator, or when a
+/// loop counts it again, the string no longer answers how many items are
+/// left, so that `count` stays a call on the iterator.
 #[test]
 fn wtf8_code_points_count_reads_the_string_only_when_it_is_the_one_consumer() {
-    let direct = lower_interior(&code_points_count_llbc(false), "count_site");
-    assert!(graph_calls_leaf(&direct, "codepoints_in_utf8"));
-    assert!(!graph_calls_leaf(
-        &direct,
-        crate::runtime_names::shims::WTF8_ITER
-    ));
+    for before in [BeforeCount::Nothing, BeforeCount::Branch] {
+        let graph = lower_interior(&code_points_count_llbc(before), "count_site");
+        assert!(graph_calls_leaf(&graph, "codepoints_in_utf8"));
+        assert!(!graph_calls_leaf(
+            &graph,
+            crate::runtime_names::shims::WTF8_ITER
+        ));
+    }
+    for before in [BeforeCount::Next, BeforeCount::Loop] {
+        let graph = lower_interior(&code_points_count_llbc(before), "count_site");
+        assert!(!graph_calls_leaf(&graph, "codepoints_in_utf8"));
+        assert!(graph_calls_leaf(
+            &graph,
+            crate::runtime_names::shims::WTF8_ITER
+        ));
+        assert!(graph_calls_leaf(&graph, "count"));
+    }
+}
 
-    let advanced = lower_interior(&code_points_count_llbc(true), "count_site");
-    assert!(!graph_calls_leaf(&advanced, "codepoints_in_utf8"));
-    assert!(graph_calls_leaf(
-        &advanced,
-        crate::runtime_names::shims::WTF8_ITER
-    ));
-    assert!(graph_calls_leaf(&advanced, "count"));
+/// An iterator that another function built is the iterator object: its
+/// `count` is not a question about a string.
+#[test]
+fn wtf8_code_points_count_of_a_parameter_stays_a_call_on_the_iterator() {
+    let it_ty = interior_adt(0);
+    let n_ty = interior_usize();
+    let count = interior_opaque(
+        1,
+        &["rustpython_wtf8", "Wtf8CodePoints", "count"],
+        vec![it_ty.clone()],
+        n_ty.clone(),
+    );
+    let caller = interior_caller(
+        "count_site",
+        1,
+        vec![it_ty.clone()],
+        n_ty.clone(),
+        vec![
+            interior_local(0, None, &n_ty),
+            interior_local(1, Some("it"), &it_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &it_ty))],
+                    interior_place(0, &n_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![opaque_type(0, &["rustpython_wtf8", "Wtf8CodePoints"])],
+        vec![caller, count],
+    );
+    let graph = lower_interior(&llbc, "count_site");
+    assert!(!graph_calls_leaf(&graph, "codepoints_in_utf8"));
+    assert!(graph_calls_leaf(&graph, "count"));
+}
+
+/// Only `rustpython_wtf8::Wtf8CodePoints` is the string iterator. Another
+/// type whose name ends the same way keeps its class.
+#[test]
+fn only_the_wtf8_iterator_type_has_no_class_root() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            opaque_type(0, &["rustpython_wtf8", "Wtf8CodePoints"]),
+            opaque_type(1, &["example", "MyWtf8CodePoints"]),
+        ],
+        vec![],
+    );
+    let root = |id| {
+        super::adt_node_class_root_with(&interior_adt(id), &llbc, super::no_tombstoned_leaves())
+    };
+    assert_eq!(root(0), None);
+    assert!(root(1).is_some_and(|root| root.ends_with("MyWtf8CodePoints")));
+}
+
+/// `s.code_points().nth(n)`: the caller, `nth` and `code_points`, for the
+/// type ids 1 (`CodePoint`) and 2 (`Wtf8CodePoints`).
+fn code_points_nth_funs(opt_ty: &serde_json::Value) -> Vec<serde_json::Value> {
+    let s_ty = interior_adt(1);
+    let it_ty = interior_adt(2);
+    let it_ref = interior_mut_ref(it_ty.clone());
+    let n_ty = interior_usize();
+    let nth = interior_opaque(
+        1,
+        &["rustpython_wtf8", "Wtf8CodePoints", "nth"],
+        vec![it_ref.clone(), n_ty.clone()],
+        opt_ty.clone(),
+    );
+    let code_points = interior_opaque(
+        2,
+        &["rustpython_wtf8", "Wtf8", "code_points"],
+        vec![s_ty.clone()],
+        it_ty.clone(),
+    );
+    let caller = interior_caller(
+        "nth_site",
+        2,
+        vec![s_ty.clone(), n_ty.clone()],
+        opt_ty.clone(),
+        vec![
+            interior_local(0, None, opt_ty),
+            interior_local(1, Some("s"), &s_ty),
+            interior_local(2, Some("n"), &n_ty),
+            interior_local(3, None, &it_ty),
+            interior_local(4, None, &it_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(1, &s_ty))],
+                    interior_place(3, &it_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &it_ref),
+                    interior_mut_ref_rvalue(interior_place(3, &it_ty)),
+                )],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(4, &it_ref)),
+                        interior_copy(interior_place(2, &n_ty)),
+                    ],
+                    interior_place(0, opt_ty),
+                    3,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    vec![caller, nth, code_points]
+}
+
+fn code_points_iterator_type() -> serde_json::Value {
+    opaque_type(2, &["rustpython_wtf8", "Wtf8CodePoints"])
 }
 
 /// `Wtf8CodePoints::nth(s, n)` is `rutf8.py` `next_codepoint_pos` /
@@ -70243,8 +70401,6 @@ fn wtf8_code_points_count_reads_the_string_only_when_it_is_the_one_consumer() {
 #[test]
 fn wtf8_code_points_nth_lowers_to_minted_helper() {
     use crate::front::wtf8_nth::LL_WTF8_NTH;
-    let s_ty = interior_adt(1);
-    let n_ty = interior_usize();
     let cp_ty = interior_adt(1);
     let opt_ty = option_adt_node(0, cp_ty);
     let wtf8 = interior_struct(
@@ -70255,41 +70411,12 @@ fn wtf8_code_points_nth_lowers_to_minted_helper() {
         &[0],
         false,
     );
-    let nth = interior_opaque(
-        1,
-        &["rustpython_wtf8", "Wtf8CodePoints", "nth"],
-        vec![s_ty.clone(), n_ty.clone()],
-        opt_ty.clone(),
+    let funs = code_points_nth_funs(&opt_ty);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![option_enum(0), wtf8, code_points_iterator_type()],
+        funs,
     );
-    let caller = interior_caller(
-        "nth_site",
-        2,
-        vec![s_ty.clone(), n_ty.clone()],
-        opt_ty.clone(),
-        vec![
-            interior_local(0, None, &opt_ty),
-            interior_local(1, Some("s"), &s_ty),
-            interior_local(2, Some("n"), &n_ty),
-        ],
-        vec![
-            interior_bb(
-                vec![],
-                interior_call(
-                    1,
-                    vec![
-                        interior_copy(interior_place(1, &s_ty)),
-                        interior_copy(interior_place(2, &n_ty)),
-                    ],
-                    interior_place(0, &opt_ty),
-                    2,
-                    1,
-                ),
-            ),
-            interior_bb(vec![], interior_unwind()),
-            interior_bb(vec![], interior_return()),
-        ],
-    );
-    let llbc = llbc_with_types("fixture", vec![option_enum(0), wtf8], vec![caller, nth]);
     let graph = lower_interior(&llbc, "nth_site");
     assert_nth_struct_payload_writes_value(&graph, LL_WTF8_NTH);
 }
@@ -70302,8 +70429,6 @@ fn wtf8_code_points_nth_lowers_to_minted_helper() {
 #[test]
 fn wtf8_code_points_nth_dedup_struct_payload_writes_value() {
     use crate::front::wtf8_nth::LL_WTF8_NTH;
-    let s_ty = interior_adt(1);
-    let n_ty = interior_usize();
     let dest_ty = serde_json::json!({"Deduplicated": 10});
     let cp_body = interior_adt(1);
     let opt_body = option_adt_node(0, serde_json::json!({"Deduplicated": 11}));
@@ -70315,47 +70440,14 @@ fn wtf8_code_points_nth_dedup_struct_payload_writes_value() {
         &[0],
         false,
     );
-    let nth = interior_opaque(
-        1,
-        &["rustpython_wtf8", "Wtf8CodePoints", "nth"],
-        vec![s_ty.clone(), n_ty.clone()],
-        dest_ty.clone(),
-    );
-    let caller = interior_caller(
-        "nth_site",
-        2,
-        vec![s_ty.clone(), n_ty.clone()],
-        dest_ty.clone(),
-        vec![
-            interior_local(0, None, &dest_ty),
-            interior_local(1, Some("s"), &s_ty),
-            interior_local(2, Some("n"), &n_ty),
-        ],
-        vec![
-            interior_bb(
-                vec![],
-                interior_call(
-                    1,
-                    vec![
-                        interior_copy(interior_place(1, &s_ty)),
-                        interior_copy(interior_place(2, &n_ty)),
-                    ],
-                    interior_place(0, &dest_ty),
-                    2,
-                    1,
-                ),
-            ),
-            interior_bb(vec![], interior_unwind()),
-            interior_bb(vec![], interior_return()),
-        ],
-    );
+    let funs = code_points_nth_funs(&dest_ty);
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
         "translated": {
             "crate_name": "fixture",
-            "type_decls": [option_enum(0), struct_cp],
-            "fun_decls": [caller, nth],
+            "type_decls": [option_enum(0), struct_cp, code_points_iterator_type()],
+            "fun_decls": funs,
             "global_decls": [],
             "trait_decls": [],
             "trait_impls": []
@@ -70377,8 +70469,6 @@ fn wtf8_code_points_nth_dedup_struct_payload_writes_value() {
 fn wtf8_code_points_nth_opaque_payload_declines() {
     use crate::front::wtf8_nth::LL_WTF8_NTH;
     use crate::model::{CallTarget, OpKind};
-    let s_ty = interior_adt(1);
-    let n_ty = interior_usize();
     let dest_ty = serde_json::json!({"Deduplicated": 10});
     let cp_body = interior_adt(1);
     let opt_body = option_adt_node(0, serde_json::json!({"Deduplicated": 11}));
@@ -70388,47 +70478,14 @@ fn wtf8_code_points_nth_opaque_payload_declines() {
         "kind": "Opaque",
         "layout": interior_layout(4, &[0], false)
     });
-    let nth = interior_opaque(
-        1,
-        &["rustpython_wtf8", "Wtf8CodePoints", "nth"],
-        vec![s_ty.clone(), n_ty.clone()],
-        dest_ty.clone(),
-    );
-    let caller = interior_caller(
-        "nth_site",
-        2,
-        vec![s_ty.clone(), n_ty.clone()],
-        dest_ty.clone(),
-        vec![
-            interior_local(0, None, &dest_ty),
-            interior_local(1, Some("s"), &s_ty),
-            interior_local(2, Some("n"), &n_ty),
-        ],
-        vec![
-            interior_bb(
-                vec![],
-                interior_call(
-                    1,
-                    vec![
-                        interior_copy(interior_place(1, &s_ty)),
-                        interior_copy(interior_place(2, &n_ty)),
-                    ],
-                    interior_place(0, &dest_ty),
-                    2,
-                    1,
-                ),
-            ),
-            interior_bb(vec![], interior_unwind()),
-            interior_bb(vec![], interior_return()),
-        ],
-    );
+    let funs = code_points_nth_funs(&dest_ty);
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
         "translated": {
             "crate_name": "fixture",
-            "type_decls": [option_enum(0), opaque_cp],
-            "fun_decls": [caller, nth],
+            "type_decls": [option_enum(0), opaque_cp, code_points_iterator_type()],
+            "fun_decls": funs,
             "global_decls": [],
             "trait_decls": [],
             "trait_impls": []

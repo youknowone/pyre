@@ -15918,20 +15918,21 @@ fn statements_only_forward(bb: &BasicBlock, watched: &bit_set::BitSet) -> bool {
 }
 
 /// Whether the iterator `Wtf8::code_points` defines in MIR `local` is read
-/// once, by a `count` or `nth` reached from `target` without a branch.
+/// by one `count` or `nth` that runs at most once per construction.
 /// Such a call asks one question about the whole string
-/// (`rutf8.codepoints_in_utf8`, `unicodeobject.py` `_index_to_byte`), so
-/// the iterator object is not needed. Straight-line code runs the call at
-/// most once per construction, which leaves no position to remember.
+/// (`rutf8.codepoints_in_utf8`, `unicodeobject.py` `_index_to_byte`), and
+/// there is no position to remember, so the iterator object is not needed.
+/// A branch may skip the call; a loop that repeats it without building a
+/// new iterator needs the object.
 pub(in crate::front::mir) fn code_points_feed_one_index_call(
     body: &Unstructured,
     llbc: &Llbc,
     local: usize,
-    target: usize,
 ) -> bool {
     let forward_blocks = forward_reachable_mask(llbc, body);
     let watched = forwarded_locals(body, &forward_blocks, local);
     let mut consumer = None;
+    let mut constructions = bit_set::BitSet::new();
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
@@ -15955,11 +15956,13 @@ pub(in crate::front::mir) fn code_points_feed_one_index_call(
                     .count();
                 let defines =
                     matches!(call.dest.kind, PlaceKind::Local(d) if watched.contains(d as usize));
-                if defines && reads == 0 {
+                let path = regular_call_name_path(reg, llbc);
+                let leaf = path.as_deref().and_then(|path| path.rsplit("::").next());
+                if defines && reads == 0 && leaf == Some("code_points") {
+                    constructions.insert(bb_idx);
                     continue;
                 }
-                let indexes = regular_call_name_path(reg, llbc)
-                    .is_some_and(|path| matches!(path.rsplit("::").next(), Some("count" | "nth")));
+                let indexes = matches!(leaf, Some("count" | "nth"));
                 if defines
                     || !indexes
                     || reads != 1
@@ -15975,32 +15978,24 @@ pub(in crate::front::mir) fn code_points_feed_one_index_call(
     let Some(consumer) = consumer else {
         return false;
     };
-    let mut at = target;
-    for _ in 0..body.body().len() {
+    let mut seen = constructions;
+    let mut pending = block_normal_successors(llbc, body, consumer);
+    while let Some(at) = pending.pop() {
         if at == consumer {
-            return true;
-        }
-        let Some(bb) = body.body().get(at) else {
             return false;
-        };
-        at = match bb.term_ref(llbc) {
-            Ok(
-                TermKind::Goto { target }
-                | TermKind::Call { target, .. }
-                | TermKind::Assert { target, .. }
-                | TermKind::Drop { target, .. },
-            ) => *target as usize,
-            _ => return false,
-        };
+        }
+        if seen.insert(at) {
+            pending.extend(block_normal_successors(llbc, body, at));
+        }
     }
-    false
+    true
 }
 
-/// Whether MIR `local` holds, or borrows, an iterator object that
-/// `Wtf8::code_points` built. The dest of a `code_points` whose one
-/// consumer is an index call is the string
-/// ([`code_points_feed_one_index_call`]).
-pub(in crate::front::mir) fn local_is_code_point_iterator(
+/// Whether MIR `local` holds, or borrows, the string a `Wtf8::code_points`
+/// call was given, in place of the iterator
+/// ([`code_points_feed_one_index_call`]). Any other `Wtf8CodePoints`,
+/// one received from another function included, is the iterator object.
+pub(in crate::front::mir) fn local_is_code_points_string(
     body: &Unstructured,
     llbc: &Llbc,
     local: usize,
@@ -16010,7 +16005,7 @@ pub(in crate::front::mir) fn local_is_code_point_iterator(
         if !forward_blocks[bb_idx] {
             return false;
         }
-        let Ok(TermKind::Call { call, target, .. }) = bb.term_ref(llbc) else {
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
             return false;
         };
         let CallFunc::Regular(reg) = &call.func else {
@@ -16023,7 +16018,7 @@ pub(in crate::front::mir) fn local_is_code_point_iterator(
         regular_call_name_path(reg, llbc)
             .is_some_and(|path| path.rsplit("::").next() == Some("code_points"))
             && forwarded_locals(body, &forward_blocks, dest).contains(local)
-            && !code_points_feed_one_index_call(body, llbc, dest, *target as usize)
+            && code_points_feed_one_index_call(body, llbc, dest)
     })
 }
 

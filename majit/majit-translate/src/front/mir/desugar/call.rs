@@ -9403,7 +9403,7 @@ impl<'a> Lowering<'a> {
                             &["rustpython_wtf8", "Wtf8", "code_points"],
                         ))
                 {
-                    if code_points_feed_one_index_call(self.body, self.llbc, dest_local, target) {
+                    if code_points_feed_one_index_call(self.body, self.llbc, dest_local) {
                         self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     } else {
                         let res = self
@@ -9436,8 +9436,8 @@ impl<'a> Lowering<'a> {
                 if args.len() == 1
                     && call_template_leaf(&segments) == Some("count")
                     && segments.iter().any(|seg| seg.contains("Wtf8CodePoints"))
-                    && !arg_locals.first().copied().flatten().is_some_and(|local| {
-                        local_is_code_point_iterator(self.body, self.llbc, local)
+                    && arg_locals.first().copied().flatten().is_some_and(|local| {
+                        local_is_code_points_string(self.body, self.llbc, local)
                     })
                 {
                     let start = self
@@ -9485,8 +9485,8 @@ impl<'a> Lowering<'a> {
                 if args.len() == 2
                     && call_template_leaf(&segments) == Some("nth")
                     && segments.iter().any(|seg| seg.contains("Wtf8CodePoints"))
-                    && !arg_locals.first().copied().flatten().is_some_and(|local| {
-                        local_is_code_point_iterator(self.body, self.llbc, local)
+                    && arg_locals.first().copied().flatten().is_some_and(|local| {
+                        local_is_code_points_string(self.body, self.llbc, local)
                     })
                     && self.try_lower_wtf8_code_points_nth(
                         mir_bb,
@@ -12361,9 +12361,17 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => recv_ty.clone(),
                 };
-                let item_tyref = self
-                    .tyref_adt_type_arg(&iter_ty, 0)
-                    .unwrap_or_else(|| clone_tyref(&iter_ty));
+                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
+                // `find`'s predicate takes `&I::Item`. An item read from the
+                // iterator's own type argument is `I::Item` already.
+                let item_tyref = if find_kind == crate::front::iter_adapter::IteratorFindKind::Find
+                    && self.tyref_adt_type_arg(&iter_ty, 0).is_none()
+                {
+                    self.tyref_peel_ref_to_pointee(&item_tyref)
+                        .unwrap_or(item_tyref)
+                } else {
+                    item_tyref
+                };
                 let payload_ty = tyref_to_value_type_with(
                     &item_tyref,
                     self.llbc,
@@ -15675,7 +15683,7 @@ impl Lowering<'_> {
     fn tyref_is_code_point_iter(&self, ty: &TyRef) -> bool {
         adt_path_of_tyref(ty, self.llbc)
             .or_else(|| self.tyref_ref_adt_path(ty))
-            .is_some_and(|path| path.rsplit("::").next() == Some("Wtf8CodePoints"))
+            .is_some_and(|path| is_wtf8_code_points_path(&path))
     }
 
     fn note_code_point_item(&mut self, item: &TyRef) {
