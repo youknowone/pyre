@@ -56,7 +56,15 @@ fn default_address_graphs() {
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[interpreter_llbc, object_llbc],
         HostStaticAddrs::default(),
-        &["importing", "descroperation", "pycode", "baseobjspace"],
+        &[
+            "importing",
+            "descroperation",
+            "pycode",
+            "baseobjspace",
+            "shared_opcode",
+            "eval",
+            "pyopcode",
+        ],
         &[
             "dunder_import_absolute_head",
             "pin_free_builtin_ord",
@@ -68,6 +76,11 @@ fn default_address_graphs() {
             "code_filename_bytes",
             "is_coroutine",
             "dunder_import_inner",
+            "pop_n",
+            "opcode_build_list",
+            "opcode_build_tuple",
+            "opcode_build_map",
+            "eval_loop",
         ],
     )
     .expect("lower the default-address graphs");
@@ -75,6 +88,7 @@ fn default_address_graphs() {
     check_bytes_ordering_leaves_ll_strcmp_to_w_bytes_object_methods(&program);
     check_dunder_import_inner_erases_pin_roots(&program);
     check_pycode_code_ptr_is_raw_int_kind(&program);
+    crate::shared_opcode_pop_n::check_pop_n_reverse_lowers_to_ll_vec_reverse_r(&program);
 }
 
 /// `dunder_import_absolute_head` is the empty-fromlist arm that holds
