@@ -15270,6 +15270,11 @@ pub(in crate::front::mir) fn adt_node_class_root_with(
     }
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;
+    // The value is a `rutf8.Utf8StringIterator` (`SomeIterator`), like
+    // `Chars`; it has no classdef to cast to.
+    if td.item_meta.name_path_str().ends_with("Wtf8CodePoints") {
+        return None;
+    }
     // Pointer-shaped payloads stay on the wrapper (`PyError`).
     // A by-value holder keeps this struct: `get_ll_dict` builds one
     // `DICT` per key/value and `bookkeeper.py` `getuniqueclassdef` is

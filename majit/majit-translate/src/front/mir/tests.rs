@@ -69924,6 +69924,258 @@ fn rutf8_codepoint_at_pos_lowers_byte_reads_to_ord() {
     );
 }
 
+/// `spec.code_points().map(|cp| cp.to_char_lossy()).collect()` is a loop
+/// over `rutf8.Utf8StringIterator`: `next` yields an integer, and the
+/// closure receives the `CodePoint` built from it.
+#[test]
+fn wtf8_code_points_map_collect_is_a_utf8_iterator_loop() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "spec_chars").expect("lower spec_chars");
+    let calls: Vec<&CallTarget> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } => Some(target),
+            _ => None,
+        })
+        .collect();
+    let paths = |leaf: &str| {
+        calls
+            .iter()
+            .filter(|target| {
+                matches!(target, CallTarget::FunctionPath { segments, .. }
+                    if segments.last().is_some_and(|seg| seg == leaf))
+            })
+            .count()
+    };
+    assert_eq!(paths(crate::runtime_names::shims::WTF8_ITER), 1);
+    assert_eq!(paths("__iter_next"), 1);
+    assert_eq!((paths("map"), paths("collect")), (0, 0), "{calls:#?}");
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. } if field.name == "value"
+                    && field.owner_root.as_deref().is_some_and(|root| root.ends_with("CodePoint"))
+            )),
+        "the item is a CodePoint: {}",
+        graph.dump()
+    );
+}
+
+/// `code_points().collect::<Vec<CodePoint>>()` in
+/// `float_engine_spec_with_width` is the same loop without a callable.
+#[test]
+fn wtf8_code_points_collect_pushes_the_items() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "float_engine_spec_with_width")
+        .expect("lower float_engine_spec_with_width");
+    assert!(graph_calls_leaf(
+        &graph,
+        crate::runtime_names::shims::WTF8_ITER
+    ));
+    let residual: Vec<&[String]> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.iter().any(|seg| seg == "Wtf8CodePoints") => Some(segments.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert!(residual.is_empty(), "{residual:?}");
+    // The buffer holds the `CodePoint` word, and the index of
+    // `for cp in &cps[..]` is not a `CodePoint`.
+    let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
+    let pushed = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments
+                .last()
+                .is_some_and(|leaf| leaf == "ll_vec_append_i") =>
+            {
+                args[1].as_variable().cloned()
+            }
+            _ => None,
+        })
+        .expect("append of the code point");
+    assert!(
+        ops.iter().any(|op| op.result.as_ref() == Some(&pushed)
+            && matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "value")),
+        "{}",
+        graph.dump()
+    );
+    assert_no_instance_cast(&graph, "CodePoint");
+}
+
+fn assert_no_instance_cast(graph: &FunctionGraph, root: &str) {
+    let casts = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter(|op| crate::model::cast_instance_root(&op.kind) == Some(root))
+        .count();
+    assert_eq!(casts, 0, "{}", graph.dump());
+}
+
+/// `for cp in rendered.code_points()` in `wtf8_display_string` moves the
+/// iterator into the loop variable; the move is not an instance cast.
+#[test]
+fn wtf8_code_points_for_loop_does_not_cast_the_iterator() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "wtf8_display_string")
+        .expect("lower wtf8_display_string");
+    assert!(graph_calls_leaf(
+        &graph,
+        crate::runtime_names::shims::WTF8_ITER
+    ));
+    assert_no_instance_cast(&graph, "Wtf8CodePoints");
+}
+
+/// `s.code_points()`, then `next` when `advanced`, then `count`.
+fn code_points_count_llbc(advanced: bool) -> Llbc {
+    let s_ty = str_ref_ty();
+    let it_ty = interior_adt(2);
+    let it_ref = serde_json::json!({"Ref": ["Erased", it_ty.clone(), "Mut"]});
+    let opt_ty = option_adt_node(0, interior_adt(1));
+    let n_ty = interior_usize();
+    let code_point = interior_struct(
+        1,
+        &["rustpython_wtf8", "CodePoint"],
+        &[("value", interior_u32())],
+        4,
+        &[0],
+        false,
+    );
+    let code_points = interior_opaque(
+        1,
+        &["rustpython_wtf8", "Wtf8", "code_points"],
+        vec![s_ty.clone()],
+        it_ty.clone(),
+    );
+    let next = interior_opaque(
+        2,
+        &["rustpython_wtf8", "Wtf8CodePoints", "next"],
+        vec![it_ref.clone()],
+        opt_ty.clone(),
+    );
+    let count = interior_opaque(
+        3,
+        &["rustpython_wtf8", "Wtf8CodePoints", "count"],
+        vec![it_ty.clone()],
+        n_ty.clone(),
+    );
+    let call_count = interior_call(
+        3,
+        vec![interior_copy(interior_place(2, &it_ty))],
+        interior_place(0, &n_ty),
+        4,
+        3,
+    );
+    let middle = if advanced {
+        interior_bb(
+            vec![interior_assign(
+                interior_place(3, &it_ref),
+                interior_mut_ref_rvalue(interior_place(2, &it_ty)),
+            )],
+            interior_call(
+                2,
+                vec![interior_copy(interior_place(3, &it_ref))],
+                interior_place(4, &opt_ty),
+                2,
+                3,
+            ),
+        )
+    } else {
+        interior_bb(
+            vec![],
+            serde_json::json!({"span": interior_span(), "kind": {"Goto": {"target": 2}}}),
+        )
+    };
+    let caller = interior_caller(
+        "count_site",
+        1,
+        vec![s_ty.clone()],
+        n_ty.clone(),
+        vec![
+            interior_local(0, None, &n_ty),
+            interior_local(1, Some("s"), &s_ty),
+            interior_local(2, Some("it"), &it_ty),
+            interior_local(3, None, &it_ref),
+            interior_local(4, None, &opt_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &s_ty))],
+                    interior_place(2, &it_ty),
+                    1,
+                    3,
+                ),
+            ),
+            middle,
+            interior_bb(vec![], call_count),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    llbc_with_types(
+        "fixture",
+        vec![
+            option_enum(0),
+            code_point,
+            opaque_type(2, &["rustpython_wtf8", "Wtf8CodePoints"]),
+        ],
+        vec![caller, code_points, next, count],
+    )
+}
+
+/// `code_points().count()` is `rutf8.codepoints_in_utf8` of the string.
+/// Once `next` advanced the iterator, the string no longer answers how
+/// many items are left, so that `count` stays a call on the iterator.
+#[test]
+fn wtf8_code_points_count_reads_the_string_only_when_it_is_the_one_consumer() {
+    let direct = lower_interior(&code_points_count_llbc(false), "count_site");
+    assert!(graph_calls_leaf(&direct, "codepoints_in_utf8"));
+    assert!(!graph_calls_leaf(
+        &direct,
+        crate::runtime_names::shims::WTF8_ITER
+    ));
+
+    let advanced = lower_interior(&code_points_count_llbc(true), "count_site");
+    assert!(!graph_calls_leaf(&advanced, "codepoints_in_utf8"));
+    assert!(graph_calls_leaf(
+        &advanced,
+        crate::runtime_names::shims::WTF8_ITER
+    ));
+    assert!(graph_calls_leaf(&advanced, "count"));
+}
+
 /// `Wtf8CodePoints::nth(s, n)` is `rutf8.py` `next_codepoint_pos` /
 /// `codepoint_at_pos` via the minted `ll_wtf8_nth` helper, not a residual
 /// 2-segment FunctionPath. A Struct payload writes the unique non-ZST

@@ -3829,7 +3829,7 @@ fn function_path_builtin_shim(segments: &[String]) -> Option<&'static str> {
         Some("enumerate")
     } else if leaf == shims::CHR {
         Some("chr")
-    } else if leaf == shims::UTF8_ITER {
+    } else if leaf == shims::UTF8_ITER || leaf == shims::WTF8_ITER {
         Some("utf8iter")
     } else if leaf == shims::UNICHAR_AS_UTF8 {
         Some("unichr_as_utf8")

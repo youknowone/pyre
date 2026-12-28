@@ -3651,6 +3651,18 @@ impl<'a> Lowering<'a> {
         emit_aggregate_ctor(&mut self.graph, bb_id, &ctor, &[word_var])
     }
 
+    /// The field a `Vec` of one-word `Copy` structs stores per item.
+    pub(in crate::front::mir) fn rust_vec_item_word_field(
+        &self,
+        vec_ty: &TyRef,
+    ) -> Option<(FieldDescriptor, ValueType)> {
+        let item = rust_vec_one_word_copy_struct_item(vec_ty, self.llbc)?;
+        let owner = self.one_word_struct_class_root(&item, None);
+        let word_ty = item.word_value_type();
+        let field = FieldDescriptor::new(item.field_name, owner).with_base_is_deref(true);
+        Some((field, word_ty))
+    }
+
     /// Instance → field word before an element store (`FieldRead` of the
     /// unique non-ZST field).
     pub(in crate::front::mir) fn unwrap_one_word_struct_item(
@@ -4667,6 +4679,35 @@ impl<'a> Lowering<'a> {
         Ok(self.retype_word(mir_bb, item, &helper_ty, item_ty))
     }
 
+    /// The `Some` payload of a pair-slice `next`, typed as the index it
+    /// holds (`rrange.py` `ll_rangenext_*` returns a Signed). A one-word
+    /// struct item would otherwise cast that index to the item's class.
+    fn pair_iter_index_place(&self, payload: &Place) -> Place {
+        let mut place = payload.clone();
+        let is_one_word_struct = ref_pointee_ty(&payload.ty, self.llbc)
+            .is_some_and(|item| tyref_one_word_copy_struct_item(&item, self.llbc).is_some());
+        if !is_one_word_struct {
+            return place;
+        }
+        let PlaceKind::Projection(option, _) = &mut place.kind else {
+            return place;
+        };
+        let Some(mut node) = tyref_node(&option.ty, self.llbc)
+            .and_then(|node| strip_ty_indirections(node, self.llbc))
+            .cloned()
+        else {
+            return place;
+        };
+        let index = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+        let Some(item) = node.pointer_mut("/Adt/generics/types/0") else {
+            return place;
+        };
+        *item = index.clone();
+        option.ty = TyRef::Other(node.into());
+        place.ty = TyRef::Other(index.into());
+        place
+    }
+
     /// The item `next` over pair-slice iterator `iter` yielded into `opt`:
     /// `ll_slice_getitem_fast(ptr, index)`.
     pub(in crate::front::mir) fn pair_iter_item(
@@ -4718,7 +4759,7 @@ impl<'a> Lowering<'a> {
         }
         let saved_iter = self.slice_next_iter[opt];
         self.slice_next_iter[opt] = None;
-        let index = self.resolve_place(mir_bb, payload.clone());
+        let index = self.resolve_place(mir_bb, self.pair_iter_index_place(payload));
         self.slice_next_iter[opt] = saved_iter;
         self.local_var[opt] = saved;
         let index = index?;
@@ -15815,17 +15856,10 @@ fn rust_vec_deref_reverse_only_watched(
     rust_vec_deref_reverse_only_watched_with_ids(body, llbc, local, reverse_ids)
 }
 
-/// Watched set of `local` when every use is a forwarding copy / reborrow
-/// or `<[T]>::reverse`. `None` when a window consumer is in the set.
-fn rust_vec_deref_reverse_only_watched_with_ids(
-    body: &Unstructured,
-    llbc: &Llbc,
-    local: usize,
-    reverse_ids: &[u64],
-) -> Option<bit_set::BitSet> {
+/// `local` and every local that is only a copy, move or reborrow of it.
+fn forwarded_locals(body: &Unstructured, forward_blocks: &[bool], local: usize) -> bit_set::BitSet {
     let mut watched = bit_set::BitSet::new();
     watched.insert(local);
-    let forward_blocks = forward_reachable_mask(llbc, body);
     let mut changed = true;
     while changed {
         changed = false;
@@ -15851,30 +15885,160 @@ fn rust_vec_deref_reverse_only_watched_with_ids(
             }
         }
     }
+    watched
+}
+
+/// Whether no statement of `bb` uses a `watched` local other than to
+/// forward it to another watched local.
+fn statements_only_forward(bb: &BasicBlock, watched: &bit_set::BitSet) -> bool {
+    bb.statements.iter().all(|stmt| {
+        let kind = stmt.stmt_kind_ref();
+        if matches!(
+            kind,
+            Ok(StmtKind::StorageLive(_)
+                | StmtKind::StorageDead(_)
+                | StmtKind::PlaceMention(_)
+                | StmtKind::Borrowck(_))
+        ) {
+            return true;
+        }
+        if let Ok(StmtKind::Assign(place, rvalue)) = kind
+            && matches!(place.kind, PlaceKind::Local(d) if watched.contains(d as usize))
+            && slice_forward_source(rvalue).is_some_and(|src| watched.contains(src))
+        {
+            return true;
+        }
+        !mentions_local(stmt.kind_value(), watched)
+    })
+}
+
+/// Whether the iterator `Wtf8::code_points` defines in MIR `local` is read
+/// once, by a `count` or `nth` reached from `target` without a branch.
+/// Such a call asks one question about the whole string
+/// (`rutf8.codepoints_in_utf8`, `unicodeobject.py` `_index_to_byte`), so
+/// the iterator object is not needed. Straight-line code runs the call at
+/// most once per construction, which leaves no position to remember.
+pub(in crate::front::mir) fn code_points_feed_one_index_call(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+    target: usize,
+) -> bool {
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    let watched = forwarded_locals(body, &forward_blocks, local);
+    let mut consumer = None;
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward_blocks[bb_idx] {
+            continue;
+        }
+        if !statements_only_forward(bb, &watched) {
+            return false;
+        }
+        if !mentions_local(bb.terminator.kind_value(), &watched) {
+            continue;
+        }
+        match bb.term_ref(llbc) {
+            Ok(TermKind::Drop { .. }) => {}
+            Ok(TermKind::Call { call, .. }) => {
+                let CallFunc::Regular(reg) = &call.func else {
+                    return false;
+                };
+                let reads = call
+                    .args
+                    .iter()
+                    .filter(|arg| operand_local(Some(arg)).is_some_and(|arg| watched.contains(arg)))
+                    .count();
+                let defines =
+                    matches!(call.dest.kind, PlaceKind::Local(d) if watched.contains(d as usize));
+                if defines && reads == 0 {
+                    continue;
+                }
+                let indexes = regular_call_name_path(reg, llbc)
+                    .is_some_and(|path| matches!(path.rsplit("::").next(), Some("count" | "nth")));
+                if defines
+                    || !indexes
+                    || reads != 1
+                    || operand_local(call.args.first()).is_none_or(|arg| !watched.contains(arg))
+                    || consumer.replace(bb_idx).is_some()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Some(consumer) = consumer else {
+        return false;
+    };
+    let mut at = target;
+    for _ in 0..body.body().len() {
+        if at == consumer {
+            return true;
+        }
+        let Some(bb) = body.body().get(at) else {
+            return false;
+        };
+        at = match bb.term_ref(llbc) {
+            Ok(
+                TermKind::Goto { target }
+                | TermKind::Call { target, .. }
+                | TermKind::Assert { target, .. }
+                | TermKind::Drop { target, .. },
+            ) => *target as usize,
+            _ => return false,
+        };
+    }
+    false
+}
+
+/// Whether MIR `local` holds, or borrows, an iterator object that
+/// `Wtf8::code_points` built. The dest of a `code_points` whose one
+/// consumer is an index call is the string
+/// ([`code_points_feed_one_index_call`]).
+pub(in crate::front::mir) fn local_is_code_point_iterator(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+) -> bool {
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    body.body().iter().enumerate().any(|(bb_idx, bb)| {
+        if !forward_blocks[bb_idx] {
+            return false;
+        }
+        let Ok(TermKind::Call { call, target, .. }) = bb.term_ref(llbc) else {
+            return false;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            return false;
+        };
+        let PlaceKind::Local(dest) = call.dest.kind else {
+            return false;
+        };
+        let dest = dest as usize;
+        regular_call_name_path(reg, llbc)
+            .is_some_and(|path| path.rsplit("::").next() == Some("code_points"))
+            && forwarded_locals(body, &forward_blocks, dest).contains(local)
+            && !code_points_feed_one_index_call(body, llbc, dest, *target as usize)
+    })
+}
+
+/// Watched set of `local` when every use is a forwarding copy / reborrow
+/// or `<[T]>::reverse`. `None` when a window consumer is in the set.
+fn rust_vec_deref_reverse_only_watched_with_ids(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+    reverse_ids: &[u64],
+) -> Option<bit_set::BitSet> {
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    let watched = forwarded_locals(body, &forward_blocks, local);
     let mut reverses = 0;
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
         }
-        for stmt in &bb.statements {
-            if matches!(
-                stmt.stmt_kind_ref(),
-                Ok(StmtKind::StorageLive(_)
-                    | StmtKind::StorageDead(_)
-                    | StmtKind::PlaceMention(_)
-                    | StmtKind::Borrowck(_))
-            ) {
-                continue;
-            }
-            if let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref()
-                && matches!(place.kind, PlaceKind::Local(d) if watched.contains(d as usize))
-                && slice_forward_source(rvalue).is_some_and(|src| watched.contains(src))
-            {
-                continue;
-            }
-            if mentions_local(stmt.kind_value(), &watched) {
-                return None;
-            }
+        if !statements_only_forward(bb, &watched) {
+            return None;
         }
         if !mentions_local(bb.terminator.kind_value(), &watched) {
             continue;

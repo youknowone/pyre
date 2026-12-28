@@ -14528,7 +14528,11 @@ fn lower_unstructured_body(
         let next_rewritten = if lo.next_call_results.is_empty() && !residual_slice_iter_next {
             0
         } else {
-            crate::front::iter_next::rewire_next_call_sites(&mut lo.graph, &lo.next_call_results)
+            crate::front::iter_next::rewire_next_call_sites(
+                &mut lo.graph,
+                &lo.next_call_results,
+                lo.code_point_payload.as_ref(),
+            )
         };
         // The checked-arith rewrite (`front::checked_arith`) runs on the
         // same simplified graph as the `next`-diamond rewrite: the Option

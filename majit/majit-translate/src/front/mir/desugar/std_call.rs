@@ -594,6 +594,29 @@ fn closure_call_fn_id(td: &TypeDecl, llbc: &Llbc) -> Option<u64> {
         .map(|fd| fd.def_id)
 }
 
+/// The type of the one item a closure (`|x| ..`) or a function item takes.
+pub(in crate::front::mir) fn callable_item_tyref(f_ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let node = tyref_node(f_ty, llbc).and_then(|node| strip_ty_wrappers(node, llbc))?;
+    if let Some(id) = type_node_fn_def_fun_id(node, llbc) {
+        let [item] = llbc.fn_by_id(id)?.signature.inputs.as_slice() else {
+            return None;
+        };
+        return Some(clone_tyref(item));
+    }
+    let td = llbc.type_by_id(adt_node_def_id(node)?)?;
+    let [_, args] = llbc
+        .fn_by_id(closure_call_fn_id(td, llbc)?)?
+        .signature
+        .inputs
+        .as_slice()
+    else {
+        return None;
+    };
+    // `call_mut` takes the arguments as a tuple, the closure body takes
+    // them one by one.
+    Some(tyref_tuple_element(args, 0, llbc).unwrap_or_else(|| clone_tyref(args)))
+}
+
 /// Generated `bitflags!` `bits()` accessor: inherent or `Flags` trait
 /// method of `src_ty`, matched by FunDecl identity.
 fn fun_decl_is_generated_bitflags_bits_accessor(fd: &FunDecl, llbc: &Llbc, src_ty: &TyRef) -> bool {
