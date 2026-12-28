@@ -2330,6 +2330,138 @@ pub fn w_object() -> PyObjectRef {
     crate::baseobjspace::object_space().w_object()
 }
 
+macro_rules! method_owners {
+    (@type_name $key:literal) => { $key };
+    (@type_name $key:literal $tp:literal) => { $tp };
+    ($($key:literal $(as $tp:literal)? => $pred:path),+ $(,)?) => {
+        /// The builtin types with a layout test, by the name `method_owner`
+        /// is asked for.
+        static METHOD_OWNERS: &[(&str, crate::gateway::MethodOwner)] = &[$((
+            $key,
+            crate::gateway::MethodOwner {
+                type_name: method_owners!(@type_name $key $($tp)?),
+                is_instance: Some($pred),
+            },
+        )),+];
+
+        /// `(path, address)` of every layout test in `METHOD_OWNERS`.  An
+        /// `#[inline]` function has a native copy per codegen unit, so the
+        /// address is read back from the owner that stores it.
+        pub fn method_owner_fnaddrs() -> Vec<(&'static str, i64)> {
+            let paths = [$(std::any::type_name_of_val(&$pred)),+];
+            paths
+                .into_iter()
+                .zip(METHOD_OWNERS)
+                .filter_map(|(path, (_, owner))| {
+                    owner.is_instance.map(|test| (path, test as usize as i64))
+                })
+                .collect()
+        }
+    };
+}
+
+method_owners! {
+    "str" => pyre_object::is_str,
+    "bytes" => pyre_object::is_bytes,
+    "bytearray" => pyre_object::is_bytearray,
+    // `int` covers `bool` and the arbitrary-precision layout: all three
+    // are `int` instances at Python level.
+    "int" => pyre_object::is_int_or_long,
+    "bool" => pyre_object::is_bool,
+    "float" => pyre_object::is_float,
+    "complex" => pyre_object::is_complex,
+    // A dict subclass keeps its entries in a reserved-slot backing
+    // rather than the dict layout, and the dict methods already read
+    // through to it, so "has a dict backing" is the receiver test.
+    // `has_dict_backing` refuses frozendict (`PyFrozenDict_Check`).
+    "dict" => crate::type_methods::has_dict_backing,
+    // `PyFrozenDict_Check`: exact frozendict and subclasses. Without this
+    // row the type falls through to `untested_method_owner` and every
+    // descriptor accepts a foreign receiver.
+    "frozendict" => crate::type_methods::has_frozendict_backing,
+    "list" => pyre_object::is_list,
+    "tuple" => pyre_object::is_tuple,
+    "set" => pyre_object::is_set,
+    "frozenset" => pyre_object::is_frozenset,
+    "set_iterator" => pyre_object::is_set_iterator,
+    // Two types report `line_iterator`; the name-keyed owner admits
+    // either and each method body checks the layout it reads.
+    "line_iterator" => crate::pycode::is_named_line_iterator,
+    "positions_iterator" => crate::pycode::is_positions_iter,
+    "range" => pyre_object::functional::is_w_range,
+    "slice" => pyre_object::is_slice,
+    "memoryview" => pyre_object::memoryview::is_w_memoryview,
+    "type" => pyre_object::is_type,
+    "object" => is_any_object,
+    "BaseException" => pyre_object::interp_exceptions::is_exception,
+    // The `iter()` / `reversed()` products and the functional wrappers.
+    // Each reads its receiver's payload at its own layout, so an unchecked
+    // receiver reaches those accessors as type confusion — reproducibly a
+    // SIGSEGV for `type(iter(())).__length_hint__(None)`.
+    "iterator" => pyre_object::is_seq_iter,
+    // Producer-specific identities: str uses `W_FastUnicodeIterObject`;
+    // bytes/bytearray use `W_StringIterObject`; the rest share
+    // the `W_SeqIterObject` payload.
+    "str_ascii_iterator" => pyre_object::is_str_iter,
+    "str_iterator" => pyre_object::is_str_iter,
+    "bytes_iterator" => crate::objspace::std::iterobject::is_string_iter,
+    "bytearray_iterator" => crate::objspace::std::iterobject::is_string_iter,
+    "memory_iterator" => pyre_object::is_seq_iter,
+    // Without the layout test every `array.array` descriptor reads a
+    // foreign receiver through `W_Array`: the itemsize getter hands back
+    // whatever bytes sit at that offset and `w_array_len` divides the
+    // buffer length by it.
+    "array.array" => pyre_object::interp_array::is_array,
+    "array.arrayiterator" => pyre_object::is_seq_iter,
+    "list_iterator" => pyre_object::is_list_iter,
+    "list_reverseiterator" => pyre_object::is_list_reverse_iter,
+    "tuple_iterator" => pyre_object::is_tuple_iter,
+    "range_iterator" => pyre_object::functional::is_range_iter,
+    "longrange_iterator" => pyre_object::is_long_range_iter,
+    "callable_iterator" => pyre_object::operation::is_callable_iterator,
+    "enumerate" => pyre_object::functional::is_enumerate,
+    "reversed" => pyre_object::functional::is_reversed,
+    "map" => pyre_object::functional::is_map,
+    "filter" => pyre_object::functional::is_filter,
+    "zip" => pyre_object::functional::is_zip,
+    "itertools.count" => pyre_object::interp_itertools::is_count,
+    "itertools.repeat" => pyre_object::interp_itertools::is_repeat,
+    // Scanner methods read `W_SRE_Scanner` fields; a foreign receiver is
+    // refused by the gateway before the body runs.
+    "_sre.SRE_Scanner" => pyre_object::interp_sre::is_sre_scanner,
+    // `GeneratorIterator`, `Coroutine` and `AsyncGenerator` share one
+    // Rust payload, but PyPy gives each its own TypeDef and gateway
+    // receiver check.  Keep the predicates kind-specific: accepting any
+    // member of the shared layout would make an unbound descriptor from
+    // one TypeDef callable on either of the other two.
+    "generator" => pyre_object::generator::is_generator,
+    "coroutine" => pyre_object::generator::is_coroutine,
+    "async_generator" => pyre_object::generator::is_async_generator,
+    "coroutine_wrapper" => pyre_object::generator::is_coroutine_wrapper,
+    "async_generator_asend" => pyre_object::generator::is_async_gen_asend,
+    "async_generator_athrow" => pyre_object::generator::is_async_gen_athrow,
+    "types.SimpleNamespace" => crate::module::sys::vm::is_simple_namespace,
+    "property" => pyre_object::descriptor::is_property,
+    "super" => pyre_object::descriptor::is_super,
+    // These four publish their methods through `#[pyre_methods]`, whose
+    // generated wrapper answers a foreign receiver with its own
+    // `got wrong receiver type` wording, or trips its arity guard first
+    // and never reaches the receiver test at all.  `mmap.mmap` raised
+    // nothing whatever: `mmap.mmap.close(1)` read an `int` as a mapping.
+    "_io.BytesIO" => crate::module::_io::is_bytesio,
+    "_io.StringIO" => crate::module::_io::is_stringio,
+    "collections.deque" => crate::module::_collections::is_deque,
+    "mmap.mmap" => mmap_layout,
+    // `_ctypes` builds its two element bases as heap types, whose `name` is
+    // the bare one `__name__` reports, so a dotted key would rename them.
+    // The `tp_name` their descriptors are refused by is spelled here instead:
+    // `descriptor '__getitem__' requires a '_ctypes.Array' object`, while
+    // `stamp_method_owners` still qualifies the methods as `Array.__getitem__`
+    // from its last component.
+    "Array" as "_ctypes.Array" => ctypes_array_layout,
+    "_Pointer" as "_ctypes._Pointer" => ctypes_pointer_layout,
+}
+
 /// The receiver type of every method descriptor a builtin type defines.
 ///
 /// Python 3.14 gives each entry of a type's `tp_methods` / slot table a
@@ -2355,136 +2487,8 @@ pub fn w_object() -> PyObjectRef {
 /// receiver must be present, but a foreign one still reaches the
 /// implementation.
 pub(crate) fn method_owner(type_name: &str) -> Option<&'static crate::gateway::MethodOwner> {
-    macro_rules! owners {
-        ($($name:literal => $pred:path),+ $(,)?) => {
-            match type_name {
-                $($name => {
-                    static OWNER: crate::gateway::MethodOwner = crate::gateway::MethodOwner {
-                        type_name: $name,
-                        is_instance: Some($pred),
-                    };
-                    return Some(&OWNER);
-                })+
-                _ => {}
-            }
-        };
-    }
-    owners! {
-        "str" => pyre_object::is_str,
-        "bytes" => pyre_object::is_bytes,
-        "bytearray" => pyre_object::is_bytearray,
-        // `int` covers `bool` and the arbitrary-precision layout: all three
-        // are `int` instances at Python level.
-        "int" => pyre_object::is_int_or_long,
-        "bool" => pyre_object::is_bool,
-        "float" => pyre_object::is_float,
-        "complex" => pyre_object::is_complex,
-        // A dict subclass keeps its entries in a reserved-slot backing
-        // rather than the dict layout, and the dict methods already read
-        // through to it, so "has a dict backing" is the receiver test.
-        // `has_dict_backing` refuses frozendict (`PyFrozenDict_Check`).
-        "dict" => crate::type_methods::has_dict_backing,
-        // `PyFrozenDict_Check`: exact frozendict and subclasses. Without this
-        // row the type falls through to `untested_method_owner` and every
-        // descriptor accepts a foreign receiver.
-        "frozendict" => crate::type_methods::has_frozendict_backing,
-        "list" => pyre_object::is_list,
-        "tuple" => pyre_object::is_tuple,
-        "set" => pyre_object::is_set,
-        "frozenset" => pyre_object::is_frozenset,
-        "set_iterator" => pyre_object::is_set_iterator,
-        // Two types report `line_iterator`; the name-keyed owner admits
-        // either and each method body checks the layout it reads.
-        "line_iterator" => crate::pycode::is_named_line_iterator,
-        "positions_iterator" => crate::pycode::is_positions_iter,
-        "range" => pyre_object::functional::is_w_range,
-        "slice" => pyre_object::is_slice,
-        "memoryview" => pyre_object::memoryview::is_w_memoryview,
-        "type" => pyre_object::is_type,
-        "object" => is_any_object,
-        "BaseException" => pyre_object::interp_exceptions::is_exception,
-        // The `iter()` / `reversed()` products and the functional wrappers.
-        // Each reads its receiver's payload at its own layout, so an unchecked
-        // receiver reaches those accessors as type confusion — reproducibly a
-        // SIGSEGV for `type(iter(())).__length_hint__(None)`.
-        "iterator" => pyre_object::is_seq_iter,
-        // Producer-specific identities: str uses `W_FastUnicodeIterObject`;
-        // bytes/bytearray use `W_StringIterObject`; the rest share
-        // the `W_SeqIterObject` payload.
-        "str_ascii_iterator" => pyre_object::is_str_iter,
-        "str_iterator" => pyre_object::is_str_iter,
-        "bytes_iterator" => crate::objspace::std::iterobject::is_string_iter,
-        "bytearray_iterator" => crate::objspace::std::iterobject::is_string_iter,
-        "memory_iterator" => pyre_object::is_seq_iter,
-        // Without the layout test every `array.array` descriptor reads a
-        // foreign receiver through `W_Array`: the itemsize getter hands back
-        // whatever bytes sit at that offset and `w_array_len` divides the
-        // buffer length by it.
-        "array.array" => pyre_object::interp_array::is_array,
-        "array.arrayiterator" => pyre_object::is_seq_iter,
-        "list_iterator" => pyre_object::is_list_iter,
-        "list_reverseiterator" => pyre_object::is_list_reverse_iter,
-        "tuple_iterator" => pyre_object::is_tuple_iter,
-        "range_iterator" => pyre_object::functional::is_range_iter,
-        "longrange_iterator" => pyre_object::is_long_range_iter,
-        "callable_iterator" => pyre_object::operation::is_callable_iterator,
-        "enumerate" => pyre_object::functional::is_enumerate,
-        "reversed" => pyre_object::functional::is_reversed,
-        "map" => pyre_object::functional::is_map,
-        "filter" => pyre_object::functional::is_filter,
-        "zip" => pyre_object::functional::is_zip,
-        "itertools.count" => pyre_object::interp_itertools::is_count,
-        "itertools.repeat" => pyre_object::interp_itertools::is_repeat,
-        // Scanner methods read `W_SRE_Scanner` fields; a foreign receiver is
-        // refused by the gateway before the body runs.
-        "_sre.SRE_Scanner" => pyre_object::interp_sre::is_sre_scanner,
-        // `GeneratorIterator`, `Coroutine` and `AsyncGenerator` share one
-        // Rust payload, but PyPy gives each its own TypeDef and gateway
-        // receiver check.  Keep the predicates kind-specific: accepting any
-        // member of the shared layout would make an unbound descriptor from
-        // one TypeDef callable on either of the other two.
-        "generator" => pyre_object::generator::is_generator,
-        "coroutine" => pyre_object::generator::is_coroutine,
-        "async_generator" => pyre_object::generator::is_async_generator,
-        "coroutine_wrapper" => pyre_object::generator::is_coroutine_wrapper,
-        "async_generator_asend" => pyre_object::generator::is_async_gen_asend,
-        "async_generator_athrow" => pyre_object::generator::is_async_gen_athrow,
-        "types.SimpleNamespace" => crate::module::sys::vm::is_simple_namespace,
-        "property" => pyre_object::descriptor::is_property,
-        "super" => pyre_object::descriptor::is_super,
-        // These four publish their methods through `#[pyre_methods]`, whose
-        // generated wrapper answers a foreign receiver with its own
-        // `got wrong receiver type` wording, or trips its arity guard first
-        // and never reaches the receiver test at all.  `mmap.mmap` raised
-        // nothing whatever: `mmap.mmap.close(1)` read an `int` as a mapping.
-        "_io.BytesIO" => crate::module::_io::is_bytesio,
-        "_io.StringIO" => crate::module::_io::is_stringio,
-        "collections.deque" => crate::module::_collections::is_deque,
-        "mmap.mmap" => mmap_layout,
-    }
-    macro_rules! owners_named {
-        ($($key:literal as $tp:literal => $pred:path),+ $(,)?) => {
-            match type_name {
-                $($key => {
-                    static OWNER: crate::gateway::MethodOwner = crate::gateway::MethodOwner {
-                        type_name: $tp,
-                        is_instance: Some($pred),
-                    };
-                    return Some(&OWNER);
-                })+
-                _ => {}
-            }
-        };
-    }
-    // `_ctypes` builds its two element bases as heap types, whose `name` is
-    // the bare one `__name__` reports, so a dotted key would rename them.
-    // The `tp_name` their descriptors are refused by is spelled here instead:
-    // `descriptor '__getitem__' requires a '_ctypes.Array' object`, while
-    // `stamp_method_owners` still qualifies the methods as `Array.__getitem__`
-    // from its last component.
-    owners_named! {
-        "Array" as "_ctypes.Array" => ctypes_array_layout,
-        "_Pointer" as "_ctypes._Pointer" => ctypes_pointer_layout,
+    if let Some((_, owner)) = METHOD_OWNERS.iter().find(|(key, _)| *key == type_name) {
+        return Some(owner);
     }
     Some(untested_method_owner(type_name))
 }
