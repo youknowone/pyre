@@ -13943,22 +13943,26 @@ fn run_compiled_update_set(
         if is_finish {
             let word = values.first().copied().unwrap_or(0);
             if is_exception_exit {
-                break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                    Err(portal_error_from_exc_ref(word)
-                        .expect("jd8 exit_frame_with_exception carries the exception")),
-                )));
+                break Some(Box::new(
+                    pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(
+                        portal_error_from_exc_ref(word)
+                            .expect("jd8 exit_frame_with_exception carries the exception"),
+                    ),
+                ));
             }
-            break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                Ok(()),
-            )));
+            break Some(Box::new(
+                pyre_interpreter::call::UpdateSetJitExit::DoneWithThisFrameVoid,
+            ));
         }
         if !has_storage {
             // compile.py PropagateExceptionDescr.handle_fail: raise the
             // grabbed exception, or MemoryError when there is none.
-            break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                Err(portal_error_from_exc_ref(guard_exc)
-                    .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error(""))),
-            )));
+            break Some(Box::new(
+                pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(
+                    portal_error_from_exc_ref(guard_exc)
+                        .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error("")),
+                ),
+            ));
         }
         let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(guard_exc);
         if let Some(ref descr_arc) = descr_arc {
@@ -13981,14 +13985,16 @@ fn run_compiled_update_set(
                 Some(crate::call_jit::BridgeResolution::Finished(_)) => {
                     // A void portal: every `cv` is the finish
                     // (`DoneWithThisFrameVoid` arrives as `Finished(Null)`).
-                    break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                        Ok(()),
-                    )));
+                    break Some(Box::new(
+                        pyre_interpreter::call::UpdateSetJitExit::DoneWithThisFrameVoid,
+                    ));
                 }
                 Some(crate::call_jit::BridgeResolution::FinishedException(cv)) => {
-                    break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                        Err(finish_concrete_raise_error(cv)),
-                    )));
+                    break Some(Box::new(
+                        pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(
+                            finish_concrete_raise_error(cv),
+                        ),
+                    ));
                 }
                 Some(
                     crate::call_jit::BridgeResolution::CompiledContinue
@@ -14024,14 +14030,14 @@ fn run_compiled_update_set(
                 break Some(update_set_crn_from_banks(&red_int, &red_ref_i, tp));
             }
             crate::call_jit::BlackholeResult::ExitFrameWithExceptionRef(err) => {
-                break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                    Err(err),
-                )));
+                break Some(Box::new(
+                    pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err),
+                ));
             }
             crate::call_jit::BlackholeResult::DoneWithThisFrameVoid => {
-                break Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                    Ok(()),
-                )));
+                break Some(Box::new(
+                    pyre_interpreter::call::UpdateSetJitExit::DoneWithThisFrameVoid,
+                ));
             }
             crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
             | crate::call_jit::BlackholeResult::DoneWithThisFrameRef(_)
@@ -14049,7 +14055,9 @@ fn run_compiled_update_set(
     ) {
         let result_slot = match &mut outcome {
             Some(exit) => match exit.as_mut() {
-                pyre_interpreter::call::UpdateSetJitExit::Done(Err(err)) => Some(err.pin(&roots)),
+                pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) => {
+                    Some(err.pin(&roots))
+                }
                 _ => None,
             },
             None => None,
@@ -14064,7 +14072,9 @@ fn run_compiled_update_set(
         };
         if let Some(slot) = result_slot {
             if let Some(exit) = outcome.as_mut() {
-                if let pyre_interpreter::call::UpdateSetJitExit::Done(Err(err)) = exit.as_mut() {
+                if let pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) =
+                    exit.as_mut()
+                {
                     err.reload(&roots, slot);
                 }
             }
@@ -14072,12 +14082,12 @@ fn run_compiled_update_set(
         if let Some(mut err) = promote {
             if !matches!(
                 outcome.as_deref(),
-                Some(pyre_interpreter::call::UpdateSetJitExit::Done(Err(_)))
+                Some(pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(_))
             ) {
                 err.pin(&roots);
-                outcome = Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                    Err(err),
-                )));
+                outcome = Some(Box::new(
+                    pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err),
+                ));
             }
         }
     }
@@ -14226,11 +14236,11 @@ fn drive_update_set_trace(
         let drove =
             meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
 
-        let produced: Option<Result<(), pyre_interpreter::error::PyError>> = match &drove {
+        let produced: Option<pyre_interpreter::call::UpdateSetJitExit> = match &drove {
             Some(TraceAction::Finish {
                 exit_with_exception: false,
                 ..
-            }) => Some(Ok(())),
+            }) => Some(pyre_interpreter::call::UpdateSetJitExit::DoneWithThisFrameVoid),
             Some(TraceAction::Finish {
                 exit_with_exception: true,
                 ..
@@ -14377,14 +14387,16 @@ fn drive_update_set_trace(
             }
             let produced = if exit_with_exception {
                 let live = exc_slot.map(|slot| roots.get(slot) as i64).unwrap_or(0);
-                Some(Err(portal_error_from_exc_ref(live).expect(
-                    "jd8 exit_frame_with_exception carries the exception",
-                )))
+                Some(
+                    pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(
+                        portal_error_from_exc_ref(live)
+                            .expect("jd8 exit_frame_with_exception carries the exception"),
+                    ),
+                )
             } else {
                 produced
             };
-            return produced
-                .map(|result| Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(result)));
+            return produced.map(Box::new);
         } else if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
             use majit_metainterp::jitexc::JitException;
             match outcome {
@@ -14399,16 +14411,18 @@ fn drive_update_set_trace(
                     return Some(update_set_crn_from_banks(&args.red_int, &args.red_ref, tp));
                 }
                 JitException::DoneWithThisFrameVoid => {
-                    return Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                        Ok(()),
-                    )));
+                    return Some(Box::new(
+                        pyre_interpreter::call::UpdateSetJitExit::DoneWithThisFrameVoid,
+                    ));
                 }
                 JitException::ExitFrameWithExceptionRef(value) => {
-                    return Some(Box::new(pyre_interpreter::call::UpdateSetJitExit::Done(
-                        Err(pyre_interpreter::pyerror_from_rpyexc_value(
-                            value.0 as pyre_object::PyObjectRef,
-                        )),
-                    )));
+                    return Some(Box::new(
+                        pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(
+                            pyre_interpreter::pyerror_from_rpyexc_value(
+                                value.0 as pyre_object::PyObjectRef,
+                            ),
+                        ),
+                    ));
                 }
                 other => panic!("jd8 cancel_tracing: unexpected portal exit {other:?}"),
             }
@@ -17770,7 +17784,10 @@ fn update_set_ll_portal_runner(
         wrap_hash_error,
     ) {
         match *exit {
-            pyre_interpreter::call::UpdateSetJitExit::Done(result) => return result,
+            pyre_interpreter::call::UpdateSetJitExit::DoneWithThisFrameVoid => return Ok(()),
+            pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) => {
+                return Err(err);
+            }
             pyre_interpreter::call::UpdateSetJitExit::ContinueRunningNormally {
                 tp,
                 w_iter,

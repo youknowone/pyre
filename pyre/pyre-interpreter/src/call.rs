@@ -1296,8 +1296,10 @@ pub fn sortkey_portal_runner(
 /// What `update_set_driver`'s merge point hands back to the portal
 /// (`warmspot.py handle_jitexception`).
 pub enum UpdateSetJitExit {
-    /// `DoneWithThisFrameVoid` / `ExitFrameWithException`: the portal's return value.
-    Done(Result<(), crate::PyError>),
+    /// `jitexc.py DoneWithThisFrameVoid`: the portal returns.
+    DoneWithThisFrameVoid,
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
     /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
     /// `portal_ptr(*args)` again with these greens and reds.
     ContinueRunningNormally {
@@ -1330,7 +1332,8 @@ pub fn register_update_set_merge_hook(f: UpdateSetMergeFn) {
 
 /// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
 /// returned without raising). `Some` is `warmspot.py handle_jitexception`:
-/// `Done` is the portal return; `ContinueRunningNormally` restarts the portal.
+/// `DoneWithThisFrameVoid` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
 ///
 /// Called from `UpdateSetJitDriver::jit_merge_point`.
 #[inline]
