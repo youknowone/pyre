@@ -18786,9 +18786,8 @@ pub fn iterator_greenkey_printable(greenkey: PyObjectRef) -> String {
             pyre_object::w_type_get_name(greenkey).to_string()
         } else if crate::pycode::is_code(greenkey) {
             crate::pycode::get_repr(greenkey)
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|_| "?".to_string())
+                .to_string_lossy()
+                .into_owned()
         } else {
             "?".to_string()
         }

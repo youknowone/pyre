@@ -1295,7 +1295,10 @@ pub(crate) struct ConfirmRefRoots<'a> {
 /// `pop_roots`). The guard holds the exclusive borrow of `values`, so the
 /// slice cannot be moved, reallocated, or read elsewhere while the
 /// collector may rewrite it.
-pub(crate) fn root_confirm_ref_values<'a>(values: &'a mut [Value]) -> ConfirmRefRoots<'a> {
+pub(crate) fn root_ref_values<'a>(
+    values: &'a mut [Value],
+    area: &'static str,
+) -> ConfirmRefRoots<'a> {
     if values.is_empty() || !majit_gc::shadow_stack::mutator_is_registered() {
         return ConfirmRefRoots {
             _area: None,
@@ -1307,18 +1310,22 @@ pub(crate) fn root_confirm_ref_values<'a>(values: &'a mut [Value]) -> ConfirmRef
         ptr: values.as_mut_ptr(),
         len: values.len(),
     });
-    let area = unsafe {
+    let guard = unsafe {
         majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
             walk_confirm_value_refs,
             &*walk as *const ConfirmValueSlice as *const (),
-            "confirm_enter_jit",
+            area,
         )
     };
     ConfirmRefRoots {
-        _area: Some(area),
+        _area: Some(guard),
         _walk: Some(walk),
         _values: std::marker::PhantomData,
     }
+}
+
+pub(crate) fn root_confirm_ref_values<'a>(values: &'a mut [Value]) -> ConfirmRefRoots<'a> {
+    root_ref_values(values, "confirm_enter_jit")
 }
 
 /// What `maybe_compile_and_run`'s chain walk found for this hash on the
@@ -2899,9 +2906,22 @@ impl WarmEnterState {
     /// Calls `_get_printable_location_ptr` with greens in declaration order.
     /// When the ptr is None, returns `(name: no get_printable_location)`.
     pub fn get_location_str(&self, greens: &[i64]) -> String {
+        // The loop census is a debug output of this port, so it counts as enabled debug prints.
+        self.location_str(
+            greens,
+            majit_ir::debug::have_debug_prints_for("jit-") || crate::loop_census::enabled(),
+        )
+    }
+
+    /// warmstate.py `make_jitdriver_callbacks` `get_location_str`.
+    fn location_str(&self, greens: &[i64], debug_prints: bool) -> String {
         match self.get_printable_location_ptr.get() {
-            Some(hook) => hook(greens),
             None => format!("({}: no get_printable_location)", self.driver_name.read()),
+            Some(_) if !debug_prints => format!(
+                "({}: get_printable_location disabled, no debug_print)",
+                self.driver_name.read()
+            ),
+            Some(hook) => hook(greens),
         }
     }
 
@@ -9510,13 +9530,61 @@ mod tests {
         let ws = WarmEnterState::new(1);
         ws.set_get_printable_location_ptr(None, "name".into());
         assert_eq!(
-            ws.get_location_str(&[5, 42]),
+            ws.location_str(&[5, 42], true),
             "(name: no get_printable_location)"
         );
         fn loc(greens: &[i64]) -> String {
             format!("hi {greens:?}")
         }
         ws.set_get_printable_location_ptr(Some(loc), "name".into());
-        assert_eq!(ws.get_location_str(&[5, 42]), "hi [5, 42]");
+        assert_eq!(
+            ws.location_str(&[5, 42], false),
+            "(name: get_printable_location disabled, no debug_print)"
+        );
+        assert_eq!(ws.location_str(&[5, 42], true), "hi [5, 42]");
+    }
+
+    #[test]
+    fn root_ref_values_rewrites_only_concrete_refs() {
+        use majit_gc::shadow_stack::{
+            mutator_is_registered, register_mutator, unregister_mutator, walk_my_extra_areas,
+        };
+
+        struct UnregisterOnDrop(bool);
+        impl Drop for UnregisterOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unregister_mutator();
+                }
+            }
+        }
+
+        let registered_here = !mutator_is_registered();
+        if registered_here {
+            register_mutator();
+        }
+        let _unregister = UnregisterOnDrop(registered_here);
+
+        let a = GcRef(0x1110);
+        let b = GcRef(0x2220);
+        let mut values = [
+            Value::Int(1),
+            Value::Ref(a),
+            Value::Ref(GcRef::NO_CONCRETE),
+            Value::Ref(b),
+        ];
+        let live_roots = root_ref_values(&mut values, "trace_start");
+        walk_my_extra_areas(|root| {
+            if *root == a {
+                *root = GcRef(0x1190);
+            } else if *root == b {
+                *root = GcRef(0x22A0);
+            }
+        });
+        drop(live_roots);
+        assert_eq!(values[0], Value::Int(1));
+        assert_eq!(values[1], Value::Ref(GcRef(0x1190)));
+        assert_eq!(values[2], Value::Ref(GcRef::NO_CONCRETE));
+        assert_eq!(values[3], Value::Ref(GcRef(0x22A0)));
     }
 }

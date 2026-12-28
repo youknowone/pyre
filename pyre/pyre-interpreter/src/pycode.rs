@@ -3116,6 +3116,7 @@ pub unsafe fn get_repr(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
     repr.push_str(" at ");
     repr.push_str(&crate::display::repr_gc_addr(obj));
     repr.push_str(", file \"");
+    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let filename = crate::gateway::fsdecode_filename_wtf8(&unsafe { code_filename_bytes(obj) });
     repr.push_wtf8(&filename);
     repr.push_str("\", line ");

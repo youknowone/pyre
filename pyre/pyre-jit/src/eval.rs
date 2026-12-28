@@ -10097,28 +10097,28 @@ fn update_set_merge_point_jit(
             )),
             &reds,
         );
-    let tp = pin.get() as pyre_object::PyObjectRef;
-    let w_iter = roots.get(base + 1);
-    let w_set = roots.get(base + 2);
-    let w_item = roots.get(base + 3);
-    let strategy =
-        unsafe { pyre_interpreter::objspace::std::setobject::w_set_strategy_addr(w_set) };
+    let strategy = unsafe {
+        pyre_interpreter::objspace::std::setobject::w_set_strategy_addr(roots.get(base + 2))
+    };
     match hot {
         majit_metainterp::warmstate::HotResult::StartTracing => {
             if majit_metainterp::majit_log_enabled() {
                 eprintln!(
                     "[update_set] {}",
-                    get_printable_location_update_set(strategy, tp)
+                    get_printable_location_update_set(
+                        strategy,
+                        pin.get() as pyre_object::PyObjectRef,
+                    )
                 );
             }
             drive_update_set_trace(
                 cell_key,
                 matched_cell,
                 strategy,
-                tp,
-                w_iter,
-                w_set,
-                w_item,
+                pin.get() as pyre_object::PyObjectRef,
+                roots.get(base + 1),
+                roots.get(base + 2),
+                roots.get(base + 3),
                 wrap_hash_error,
             )
         }
@@ -10126,20 +10126,21 @@ fn update_set_merge_point_jit(
             if majit_metainterp::majit_log_enabled() {
                 eprintln!(
                     "[update_set] {}",
-                    get_printable_location_update_set(strategy, tp)
+                    get_printable_location_update_set(
+                        strategy,
+                        pin.get() as pyre_object::PyObjectRef,
+                    )
                 );
             }
             let token = procedure_token.expect("RunCompiled carries the decision's token");
             run_compiled_update_set(
                 compiled_key,
                 token,
-                pyre_jit_trace::update_set_state::update_set_live_values(
-                    w_iter,
-                    w_set,
-                    w_item,
-                    wrap_hash_error,
-                ),
-                tp,
+                roots.get(base + 1),
+                roots.get(base + 2),
+                roots.get(base + 3),
+                wrap_hash_error,
+                pin.get() as pyre_object::PyObjectRef,
             )
         }
         majit_metainterp::warmstate::HotResult::NotHot
@@ -10202,47 +10203,48 @@ fn update_set_function_entry_jit(
         )),
         &live,
     );
-    let tp = pin.get() as pyre_object::PyObjectRef;
-    let w_iter = roots.get(base + 1);
-    let w_set = roots.get(base + 2);
-    let w_item = roots.get(base + 3);
-    let strategy =
-        unsafe { pyre_interpreter::objspace::std::setobject::w_set_strategy_addr(w_set) };
+    let strategy = unsafe {
+        pyre_interpreter::objspace::std::setobject::w_set_strategy_addr(roots.get(base + 2))
+    };
     match step {
         FunctionEntryStep::RunCompiled(token) => {
             if majit_metainterp::majit_log_enabled() {
                 eprintln!(
                     "[update_set] {}",
-                    get_printable_location_update_set(strategy, tp)
+                    get_printable_location_update_set(
+                        strategy,
+                        pin.get() as pyre_object::PyObjectRef,
+                    )
                 );
             }
             run_compiled_update_set(
                 cell_key,
                 token,
-                pyre_jit_trace::update_set_state::update_set_live_values(
-                    w_iter,
-                    w_set,
-                    w_item,
-                    wrap_hash_error,
-                ),
-                tp,
+                roots.get(base + 1),
+                roots.get(base + 2),
+                roots.get(base + 3),
+                wrap_hash_error,
+                pin.get() as pyre_object::PyObjectRef,
             )
         }
         FunctionEntryStep::Proceed => {
             if majit_metainterp::majit_log_enabled() {
                 eprintln!(
                     "[update_set] {}",
-                    get_printable_location_update_set(strategy, tp)
+                    get_printable_location_update_set(
+                        strategy,
+                        pin.get() as pyre_object::PyObjectRef,
+                    )
                 );
             }
             drive_update_set_trace(
                 cell_key,
                 matched_cell,
                 strategy,
-                tp,
-                w_iter,
-                w_set,
-                w_item,
+                pin.get() as pyre_object::PyObjectRef,
+                roots.get(base + 1),
+                roots.get(base + 2),
+                roots.get(base + 3),
                 wrap_hash_error,
             )
         }
@@ -10254,7 +10256,7 @@ fn update_set_function_entry_jit(
 fn get_printable_location_filter(reverse: i64, greenkey: pyre_object::PyObjectRef) -> String {
     format!(
         "filter [reverse={}, {}]",
-        reverse != 0,
+        if reverse != 0 { "True" } else { "False" },
         pyre_interpreter::baseobjspace::iterator_greenkey_printable(greenkey)
     )
 }
@@ -13876,15 +13878,24 @@ fn drive_list_extend_trace(
 fn run_compiled_update_set(
     green_key: u64,
     procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
-    live_values: Vec<majit_ir::Value>,
+    w_iter: pyre_object::PyObjectRef,
+    w_set: pyre_object::PyObjectRef,
+    w_item: pyre_object::PyObjectRef,
+    wrap_hash_error: i64,
     tp: pyre_object::PyObjectRef,
 ) -> Option<Box<pyre_interpreter::call::UpdateSetJitExit>> {
     let roots = pyre_object::gc_roots::push_roots();
-    let tp_slot = roots.pin_roots(&[tp]);
+    let base = roots.pin_roots(&[tp, w_iter, w_set, w_item]);
     let mut decided_token = Some(procedure_token);
     let mut outcome = loop {
         let extracted = {
             let (driver, _) = driver_pair();
+            let live_values = pyre_jit_trace::update_set_state::update_set_live_values(
+                roots.get(base + 1),
+                roots.get(base + 2),
+                roots.get(base + 3),
+                wrap_hash_error,
+            );
             match decided_token.take() {
                 Some(token) => Some(driver.run_compiled_detailed_with_token_on_driver(
                     green_key,
@@ -13957,7 +13968,7 @@ fn run_compiled_update_set(
             );
             match resolution {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
-                    let tp = roots.get(tp_slot);
+                    let tp = roots.get(base);
                     if let Some(exit) = update_set_crn_from_live(&live, tp) {
                         break Some(exit);
                     }
@@ -14011,7 +14022,7 @@ fn run_compiled_update_set(
                     .first()
                     .copied()
                     .filter(|p| !p.is_null())
-                    .unwrap_or_else(|| roots.get(tp_slot));
+                    .unwrap_or_else(|| roots.get(base));
                 let red_ref_i: Vec<i64> = red_ref.iter().map(|&r| r as i64).collect();
                 break Some(update_set_crn_from_banks(&red_int, &red_ref_i, tp));
             }
