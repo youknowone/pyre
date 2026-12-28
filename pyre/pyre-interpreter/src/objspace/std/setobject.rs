@@ -307,7 +307,10 @@ pub fn update_set_portal(
             wrap_hash_error,
         ) {
             match *exit {
-                crate::call::UpdateSetJitExit::Done(result) => return result,
+                crate::call::UpdateSetJitExit::Done(result) => {
+                    result?;
+                    return Ok(());
+                }
                 crate::call::UpdateSetJitExit::ContinueRunningNormally {
                     tp,
                     w_iter,
