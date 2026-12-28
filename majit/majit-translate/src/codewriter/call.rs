@@ -24816,9 +24816,9 @@ fn try_array_type_id_of_lltype(
 /// `path_hash` of `LIST_INT_ITEMS_ARRAY` / `LIST_FLOAT_ITEMS_ARRAY` /
 /// `LIST_OBJ_ITEMS_ARRAY` so `state.rs` `int_gcarray_descr` /
 /// `float_gcarray_descr` / `pyobject_gcarray_descr` share the slot.
-/// Every other ARRAY is the 64-bit `Hash` of the interned `Array`
-/// (`lltype.py` `LowLevelType.__hash__`) through `DefaultHasher::new()`,
-/// with 0 reserved (`array_identity_hash`).
+/// Every other ARRAY is `hash_array_across_processes` of the interned
+/// `Array`, because the key is written into the generated files and must
+/// not contain an address, with 0 reserved (`array_identity_hash`).
 pub(crate) fn interned_array_gccache_key_of(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> u64 {
@@ -24865,9 +24865,9 @@ fn is_canonical_list_obj_array(
 fn interned_array_lltype_hash_key(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    arr.hash(&mut hasher);
+    crate::translator::rtyper::lltypesystem::lltype::hash_array_across_processes(arr, &mut hasher);
     match hasher.finish() {
         0 => 1,
         h => h,
@@ -29316,6 +29316,41 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
         let a = Array::gc(LowLevelType::Char);
         let b = Array::gc(LowLevelType::Char);
+        assert_eq!(
+            interned_array_gccache_key_of(&a),
+            interned_array_gccache_key_of(&b)
+        );
+    }
+
+    /// Two interned ARRAYs that differ only by process identities in
+    /// nested `_adtmeths` (fresh `HostObject` allocations) share the
+    /// `_cache_array` key (`hash_array_across_processes`).
+    #[test]
+    fn interned_array_gccache_key_ignores_process_identities() {
+        use crate::flowspace::model::{ConstValue, HostObject};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        fn gcarray_of_ptr_to_adtmeth_struct(host: HostObject) -> Array {
+            let inner = Struct::gc_with_adtmeths_and_hints(
+                "Inner",
+                vec![],
+                vec![("malloc".into(), ConstValue::HostObject(host))],
+                vec![],
+            );
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                "Item",
+                vec![(
+                    "p".into(),
+                    LowLevelType::Ptr(Box::new(Ptr {
+                        TO: PtrTarget::Struct(inner),
+                    })),
+                )],
+            ))))
+        }
+        let a = gcarray_of_ptr_to_adtmeth_struct(HostObject::new_opaque("malloc_a"));
+        let b = gcarray_of_ptr_to_adtmeth_struct(HostObject::new_opaque("malloc_b"));
+        assert_ne!(a, b);
         assert_eq!(
             interned_array_gccache_key_of(&a),
             interned_array_gccache_key_of(&b)
