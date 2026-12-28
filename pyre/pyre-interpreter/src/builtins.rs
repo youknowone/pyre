@@ -14581,8 +14581,7 @@ pub(crate) fn builtin_int_from(
     unsafe {
         // intobject.py:1079 — unicode normalized through `unicode_to_decimal_w`.
         if is_str(obj()) {
-            let normalized =
-                unicode_to_decimal_w(obj()).map_err(|_| invalid_int_literal(obj(), base))?;
+            let normalized = unicode_to_decimal_w(obj());
             return parse_int_from_str(obj(), &normalized, base);
         }
         // With an explicit base only str / bytes / bytearray are accepted.
@@ -14697,14 +14696,14 @@ pub fn getindex_w(mut w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
 /// becomes its ASCII digit and non-ASCII whitespace becomes a space, so
 /// `int("４２")` and `float("١٫٥")`-style inputs parse.  A string that
 /// `W_UnicodeObject.is_ascii` reports as ASCII is returned untouched.
-pub fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyError> {
+pub fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> String {
     let utf8 = unsafe { w_str_get_wtf8(w_unistr) };
     if unsafe { w_str_is_ascii(w_unistr) }
         && let Ok(s) = utf8.as_str()
     {
         // Copy off the nursery unicode buffer. A borrowed `&str` is not
         // forwarded when a later digit allocation collects.
-        return Ok(s.to_string());
+        return s.to_string();
     }
     _unicode_to_decimal_w(w_unistr)
 }
@@ -14712,54 +14711,33 @@ pub fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyEr
 /// `unicodeobject.py _unicode_to_decimal_w` — the non-ASCII code-point loop,
 /// a residual call (`@jit.dont_look_inside`) because the
 /// `rustpython_unicode` table lookups are not lowerable.
+///
+/// [3.15-spec] A lone surrogate becomes `?`, which no number contains, so the
+/// parser raises its own `ValueError` with the source's repr
+/// (`_PyUnicode_TransformDecimalAndSpaceToASCII`, v3.15.2
+/// Objects/unicodeobject.c: `float('\ud800')` is "could not convert string to
+/// float: '\ud800'"). `_unicode_to_decimal_w` raises `UnicodeEncodeError`.
 #[majit_macros::dont_look_inside]
-fn _unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyError> {
-    let _unistr_roots = pyre_object::gc_roots::push_roots();
-    let unistr_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_unistr);
-    let owned = unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(unistr_slot)) }
-        .to_wtf8_buf();
+fn _unicode_to_decimal_w(w_unistr: PyObjectRef) -> String {
+    let utf8 = unsafe { w_str_get_wtf8(w_unistr) };
     let ucd = rustpython_unicode::Ucd::new(true);
-    let mut out = String::with_capacity(owned.len());
-    for (pos, cp) in owned.code_points().enumerate() {
-        let mut c = cp;
-        if c.to_u32() > 127 {
-            let Some(ch) = c.to_char() else {
-                return Err(crate::typedef::unicode_encode_error(
-                    "utf-8",
-                    pyre_object::gc_roots::shadow_stack_get(unistr_slot),
-                    pos as i64,
-                    (pos + 1) as i64,
-                    "surrogates not allowed",
-                ));
-            };
-            if ch.is_whitespace() {
-                out.push(' ');
-                continue;
-            }
-            if let Some(v) = ucd.decimal(c) {
-                c = CodePoint::from((b'0' + v as u8) as char);
-            }
-        }
-        let Some(ch) = c.to_char() else {
-            return Err(crate::typedef::unicode_encode_error(
-                "utf-8",
-                pyre_object::gc_roots::shadow_stack_get(unistr_slot),
-                pos as i64,
-                (pos + 1) as i64,
-                "surrogates not allowed",
-            ));
+    let mut out = String::with_capacity(utf8.len());
+    for cp in utf8.code_points() {
+        let ch = match cp.to_char() {
+            None => '?',
+            Some(ch) if ch.is_ascii() => ch,
+            Some(ch) if ch.is_whitespace() => ' ',
+            Some(ch) => ucd.decimal(cp).map_or(ch, |v| (b'0' + v as u8) as char),
         };
         out.push(ch);
     }
-    Ok(out)
+    out
 }
 
 /// `intobject.py _string_to_int_or_long` for the unicode arm of `_new_baseint`.
 ///
-/// Normalize with `unicode_to_decimal_w`, map that failure to
-/// `invalid_int_literal`, then parse. Owns a Rust `String`; upstream
-/// `string_to_int` is a residual call in the trace.
+/// Normalize with `unicode_to_decimal_w`, then parse. Owns a Rust `String`;
+/// upstream `string_to_int` is a residual call in the trace.
 #[majit_macros::dont_look_inside]
 pub(crate) fn _string_to_int_or_long_unicode(
     w_value: PyObjectRef,
@@ -14768,8 +14746,7 @@ pub(crate) fn _string_to_int_or_long_unicode(
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_value);
     let w_value = || pyre_object::gc_roots::shadow_stack_get(value_slot);
-    let normalized =
-        unicode_to_decimal_w(w_value()).map_err(|_| invalid_int_literal(w_value(), 10))?;
+    let normalized = unicode_to_decimal_w(w_value());
     parse_int_from_str(w_value(), &normalized, 10)
 }
 
@@ -15093,12 +15070,13 @@ fn strtod(input: &[u8]) -> Result<f64, crate::PyError> {
 
 /// `floatobject.py _string_to_float`. `w_source` is the object the message
 /// shows.
-fn string_to_float(w_source: PyObjectRef, string: &[u8]) -> Result<f64, crate::PyError> {
-    let value = if string.contains(&b'_') {
+fn string_to_float(mut w_source: PyObjectRef, string: &[u8]) -> Result<f64, crate::PyError> {
+    // The error `strtod` builds is an allocation that can move the source.
+    let value = pyre_object::with_roots!(w_source => if string.contains(&b'_') {
         remove_underscores(string).and_then(|cleaned| strtod(strip_spaces(&cleaned)).ok())
     } else {
         strtod(strip_spaces(string)).ok()
-    };
+    });
     if let Some(value) = value {
         return Ok(value);
     }
@@ -15296,7 +15274,7 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     // unicode (including subclasses without a numeric override) is normalized
     // through `unicode_to_decimal_w` before `_string_to_float`.
     if unsafe { is_str(obj) } {
-        let s = unsafe { pyre_object::with_roots!(obj => unicode_to_decimal_w(obj))? };
+        let s = unsafe { pyre_object::with_roots!(obj => unicode_to_decimal_w(obj)) };
         let value = pyre_object::with_roots!(obj => string_to_float(obj, s.as_bytes()))?;
         return Ok(floatobject::w_float_new(value));
     }
@@ -30337,9 +30315,8 @@ fn complex_one_argument(w_real: Option<PyObjectRef>) -> Result<PyObjectRef, crat
         return Ok(a);
     }
     if unsafe { is_str(a) } {
-        // `unicode_to_decimal_w` runs before underscore removal and parsing,
-        // including strict surrogate rejection.
-        let s = pyre_object::with_roots!(a => unicode_to_decimal_w(a))?;
+        // `unicode_to_decimal_w` runs before underscore removal and parsing.
+        let s = pyre_object::with_roots!(a => unicode_to_decimal_w(a));
         // An underscore that is not between digits keeps the original repr.
         // A later parse failure is `complex() arg is a malformed string`.
         let Some(cleaned) =

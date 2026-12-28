@@ -18,6 +18,8 @@ The surrogate is built with ``chr`` rather than a literal escape so that the
 string really is a lone surrogate at runtime and not a source-level artefact.
 """
 
+import sys
+
 LONE = chr(0xD800)
 
 
@@ -61,5 +63,24 @@ for label, call in [
 # ... and an ordinary unrecognised spelling still reports the same thing, so
 # the two arms have not drifted apart.
 assert rejects(lambda: (1).to_bytes(2, "middle")) == EXPECTED
+
+# Text with a lone surrogate is no number: the parser's own ValueError shows the
+# source.  pypy3 raises UnicodeEncodeError for float() and complex().
+if sys.implementation.name != "pypy":
+    for fn, text, message in [
+        (int, LONE, "invalid literal for int() with base 10: '\\ud800'"),
+        (float, LONE, "could not convert string to float: '\\ud800'"),
+        (float, "1" + LONE, "could not convert string to float: '1\\ud800'"),
+        (float, "\u0661.5" + LONE, "could not convert string to float: '\u0661.5\\ud800'"),
+        (complex, "1" + LONE, "complex() arg is a malformed string"),
+        (complex, "1_" + LONE, "could not convert string to complex: '1_\\ud800'"),
+    ]:
+        try:
+            fn(text)
+        except ValueError as exc:
+            assert type(exc) is ValueError, type(exc)
+            assert str(exc) == message, ascii(str(exc))
+        else:
+            raise AssertionError(f"{fn.__name__} accepted {ascii(text)}")
 
 print("OK")
