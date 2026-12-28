@@ -19871,7 +19871,7 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
         &[rlib],
         crate::HostStaticAddrs::default(),
         &["rbigint"],
-        &["new"],
+        &["rbigint::<Impl>::new"],
     )
     .expect("build linked rbigint new graphs");
     let function = program
@@ -20000,7 +20000,7 @@ fn five_crate_program_graphs() {
         &[
             "parse_digit_string",
             "_from_numberstring_parser",
-            "new",
+            "rbigint::<Impl>::new",
             "parse_string_from_binary_base",
             "ll_dyn_meta_slot_store",
             "ll_slice_len_slot_store",
@@ -68052,6 +68052,7 @@ fn error_carrier_program_graphs() {
             &[
                 "gai_strerror",
                 "oefmt",
+                // Its body instantiates the checked `unwrap_or_else(w_none)`.
                 "sys_displayhook",
                 "unwrap_or_else",
                 "w_none",
