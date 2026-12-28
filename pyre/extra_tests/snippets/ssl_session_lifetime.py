@@ -564,4 +564,62 @@ for alert, reason in (
     else:
         raise AssertionError("the alert is fatal")
 
+# The name of the server is looked up in the subjectAltName, or in the common
+# name when that has no DNS name.
+NOSAN = os.path.join(os.path.dirname(CERT), "nosan.pem")
+
+
+def verify(cert, hostname, host_flags=None):
+    client_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_context.load_verify_locations(
+        os.path.join(os.path.dirname(CERT), "pycacert.pem")
+    )
+    client_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    if host_flags is not None:
+        client_context._host_flags = host_flags
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert)
+    pair = [ssl.MemoryBIO() for _ in range(4)]
+    client = client_context.wrap_bio(pair[0], pair[1], server_hostname=hostname)
+    server = server_context.wrap_bio(pair[1], pair[0], server_side=True)
+    for _ in range(8):
+        try:
+            client.do_handshake()
+            return None
+        except ssl.SSLWantReadError:
+            pass
+        except ssl.SSLCertVerificationError as error:
+            assert error.reason == "CERTIFICATE_VERIFY_FAILED"
+            assert error.verify_message in str(error)
+            return error.verify_code, error.verify_message
+        try:
+            server.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+    raise AssertionError("handshake stalled")
+
+
+def mismatch(hostname):
+    return 62, f"Hostname mismatch, certificate is not valid for '{hostname}'."
+
+
+assert verify(CERT, "localhost") is None
+assert verify(CERT, "example.org") == mismatch("example.org")
+assert verify(CERT, "127.0.0.1") == (
+    64, "IP address mismatch, certificate is not valid for '127.0.0.1'."
+)
+assert verify(NOSAN, "nosan") is None
+assert verify(NOSAN, "localhost") == mismatch("localhost")
+assert verify(NOSAN, "nosan", 0x20) == mismatch("nosan")
+
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+assert context._host_flags == 4 and context.hostname_checks_common_name
+context.hostname_checks_common_name = False
+assert context._host_flags == 0x24
+context._host_flags = -1
+assert context._host_flags == 2**32 - 1
+assert raised(setattr, context, "_host_flags", 1.5) == (
+    TypeError, "'float' object cannot be interpreted as an integer"
+)
+
 print("OK")

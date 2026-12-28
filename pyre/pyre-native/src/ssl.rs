@@ -132,6 +132,7 @@ pub struct Context {
     policy_identity: parking_lot::RwLock<Arc<()>>,
     protocol: i32,
     check_hostname: bool,
+    host_flags: u32,
     verify_mode: i32,
     verify_flags: i32,
     options: u64,
@@ -304,6 +305,7 @@ impl Context {
             policy_identity: parking_lot::RwLock::new(Arc::new(())),
             protocol,
             check_hostname: client,
+            host_flags: X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS,
             verify_mode: if client { CERT_REQUIRED } else { CERT_NONE },
             verify_flags: 32768,
             options: SslOp::DEFAULT.bits(),
@@ -422,6 +424,7 @@ context_scalar!(
     check_hostname,
     bool
 );
+context_scalar!(context_host_flags, context_set_host_flags, host_flags, u32);
 context_scalar!(
     context_verify_mode,
     context_set_verify_mode,
@@ -2038,17 +2041,336 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-/// Keep WebPKI's chain, time, purpose, and signature validation while making
-/// Python's `SSLContext.check_hostname` an independent policy switch.
+/// Keep WebPKI's chain, time, purpose, and signature validation, and check the
+/// name of the server as `X509_verify_cert` does.
 ///
-/// rustls 0.23's WebPkiServerVerifier validates the complete chain before its
-/// final server-name check. We deliberately supply an unrelated valid DNS
-/// name and suppress only the two typed name-mismatch outcomes. Unlike
-/// RustPython's certificate-name extraction workaround, this neither parses
-/// SAN/CN a second time nor invents wildcard normalization rules.
+/// WebPKI validates the complete chain before its final server-name check,
+/// which looks at the subjectAltName alone and has no host flags. It gets an
+/// unrelated valid DNS name here, and only the two typed name-mismatch
+/// outcomes are suppressed.
 #[derive(Debug)]
-struct ChainOnlyServerVerifier {
+struct ServerNameVerifier {
     inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    /// `SSLContext.check_hostname`.
+    check_hostname: bool,
+    host_flags: u32,
+    chain_builder: Arc<VerifiedChainBuilder>,
+}
+
+const X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT: u32 = 0x1;
+const X509_CHECK_FLAG_NO_WILDCARDS: u32 = 0x2;
+const X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: u32 = 0x4;
+const X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS: u32 = 0x8;
+const X509_CHECK_FLAG_NEVER_CHECK_SUBJECT: u32 = 0x20;
+
+/// Compare while ASCII ignoring case. The pattern must not contain NUL.
+fn equal_nocase(pattern: &[u8], subject: &[u8]) -> bool {
+    !pattern.contains(&0) && pattern.eq_ignore_ascii_case(subject)
+}
+
+fn has_idna_prefix(label: &[u8]) -> bool {
+    label
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xn--"))
+}
+
+/// Compare the prefix and suffix with the subject, and check that the
+/// characters in-between are valid.
+fn wildcard_match(prefix: &[u8], suffix: &[u8], subject: &[u8], flags: u32) -> bool {
+    if subject.len() < prefix.len() + suffix.len() {
+        return false;
+    }
+    let (start, rest) = subject.split_at(prefix.len());
+    let (matched, end) = rest.split_at(rest.len() - suffix.len());
+    if !equal_nocase(prefix, start) || !equal_nocase(end, suffix) {
+        return false;
+    }
+    // If the wildcard makes up the entire first label, it must match at
+    // least one character.
+    let whole_label = prefix.is_empty() && suffix.first() == Some(&b'.');
+    if whole_label && matched.is_empty() {
+        return false;
+    }
+    let allow_multi = whole_label && flags & X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS != 0;
+    // IDNA labels cannot match partial wildcards.
+    if !whole_label && has_idna_prefix(subject) {
+        return false;
+    }
+    // The wildcard may match a literal '*'.
+    matched == b"*"
+        || matched
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || (allow_multi && c == b'.'))
+}
+
+/// The position of the first and only legal wildcard, either at the start or
+/// end of a non-IDNA first and not final label.
+fn valid_star(pattern: &[u8], flags: u32) -> Option<usize> {
+    let mut star = None;
+    let mut label_start = true;
+    let mut label_hyphen = false;
+    let mut label_idna = false;
+    let mut dots = 0;
+    for (i, &c) in pattern.iter().enumerate() {
+        match c {
+            b'*' => {
+                let at_end = matches!(pattern.get(i + 1), None | Some(b'.'));
+                if star.is_some() || label_idna || dots != 0 {
+                    return None;
+                }
+                // Only full-label '*.example.com' wildcards?
+                if flags & X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS != 0 && !(label_start && at_end) {
+                    return None;
+                }
+                // No 'foo*bar' wildcards.
+                if !label_start && !at_end {
+                    return None;
+                }
+                star = Some(i);
+                label_start = false;
+            }
+            b'.' => {
+                if label_hyphen || label_start {
+                    return None;
+                }
+                label_start = true;
+                label_idna = false;
+                dots += 1;
+            }
+            b'-' => {
+                // No domain or subdomain starts with '-'.
+                if label_start {
+                    return None;
+                }
+                label_hyphen = true;
+            }
+            _ if c.is_ascii_alphanumeric() => {
+                label_idna |= label_start && has_idna_prefix(&pattern[i..]);
+                label_hyphen = false;
+                label_start = false;
+            }
+            _ => return None,
+        }
+    }
+    // The final label must not end in a hyphen or ".", and there must be at
+    // least two dots after the star.
+    if label_start || label_hyphen || dots < 2 {
+        return None;
+    }
+    star
+}
+
+/// `equal_nocase` or `equal_wildcard`, as `do_x509_check` selects. A subject
+/// with a leading dot never comes here: `server_hostname` rejects it.
+fn host_matches(pattern: &[u8], subject: &[u8], flags: u32) -> bool {
+    let star = if flags & X509_CHECK_FLAG_NO_WILDCARDS == 0 {
+        valid_star(pattern, flags)
+    } else {
+        None
+    };
+    match star {
+        Some(star) => wildcard_match(&pattern[..star], &pattern[star + 1..], subject, flags),
+        None => !pattern.is_empty() && equal_nocase(pattern, subject),
+    }
+}
+
+/// `ASN1_STRING_to_UTF8`, or `None` for a type or an encoding it rejects.
+fn asn1_string_to_utf8(value: &x509_parser::der_parser::asn1_rs::Any<'_>) -> Option<String> {
+    use x509_parser::der_parser::asn1_rs::Tag;
+    match value.tag() {
+        Tag::Utf8String => String::from_utf8(value.data.to_vec()).ok(),
+        Tag::NumericString
+        | Tag::PrintableString
+        | Tag::T61String
+        | Tag::Ia5String
+        | Tag::VisibleString => Some(value.data.iter().map(|&byte| char::from(byte)).collect()),
+        Tag::BmpString => {
+            let (units, []) = value.data.as_chunks::<2>() else {
+                return None;
+            };
+            String::from_utf16(
+                &units
+                    .iter()
+                    .map(|unit| u16::from_be_bytes(*unit))
+                    .collect::<Vec<_>>(),
+            )
+            .ok()
+        }
+        Tag::UniversalString => {
+            let (units, []) = value.data.as_chunks::<4>() else {
+                return None;
+            };
+            units
+                .iter()
+                .map(|unit| char::from_u32(u32::from_be_bytes(*unit)))
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+fn is_dns_san(name: &x509_parser::extensions::GeneralName<'_>) -> bool {
+    matches!(name, x509_parser::extensions::GeneralName::DNSName(_))
+}
+
+/// `X509_check_host`. A subjectAltName that does not parse matches nothing.
+fn check_host(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+    host: &str,
+    flags: u32,
+) -> bool {
+    let Ok(san) = certificate.subject_alternative_name() else {
+        return false;
+    };
+    let mut san_present = false;
+    for name in san.iter().flat_map(|san| &san.value.general_names) {
+        if let x509_parser::extensions::GeneralName::DNSName(name) = name {
+            san_present = true;
+            if host_matches(name.as_bytes(), host.as_bytes(), flags) {
+                return true;
+            }
+        }
+    }
+    if san_present && flags & X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT == 0 {
+        return false;
+    }
+    if flags & X509_CHECK_FLAG_NEVER_CHECK_SUBJECT != 0 {
+        return false;
+    }
+    for attribute in certificate.subject().iter_common_name() {
+        // A name that cannot be converted ends the search.
+        let Some(name) = asn1_string_to_utf8(attribute.attr_value()) else {
+            return false;
+        };
+        if host_matches(name.as_bytes(), host.as_bytes(), flags) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `X509_check_ip`: the common name is not an address.
+fn check_ip(certificate: &x509_parser::certificate::X509Certificate<'_>, address: &[u8]) -> bool {
+    certificate
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .is_some_and(|san| {
+            san.value.general_names.iter().any(|name| {
+                matches!(name, x509_parser::extensions::GeneralName::IPAddress(value) if *value == address)
+            })
+        })
+}
+
+/// Why a common name violates the name constraints of its issuers.
+#[derive(Debug)]
+struct NameConstraintError {
+    verify_code: i32,
+}
+
+impl std::fmt::Display for NameConstraintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(certificate_verify_message(self.verify_code))
+    }
+}
+
+impl std::error::Error for NameConstraintError {}
+
+fn name_constraint_error(verify_code: i32) -> rustls::Error {
+    rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+        Arc::new(NameConstraintError { verify_code }),
+    )))
+}
+
+const X509_V_ERR_PERMITTED_VIOLATION: i32 = 47;
+const X509_V_ERR_EXCLUDED_VIOLATION: i32 = 48;
+const X509_V_ERR_UNSUPPORTED_NAME_SYNTAX: i32 = 53;
+
+/// `cn2dnsid`: whether a common name looks like a host name, for which DNS name
+/// constraints hold. A name with a single label does not.
+fn is_dns_id(name: &[u8]) -> bool {
+    let mut is_dns_name = false;
+    for (i, &c) in name.iter().enumerate() {
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            continue;
+        }
+        if i == 0 || i + 1 == name.len() {
+            return false;
+        }
+        match c {
+            b'-' => {}
+            b'.' if name[i + 1] != b'.' && name[i - 1] != b'-' && name[i + 1] != b'-' => {
+                is_dns_name = true;
+            }
+            _ => return false,
+        }
+    }
+    is_dns_name
+}
+
+/// `nc_dns`: zero or more labels can be added on the left of the base.
+fn nc_dns(name: &[u8], base: &[u8]) -> bool {
+    if base.is_empty() {
+        return true;
+    }
+    let Some(start) = name.len().checked_sub(base.len()) else {
+        return false;
+    };
+    (start == 0 || base[0] == b'.' || name[start - 1] == b'.')
+        && name[start..].eq_ignore_ascii_case(base)
+}
+
+/// `NAME_CONSTRAINTS_check_CN` for every issuer in `chain`, which starts with
+/// the end entity. WebPKI applies the constraints to the subjectAltName alone.
+fn check_common_name_constraints(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+    chain: &[Vec<u8>],
+) -> Result<(), rustls::Error> {
+    use x509_parser::extensions::GeneralName;
+    let bad_encoding = || rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding);
+    for issuer in chain.iter().skip(1) {
+        let (_, issuer) =
+            x509_parser::parse_x509_certificate(issuer).map_err(|_| bad_encoding())?;
+        let Some(constraints) = issuer.name_constraints().map_err(|_| bad_encoding())? else {
+            continue;
+        };
+        for attribute in certificate.subject().iter_common_name() {
+            let name = asn1_string_to_utf8(attribute.attr_value()).ok_or_else(bad_encoding)?;
+            let name = name.trim_end_matches('\0');
+            if name.contains('\0') {
+                return Err(name_constraint_error(X509_V_ERR_UNSUPPORTED_NAME_SYNTAX));
+            }
+            if !is_dns_id(name.as_bytes()) {
+                continue;
+            }
+            let mut bases = constraints
+                .value
+                .permitted_subtrees
+                .iter()
+                .flatten()
+                .filter_map(|subtree| match subtree.base {
+                    GeneralName::DNSName(base) => Some(base),
+                    _ => None,
+                })
+                .peekable();
+            if bases.peek().is_some() && !bases.any(|base| nc_dns(name.as_bytes(), base.as_bytes()))
+            {
+                return Err(name_constraint_error(X509_V_ERR_PERMITTED_VIOLATION));
+            }
+            if constraints
+                .value
+                .excluded_subtrees
+                .iter()
+                .flatten()
+                .any(|subtree| {
+                    matches!(subtree.base, GeneralName::DNSName(base) if nc_dns(name.as_bytes(), base.as_bytes()))
+                })
+            {
+                return Err(name_constraint_error(X509_V_ERR_EXCLUDED_VIOLATION));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -2234,18 +2556,20 @@ impl rustls::client::danger::ServerCertVerifier for PolicyServerVerifier {
     }
 }
 
-impl rustls::client::danger::ServerCertVerifier for ChainOnlyServerVerifier {
+impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
+        server_name: &rustls::pki_types::ServerName<'_>,
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let unrelated_name = rustls::pki_types::ServerName::try_from("pyre.invalid")
-            .expect("the fixed chain-only verifier name is valid");
-        match self.inner.verify_server_cert(
+        use rustls::CertificateError;
+        use rustls::pki_types::ServerName;
+        let unrelated_name =
+            ServerName::try_from("pyre.invalid").expect("the fixed chain verifier name is valid");
+        let verified = match self.inner.verify_server_cert(
             end_entity,
             intermediates,
             &unrelated_name,
@@ -2253,11 +2577,70 @@ impl rustls::client::danger::ServerCertVerifier for ChainOnlyServerVerifier {
             now,
         ) {
             Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::NotValidForName
-                | rustls::CertificateError::NotValidForNameContext { .. },
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
             )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
             result => result,
+        };
+        // `verify_chain`: `check_id` comes after the chain is built and its
+        // extensions are checked, and before revocation, the signatures and
+        // the validity period.
+        if !matches!(
+            &verified,
+            Ok(_)
+                | Err(rustls::Error::InvalidCertificate(
+                    CertificateError::Expired
+                        | CertificateError::ExpiredContext { .. }
+                        | CertificateError::NotValidYet
+                        | CertificateError::NotValidYetContext { .. }
+                        | CertificateError::Revoked
+                        | CertificateError::UnknownRevocationStatus
+                        | CertificateError::ExpiredRevocationList
+                        | CertificateError::ExpiredRevocationListContext { .. }
+                        | CertificateError::BadSignature
+                ))
+        ) {
+            return verified;
         }
+        let (_, certificate) = x509_parser::parse_x509_certificate(end_entity.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        if self.check_hostname {
+            let valid = match server_name {
+                ServerName::DnsName(name) => {
+                    check_host(&certificate, name.as_ref(), self.host_flags)
+                }
+                ServerName::IpAddress(address) => match std::net::IpAddr::from(*address) {
+                    std::net::IpAddr::V4(address) => check_ip(&certificate, &address.octets()),
+                    std::net::IpAddr::V6(address) => check_ip(&certificate, &address.octets()),
+                },
+                _ => false,
+            };
+            if !valid {
+                return Err(rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForNameContext {
+                        expected: server_name.to_owned(),
+                        presented: Vec::new(),
+                    },
+                ));
+            }
+        }
+        let verified = verified?;
+        // `check_name_constraints` is the last check.
+        let has_dns_san = certificate
+            .subject_alternative_name()
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?
+            .is_some_and(|san| san.value.general_names.iter().any(is_dns_san));
+        if self.host_flags & X509_CHECK_FLAG_NEVER_CHECK_SUBJECT == 0
+            && (self.host_flags & X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT != 0 || !has_dns_san)
+            && certificate.subject().iter_common_name().next().is_some()
+        {
+            let mut peer_chain = vec![end_entity.clone()];
+            peer_chain.extend_from_slice(intermediates);
+            let chain = self.chain_builder.build(&peer_chain, now).ok_or(
+                rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+            )?;
+            check_common_name_constraints(&certificate, &chain)?;
+        }
+        Ok(verified)
     }
 
     fn verify_tls12_signature(
@@ -3166,9 +3549,12 @@ fn client_config(
                 require_crl: crl_scope(context.verify_flags) != CrlScope::Disabled,
                 has_crl: !context.crls.is_empty(),
             });
-        if !context.check_hostname {
-            verifier = Arc::new(ChainOnlyServerVerifier { inner: verifier });
-        }
+        verifier = Arc::new(ServerNameVerifier {
+            inner: verifier,
+            check_hostname: context.check_hostname,
+            host_flags: context.host_flags,
+            chain_builder: chain_builder.clone(),
+        });
         builder
             .dangerous()
             .with_custom_certificate_verifier(restrict_server_verifier(
@@ -3605,11 +3991,11 @@ fn rustls_error(error: impl std::fmt::Display) -> (i32, String) {
 }
 
 /// Map a rustls verification failure onto its OpenSSL X509 verification code.
-/// The accompanying text comes from [`certificate_verify_message`], the single
-/// code-to-message table, so `SSLCertVerificationError.verify_message` and the
-/// exception text cannot drift apart.
+/// The accompanying text comes from [`certificate_verify_message`], except that
+/// a name mismatch tells the name. The exception text ends with it, and
+/// [`certificate_error_verify_message`] reads it from there.
 #[allow(deprecated)] // rustls can still return the compatibility variant.
-fn certificate_error_details(error: &rustls::CertificateError) -> (i32, &'static str) {
+fn certificate_error_details(error: &rustls::CertificateError) -> (i32, String) {
     #[cfg(feature = "host_env")]
     use host_ssl::x509::{
         X509_V_ERR_CERT_HAS_EXPIRED, X509_V_ERR_CERT_NOT_YET_VALID, X509_V_ERR_CERT_REVOKED,
@@ -3643,9 +4029,18 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, &'static
         CertificateError::Revoked => X509_V_ERR_CERT_REVOKED,
         CertificateError::UnknownIssuer => X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
         CertificateError::BadSignature => 7,
-        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
-            X509_V_ERR_HOSTNAME_MISMATCH
+        CertificateError::NotValidForNameContext { expected, .. } => {
+            let (code, kind) = match expected {
+                rustls::pki_types::ServerName::IpAddress(_) => (64, "IP address"),
+                _ => (X509_V_ERR_HOSTNAME_MISMATCH, "Hostname"),
+            };
+            let message = format!(
+                "{kind} mismatch, certificate is not valid for '{}'.",
+                expected.to_str()
+            );
+            return (code, message);
         }
+        CertificateError::NotValidForName => X509_V_ERR_HOSTNAME_MISMATCH,
         CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
             X509_V_ERR_INVALID_PURPOSE
         }
@@ -3658,9 +4053,13 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, &'static
         | CertificateError::UnsupportedSignatureAlgorithmContext { .. }
         | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => 7,
         CertificateError::InvalidOcspResponse => 50,
+        CertificateError::Other(error) => error
+            .0
+            .downcast_ref::<NameConstraintError>()
+            .map_or(X509_V_ERR_UNSPECIFIED, |error| error.verify_code),
         _ => X509_V_ERR_UNSPECIFIED,
     };
-    (code, certificate_verify_message(code))
+    (code, certificate_verify_message(code).to_string())
 }
 
 /// `ERR_LIB_SSL`, in the library bits of an OpenSSL error code.
@@ -3708,12 +4107,25 @@ fn alert_reason(description: u8) -> Option<&'static str> {
     })
 }
 
+/// What the text of a certificate verification error starts with. The rest is
+/// its `verify_message`.
+const CERTIFICATE_VERIFY_FAILED: &str =
+    "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: ";
+
+/// The `verify_message` of a certificate verification error with this text.
+#[inline(never)]
+pub fn certificate_error_verify_message(message: &str) -> &str {
+    message
+        .strip_prefix(CERTIFICATE_VERIFY_FAILED)
+        .unwrap_or(message)
+}
+
 fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
     if let rustls::Error::InvalidCertificate(certificate_error) = &error {
         let (verify_code, verify_message) = certificate_error_details(certificate_error);
         return (
             TLS_ERROR_CERT_VERIFY_BASE + verify_code,
-            format!("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: {verify_message}"),
+            format!("{CERTIFICATE_VERIFY_FAILED}{verify_message}"),
         );
     }
     if let rustls::Error::AlertReceived(alert) = &error {
@@ -3748,8 +4160,7 @@ fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
     rustls_error(error)
 }
 
-#[inline(never)]
-pub fn certificate_verify_message(code: i32) -> &'static str {
+fn certificate_verify_message(code: i32) -> &'static str {
     match code {
         10 => "certificate has expired",
         9 => "certificate is not yet valid",
@@ -3762,6 +4173,9 @@ pub fn certificate_verify_message(code: i32) -> &'static str {
         34 => "unhandled critical extension",
         3 => "unable to get certificate CRL",
         12 => "CRL has expired",
+        47 => "permitted subtree violation",
+        48 => "excluded subtree violation",
+        53 => "unsupported or invalid name syntax",
         50 => "application verification failure",
         _ => "certificate verify failed",
     }
@@ -4835,6 +5249,72 @@ mod tests {
         read_pem_certificates(SERVER_CERTIFICATE).unwrap()[0]
             .as_ref()
             .to_vec()
+    }
+
+    #[test]
+    fn a_host_name_matches_as_in_x509_check_host() {
+        const PARTIAL: u32 = 0;
+        const DEFAULT: u32 = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
+        const NO_WILDCARDS: u32 = X509_CHECK_FLAG_NO_WILDCARDS;
+        const MULTI_LABEL: u32 = DEFAULT | X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS;
+        for (pattern, host, flags, expected) in [
+            ("host.example.org", "HOST.example.ORG", DEFAULT, true),
+            ("host.example.org", "a.host.example.org", DEFAULT, false),
+            ("", "host.example.org", DEFAULT, false),
+            ("*.example.org", "host.example.org", DEFAULT, true),
+            ("*.example.org", "xn--host.example.org", DEFAULT, true),
+            ("*.example.org", "a.host.example.org", DEFAULT, false),
+            ("*.example.org", "a.host.example.org", MULTI_LABEL, true),
+            ("*.example.org", ".example.org", DEFAULT, false),
+            ("*.example.org", "host.example.org", NO_WILDCARDS, false),
+            ("*.org", "example.org", DEFAULT, false),
+            ("host.*.org", "host.example.org", PARTIAL, false),
+            ("ho*.example.org", "host.example.org", DEFAULT, false),
+            ("ho*.example.org", "host.example.org", PARTIAL, true),
+            ("*st.example.org", "host.example.org", PARTIAL, true),
+            ("h*t.example.org", "host.example.org", PARTIAL, false),
+            ("*t.example.org", "xn--host.example.org", PARTIAL, false),
+            ("xn--*.example.org", "xn--host.example.org", PARTIAL, false),
+            ("host.example.org\0", "host.example.org\0", DEFAULT, false),
+        ] {
+            assert_eq!(
+                host_matches(pattern.as_bytes(), host.as_bytes(), flags),
+                expected,
+                "{pattern:?} {host:?} {flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_common_name_is_subject_to_dns_name_constraints() {
+        for (name, expected) in [
+            ("host.example.org", true),
+            ("my_host.example.org", true),
+            ("localhost", false),
+            ("*.example.org", false),
+            ("Example Org.", false),
+            ("a..example", false),
+            ("a-.example", false),
+            ("a.-example", false),
+            (".example.org", false),
+        ] {
+            assert_eq!(is_dns_id(name.as_bytes()), expected, "{name:?}");
+        }
+        for (name, base, expected) in [
+            ("host.example.org", "", true),
+            ("host.example.org", "EXAMPLE.org", true),
+            ("host.example.org", ".example.org", true),
+            ("example.org", "example.org", true),
+            ("example.org", ".example.org", false),
+            ("badexample.org", "example.org", false),
+            ("org", "example.org", false),
+        ] {
+            assert_eq!(
+                nc_dns(name.as_bytes(), base.as_bytes()),
+                expected,
+                "{name:?} {base:?}"
+            );
+        }
     }
 
     #[test]

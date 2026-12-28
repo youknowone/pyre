@@ -24,7 +24,6 @@ pub struct W_SSLContext {
     pub sni_callback: PyObjectRef,
     pub msg_callback: PyObjectRef,
     pub keylog_filename: PyObjectRef,
-    pub host_flags: i32,
     pub post_handshake_auth: bool,
     pub num_tickets: i32,
 }
@@ -289,7 +288,7 @@ fn tls_error(code: i32, message: String) -> pyre_interpreter::PyError {
         );
         let verify_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(
-            pyre_native::ssl::certificate_verify_message(verify_code),
+            pyre_native::ssl::certificate_error_verify_message(&message),
         ));
         let _ = pyre_interpreter::baseobjspace::setattr_str(
             pyre_object::gc_roots::shadow_stack_get(exc_slot),
@@ -758,7 +757,6 @@ mod context_methods {
                 sni_callback: w_none(),
                 msg_callback: w_none(),
                 keylog_filename: w_none(),
-                host_flags: 0,
                 post_handshake_auth: false,
                 num_tickets: 2,
             },
@@ -913,15 +911,17 @@ mod context_methods {
 
         #[getter]
         fn _host_flags(&self) -> i64 {
-            self.host_flags as i64
+            i64::from(unsafe { pyre_native::ssl::context_host_flags(self.backend) })
         }
 
         #[setter]
         fn set_host_flags(&mut self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
-            let value = pyre_interpreter::baseobjspace::int_w(value)?;
-            self.host_flags = i32::try_from(value).map_err(|_| {
-                pyre_interpreter::PyError::overflow_error("_host_flags out of range")
-            })?;
+            // [3.15-spec] The value wraps to an unsigned int. PyPy's
+            // `_SSLContext._host_flags` calls `int()` and raises
+            // `OverflowError` for a value that does not fit.
+            let value = pyre_interpreter::baseobjspace::space_index(value)?;
+            let value = pyre_interpreter::baseobjspace::truncatedint_w(value)?;
+            unsafe { pyre_native::ssl::context_set_host_flags(self.backend, value as u32) };
             Ok(())
         }
 

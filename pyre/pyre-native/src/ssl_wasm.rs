@@ -129,6 +129,7 @@ pub struct Context {
     identity: usize,
     protocol: i32,
     check_hostname: bool,
+    host_flags: u32,
     verify_mode: i32,
     verify_flags: i32,
     options: u64,
@@ -144,6 +145,7 @@ pub fn context_new(protocol: i32) -> Result<*mut Context, &'static str> {
         identity: NEXT_CONTEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         protocol,
         check_hostname: protocol == PROTOCOL_TLS_CLIENT,
+        host_flags: 4,
         verify_mode: if protocol == PROTOCOL_TLS_CLIENT {
             CERT_REQUIRED
         } else {
@@ -180,6 +182,7 @@ context_scalar!(
     check_hostname,
     bool
 );
+context_scalar!(context_host_flags, context_set_host_flags, host_flags, u32);
 context_scalar!(
     context_verify_mode,
     context_set_verify_mode,
@@ -528,8 +531,8 @@ pub struct TlsMessageEvent {
     pub data: Vec<u8>,
 }
 
-pub fn certificate_verify_message(_code: i32) -> &'static str {
-    UNAVAILABLE
+pub fn certificate_error_verify_message(message: &str) -> &str {
+    message
 }
 
 pub struct TlsConnection;
