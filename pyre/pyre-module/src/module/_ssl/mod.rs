@@ -1847,7 +1847,11 @@ mod ssl_socket_methods {
         }
     }
 
-    fn receive_tls(socket: &W_SSLSocket, data: &[u8]) -> Result<usize, pyre_interpreter::PyError> {
+    fn receive_tls(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+        data: &[u8],
+    ) -> Result<usize, pyre_interpreter::PyError> {
         // `PySSL_BEGIN_ALLOW_THREADS` around `SSL_read`: parsing the records
         // and verifying the peer's certificate is the expensive half of a
         // handshake, and it reads a buffer this module owns rather than
@@ -1864,7 +1868,7 @@ mod ssl_socket_methods {
                 // rustls may have queued the fatal alert describing this
                 // protocol error. Send it before unwinding the Python call so
                 // the peer cannot remain blocked in its handshake.
-                let _ = flush_transport(socket);
+                let _ = flush_transport(socket, wait);
                 latch_eof_code(socket, error.0);
                 return tls_result(Err(error));
             }
@@ -1974,7 +1978,10 @@ mod ssl_socket_methods {
         Ok(())
     }
 
-    fn flush_transport(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+    fn flush_transport(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+    ) -> Result<(), pyre_interpreter::PyError> {
         ensure_connection(socket)?;
         if !unsafe { is_none(socket.outgoing.get()) } {
             let data =
@@ -2015,8 +2022,7 @@ mod ssl_socket_methods {
                     PumpExit::Interrupted => {
                         pyre_interpreter::module::signal::interp_signal::checksignals_now()?
                     }
-                    PumpExit::Failed { write, code }
-                        if wait_for_transport(transport(), fd, write, code)? => {}
+                    PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {}
                     exit => return Err(pump_error(socket, transport(), exit)),
                 }
             }
@@ -2036,7 +2042,6 @@ mod ssl_socket_methods {
             let _ = pyre_object::gc_roots::pin_root(transport_socket(socket)?);
             let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
             let fd = crate::module::_socket::interp_socket::socket_fd(transport())?;
-            crate::module::_socket::interp_socket::socket_wait_for_data(transport(), fd, true)?;
             let sent = match crate::module::_socket::interp_socket::socket_send_bytes(
                 transport(),
                 fd,
@@ -2044,23 +2049,21 @@ mod ssl_socket_methods {
                 0,
             ) {
                 Ok(sent) => sent,
-                Err(error) if is_blocking_error(&error) => {
-                    return Err(tls_error(
-                        pyre_native::ssl::TLS_ERROR_WANT_WRITE,
-                        "The operation did not complete (write)".to_string(),
-                    ));
-                }
+                Err(error) if is_blocking_error(&error) => 0,
                 Err(error) => return Err(error),
             };
-            if sent <= 0 {
+            // Only a transport that is not ready costs a wait: the callbacks
+            // above can have used up the time of the operation.
+            if sent > 0 {
+                unsafe {
+                    pyre_native::ssl::connection_consume_tls(socket.backend.get(), sent as usize)
+                };
+            } else if !wait.select(fd, true)? {
                 return Err(tls_error(
                     pyre_native::ssl::TLS_ERROR_WANT_WRITE,
                     "The operation did not complete (write)".to_string(),
                 ));
             }
-            unsafe {
-                pyre_native::ssl::connection_consume_tls(socket.backend.get(), sent as usize)
-            };
         }
     }
 
@@ -2119,7 +2122,7 @@ mod ssl_socket_methods {
         record: &mut RecordCursor,
     ) -> PumpExit {
         use crate::module::_socket::interp_socket::{socket_recv_raw, socket_send_raw};
-        use pyre_interpreter::rsocket_rffi::error_is_interrupted;
+        use pyre_interpreter::rsocket_rffi::{error_is_interrupted, error_is_would_block};
 
         let _blocked = pyre_interpreter::module::thread::before_external_block();
         // The shutdown exchange stops at a record boundary.  What follows the
@@ -2152,6 +2155,16 @@ mod ssl_socket_methods {
                         };
                     }
                     Err(code) if error_is_interrupted(code) => return PumpExit::Interrupted,
+                    // The queue holds the record of a write that could not
+                    // finish. `SSL_read` does not depend on it: a peer that
+                    // is writing too may read only once we have.
+                    Err(code)
+                        if matches!(goal, PumpGoal::Read(_))
+                            && error_is_would_block(code)
+                            && !unsafe { pyre_native::ssl::connection_is_handshaking(backend) } =>
+                    {
+                        break;
+                    }
                     Err(code) => return PumpExit::Failed { write: true, code },
                 }
             }
@@ -2199,23 +2212,69 @@ mod ssl_socket_methods {
         }
     }
 
-    /// `_ssl_select`: a transport call that could not proceed waits for the
-    /// half it needs, and the exchange resumes where it stopped.  Only a
-    /// socket carrying a positive timeout has anything to wait for — a
-    /// blocking one never reports would-block, and a non-blocking one owes its
-    /// caller the `WANT_READ`/`WANT_WRITE` it is asking for — so this is also
-    /// where an exchange that outlasts its socket's timeout is cut off, with
-    /// the `TimeoutError` `wait_for_data` raises.
-    fn wait_for_transport(
-        transport: PyObjectRef,
-        fd: pyre_interpreter::rsocket_rffi::Socket,
-        write: bool,
-        code: i32,
-    ) -> Result<bool, pyre_interpreter::PyError> {
-        if !pyre_interpreter::rsocket_rffi::error_is_would_block(code) {
-            return Ok(false);
+    /// The time one operation has for all of its waits, and its name in the
+    /// `TimeoutError` that ends it.
+    struct TransportWait {
+        /// `None` for a socket without a positive timeout and for a
+        /// `MemoryBIO` pair.
+        deadline: Option<std::time::Instant>,
+        /// `None` names the half that was waited for.
+        operation: Option<&'static str>,
+    }
+
+    impl TransportWait {
+        fn new(
+            socket: &W_SSLSocket,
+            operation: Option<&'static str>,
+        ) -> Result<Self, pyre_interpreter::PyError> {
+            let deadline = if unsafe { is_none(socket.incoming.get()) } {
+                crate::module::_socket::interp_socket::socket_deadline(transport_socket(socket)?)
+            } else {
+                None
+            };
+            Ok(Self {
+                deadline,
+                operation,
+            })
         }
-        crate::module::_socket::interp_socket::socket_wait_for_data(transport, fd, write)
+
+        /// `_ssl_select`. Only a socket carrying a positive timeout has
+        /// anything to wait for: a blocking one never reports would-block, and
+        /// a non-blocking one owes its caller the `WANT_READ`/`WANT_WRITE` it
+        /// is asking for. The answer says whether it waited.
+        fn select(
+            &self,
+            fd: pyre_interpreter::rsocket_rffi::Socket,
+            write: bool,
+        ) -> Result<bool, pyre_interpreter::PyError> {
+            let Some(deadline) = self.deadline else {
+                return Ok(false);
+            };
+            let operation = self
+                .operation
+                .unwrap_or(if write { "write" } else { "read" });
+            crate::module::_socket::interp_socket::socket_wait_until(
+                fd,
+                write,
+                deadline,
+                &format!("The {operation} operation timed out"),
+            )?;
+            Ok(true)
+        }
+
+        /// A transport call that could not proceed waits for the half it
+        /// needs, and the exchange resumes where it stopped.
+        fn resume(
+            &self,
+            fd: pyre_interpreter::rsocket_rffi::Socket,
+            write: bool,
+            code: i32,
+        ) -> Result<bool, pyre_interpreter::PyError> {
+            if !pyre_interpreter::rsocket_rffi::error_is_would_block(code) {
+                return Ok(false);
+            }
+            self.select(fd, write)
+        }
     }
 
     /// [3.15-spec] v3.15.2 Modules/_ssl.c `got_eof_error`: once a peer ended the
@@ -2231,6 +2290,79 @@ mod ssl_socket_methods {
         Ok(())
     }
 
+    /// The `SSL_do_handshake` loop.
+    fn drive_handshake(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+    ) -> Result<(), pyre_interpreter::PyError> {
+        let mut pump_buffer = Vec::new();
+        loop {
+            configure_accepted_server(socket, wait)?;
+            let handshaking =
+                unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) };
+            if let Some((transport, fd)) = if handshaking {
+                pump_transport(socket)?
+            } else {
+                None
+            } {
+                // The released run lets another thread collect, so the
+                // transport is rooted and read back after it.
+                let _roots = pyre_object::gc_roots::push_roots();
+                let transport_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(transport);
+                let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
+                if pump_buffer.is_empty() {
+                    pump_buffer.resize(32 * 1024, 0u8);
+                }
+                let backend = socket.backend.get();
+                match pump(backend, fd, &mut pump_buffer, PumpGoal::Handshake, unsafe {
+                    &mut *socket.record.get()
+                }) {
+                    PumpExit::Done(_) => {
+                        settle_received_tls(socket)?;
+                        return Ok(());
+                    }
+                    PumpExit::NeedsConfig => {
+                        settle_received_tls(socket)?;
+                        continue;
+                    }
+                    PumpExit::Interrupted => {
+                        pyre_interpreter::module::signal::interp_signal::checksignals_now()?;
+                        continue;
+                    }
+                    PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {
+                        continue;
+                    }
+                    PumpExit::Rejected(error) => {
+                        // rustls may have queued the fatal alert describing
+                        // this protocol error. Send it before unwinding so
+                        // the peer cannot remain blocked in its handshake.
+                        let _ = flush_transport(socket, wait);
+                        latch_eof_code(socket, error.0);
+                        return tls_result(Err(error));
+                    }
+                    exit => return Err(pump_error(socket, transport(), exit)),
+                }
+            }
+            flush_transport(socket, wait)?;
+            if !unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
+                return Ok(());
+            }
+            receive_transport(socket, wait)?;
+            configure_accepted_server(socket, wait)?;
+            if !unsafe { is_none(socket.incoming.get()) } {
+                flush_transport(socket, wait)?;
+                if unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
+                    return Err(tls_error(
+                        pyre_native::ssl::TLS_ERROR_WANT_READ,
+                        "The operation did not complete (read)".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+    }
+
     /// `_SSLSocket._write_with_length`.
     fn _write_with_length(
         socket: &W_SSLSocket,
@@ -2242,14 +2374,27 @@ mod ssl_socket_methods {
             return Err(ssl_error("TLS/SSL connection has been closed"));
         }
         ensure_connection(socket)?;
-        let result =
-            unsafe { pyre_native::ssl::connection_write_plain(socket.backend.get(), data) };
-        if let Err((code, _)) = &result {
-            latch_eof_code(socket, *code);
+        let wait = &TransportWait::new(socket, Some("write"))?;
+        let backend = socket.backend.get();
+        // `SSL_write_ex` completes the handshake first.
+        if unsafe { pyre_native::ssl::connection_is_handshaking(backend) } {
+            drive_handshake(socket, wait)?;
         }
-        let written = tls_result(result)?;
-        flush_transport(socket)?;
-        Ok(written)
+        // Without `SSL_MODE_ENABLE_PARTIAL_WRITE` the call succeeds only once
+        // every record is on the transport. The connection knows how far a
+        // write that raises got, so that its repetition does not send the
+        // same data again.
+        loop {
+            let result = unsafe { pyre_native::ssl::connection_write_record(backend, data) };
+            if let Err((code, _)) = &result {
+                latch_eof_code(socket, *code);
+            }
+            tls_result(result)?;
+            flush_transport(socket, wait)?;
+            if unsafe { pyre_native::ssl::connection_record_written(backend, data.len()) } {
+                return Ok(data.len());
+            }
+        }
     }
 
     /// `_SSLSocket._read_no_buf`.
@@ -2336,6 +2481,12 @@ mod ssl_socket_methods {
         socket: &W_SSLSocket,
         size: usize,
     ) -> Result<Vec<u8>, pyre_interpreter::PyError> {
+        let wait = &TransportWait::new(socket, Some("read"))?;
+        ensure_connection(socket)?;
+        // `SSL_read_ex` completes the handshake first.
+        if unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
+            drive_handshake(socket, wait)?;
+        }
         let data = if let Some((transport, fd)) = pump_transport(socket)? {
             // `SSL_read` under one `PySSL_BEGIN_ALLOW_THREADS`: the
             // plaintext drain, the transport read and the record parsing
@@ -2364,18 +2515,17 @@ mod ssl_socket_methods {
                         // they are delivered before the callback below is
                         // given the chance to choose another one.
                         settle_received_tls(socket)?;
-                        configure_accepted_server(socket)?
+                        configure_accepted_server(socket, wait)?
                     }
                     PumpExit::Interrupted => {
                         pyre_interpreter::module::signal::interp_signal::checksignals_now()?
                     }
-                    PumpExit::Failed { write, code }
-                        if wait_for_transport(transport(), fd, write, code)? => {}
+                    PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {}
                     PumpExit::Rejected(error) => {
                         // rustls may have queued the fatal alert describing
                         // this protocol error. Send it before unwinding so
                         // the peer cannot remain blocked.
-                        let _ = flush_transport(socket);
+                        let _ = flush_transport(socket, wait);
                         latch_eof_code(socket, error.0);
                         return tls_result(Err(error));
                     }
@@ -2388,8 +2538,14 @@ mod ssl_socket_methods {
                 {
                     Ok(data) => break data,
                     Err((code, _)) if code == pyre_native::ssl::TLS_ERROR_WANT_READ => {
-                        receive_transport(socket)?;
-                        flush_transport(socket)?;
+                        receive_transport(socket, wait)?;
+                        // As in `pump`, a write that could not finish does
+                        // not hold a read up.
+                        if !unsafe {
+                            pyre_native::ssl::connection_record_is_pending(socket.backend.get())
+                        } {
+                            flush_transport(socket, wait)?;
+                        }
                     }
                     Err((code, message)) => {
                         latch_eof_code(socket, code);
@@ -2497,7 +2653,10 @@ mod ssl_socket_methods {
     /// The callback-aware counterpart of [`pump`], which returns to the
     /// interpreter after every record instead of holding it across the
     /// exchange.  It stops at the same boundary, for the same reason.
-    fn receive_transport(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+    fn receive_transport(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+    ) -> Result<(), pyre_interpreter::PyError> {
         ensure_connection(socket)?;
         if !unsafe { is_none(socket.incoming.get()) } {
             let incoming = W_MemoryBIO::from_obj(socket.incoming.get())
@@ -2505,7 +2664,7 @@ mod ssl_socket_methods {
             let pending = unsafe { pyre_native::ssl::memory_bio_pending(incoming.backend) };
             if pending == 0 {
                 if unsafe { pyre_native::ssl::memory_bio_eof(incoming.backend) } {
-                    let _ = receive_tls(socket, &[]);
+                    let _ = receive_tls(socket, wait, &[]);
                     socket.got_eof_error.set(true);
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_EOF,
@@ -2518,7 +2677,7 @@ mod ssl_socket_methods {
                 ));
             }
             let data = unsafe { pyre_native::ssl::memory_bio_read(incoming.backend, pending) };
-            receive_tls(socket, &data)?;
+            receive_tls(socket, wait, &data)?;
             return Ok(());
         }
 
@@ -2528,23 +2687,26 @@ mod ssl_socket_methods {
         let _ = pyre_object::gc_roots::pin_root(transport_socket(socket)?);
         let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
         let fd = crate::module::_socket::interp_socket::socket_fd(transport())?;
-        crate::module::_socket::interp_socket::socket_wait_for_data(transport(), fd, false)?;
         let mut buf = vec![0u8; 32 * 1024];
         let want = unsafe { &*socket.record.get() }.want().min(buf.len());
-        let read = match crate::module::_socket::interp_socket::socket_recv_bytes(
-            transport(),
-            fd,
-            &mut buf[..want],
-            0,
-        ) {
-            Ok(read) => read,
-            Err(error) if is_blocking_error(&error) => {
+        let read = loop {
+            match crate::module::_socket::interp_socket::socket_recv_bytes(
+                transport(),
+                fd,
+                &mut buf[..want],
+                0,
+            ) {
+                Ok(read) => break read,
+                Err(error) if is_blocking_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+            // As in `flush_transport`.
+            if !wait.select(fd, false)? {
                 return Err(tls_error(
                     pyre_native::ssl::TLS_ERROR_WANT_READ,
                     "The operation did not complete (read)".to_string(),
                 ));
             }
-            Err(error) => return Err(error),
         };
         if read == 0 {
             socket.got_eof_error.set(true);
@@ -2554,11 +2716,12 @@ mod ssl_socket_methods {
             ));
         }
         unsafe { &mut *socket.record.get() }.consume(&buf[..read]);
-        receive_tls(socket, &buf[..read]).map(|_| ())
+        receive_tls(socket, wait, &buf[..read]).map(|_| ())
     }
 
     fn reject_sni(
         socket: &W_SSLSocket,
+        wait: &TransportWait,
         alert: u8,
         reason: &str,
     ) -> Result<(), pyre_interpreter::PyError> {
@@ -2567,7 +2730,7 @@ mod ssl_socket_methods {
         })?;
         // The peer must receive the fatal alert before the server-side
         // operation reports its callback failure.
-        flush_transport(socket)?;
+        flush_transport(socket, wait)?;
         Err(tls_error(
             pyre_native::ssl::TLS_ERROR_SSL,
             format!("[SSL: {reason}] SNI callback failed"),
@@ -2581,7 +2744,10 @@ mod ssl_socket_methods {
     /// PyPy's `servername_callback` likewise reloads the SSL object's context
     /// after the app-level callback returns.
     #[inline(never)]
-    fn configure_accepted_server(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+    fn configure_accepted_server(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+    ) -> Result<(), pyre_interpreter::PyError> {
         let backend = socket.backend.get();
         if !socket.server_side
             || !unsafe { pyre_native::ssl::connection_waiting_for_server_config(backend) }
@@ -2627,7 +2793,7 @@ mod ssl_socket_methods {
                         rustpython_wtf8::Wtf8::new("in SNI callback"),
                         pyre_object::gc_roots::shadow_stack_get(callback_slot),
                     );
-                    return reject_sni(socket, 40, "CALLBACK_FAILED");
+                    return reject_sni(socket, wait, 40, "CALLBACK_FAILED");
                 }
             };
             if !unsafe { is_none(result) } {
@@ -2642,10 +2808,10 @@ mod ssl_socket_methods {
                             rustpython_wtf8::Wtf8::new("in SNI callback"),
                             pyre_object::gc_roots::shadow_stack_get(callback_slot),
                         );
-                        return reject_sni(socket, 80, "CALLBACK_FAILED");
+                        return reject_sni(socket, wait, 80, "CALLBACK_FAILED");
                     }
                 };
-                return reject_sni(socket, alert, "CALLBACK_FAILED");
+                return reject_sni(socket, wait, alert, "CALLBACK_FAILED");
             }
         }
 
@@ -2659,7 +2825,7 @@ mod ssl_socket_methods {
             Err(error) => {
                 // Accepted::into_connection returns the alert bytes alongside
                 // the error. Deliver those bytes before reporting failure.
-                let _ = flush_transport(socket);
+                let _ = flush_transport(socket, wait);
                 latch_eof_code(socket, error.0);
                 tls_result(Err(error))
             }
@@ -2798,74 +2964,7 @@ mod ssl_socket_methods {
                     ));
                 }
             }
-            let mut pump_buffer = Vec::new();
-            loop {
-                configure_accepted_server(self)?;
-                let handshaking =
-                    unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) };
-                if let Some((transport, fd)) = if handshaking {
-                    pump_transport(self)?
-                } else {
-                    None
-                } {
-                    // The released run lets another thread collect, so the
-                    // transport is rooted and read back after it.
-                    let _roots = pyre_object::gc_roots::push_roots();
-                    let transport_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(transport);
-                    let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
-                    if pump_buffer.is_empty() {
-                        pump_buffer.resize(32 * 1024, 0u8);
-                    }
-                    let backend = self.backend.get();
-                    match pump(backend, fd, &mut pump_buffer, PumpGoal::Handshake, unsafe {
-                        &mut *self.record.get()
-                    }) {
-                        PumpExit::Done(_) => {
-                            settle_received_tls(self)?;
-                            return Ok(());
-                        }
-                        PumpExit::NeedsConfig => {
-                            settle_received_tls(self)?;
-                            continue;
-                        }
-                        PumpExit::Interrupted => {
-                            pyre_interpreter::module::signal::interp_signal::checksignals_now()?;
-                            continue;
-                        }
-                        PumpExit::Failed { write, code }
-                            if wait_for_transport(transport(), fd, write, code)? =>
-                        {
-                            continue;
-                        }
-                        PumpExit::Rejected(error) => {
-                            // rustls may have queued the fatal alert describing
-                            // this protocol error. Send it before unwinding so
-                            // the peer cannot remain blocked in its handshake.
-                            let _ = flush_transport(self);
-                            latch_eof_code(self, error.0);
-                            return tls_result(Err(error));
-                        }
-                        exit => return Err(pump_error(self, transport(), exit)),
-                    }
-                }
-                flush_transport(self)?;
-                if !unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) } {
-                    return Ok(());
-                }
-                receive_transport(self)?;
-                configure_accepted_server(self)?;
-                if !unsafe { is_none(self.incoming.get()) } {
-                    flush_transport(self)?;
-                    if unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) } {
-                        return Err(tls_error(
-                            pyre_native::ssl::TLS_ERROR_WANT_READ,
-                            "The operation did not complete (read)".to_string(),
-                        ));
-                    }
-                    return Ok(());
-                }
-            }
+            drive_handshake(self, &TransportWait::new(self, Some("handshake"))?)
         }
 
         fn write(&self, data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
@@ -3135,11 +3234,12 @@ mod ssl_socket_methods {
             let socket_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(get_socket(self)?);
             ensure_connection(self)?;
+            let wait = &TransportWait::new(self, None)?;
             if !self.shutdown_started.get() {
                 unsafe { pyre_native::ssl::connection_send_close_notify(self.backend.get()) };
                 self.shutdown_started.set(true);
             }
-            flush_transport(self)?;
+            flush_transport(self, wait)?;
             // A `MemoryBIO` pair has no descriptor to wait on, so
             // `_ssl_select` answers `SOCKET_IS_NONBLOCKING` for it and
             // `shutdown` leaves the loop with the error `SSL_shutdown` last
@@ -3156,7 +3256,7 @@ mod ssl_socket_methods {
                 if unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
                     return Ok(w_none());
                 }
-                receive_transport(self)?;
+                receive_transport(self, wait)?;
                 if !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_WANT_READ,
@@ -3193,10 +3293,9 @@ mod ssl_socket_methods {
                         PumpExit::Interrupted => {
                             pyre_interpreter::module::signal::interp_signal::checksignals_now()?
                         }
-                        PumpExit::Failed { write, code }
-                            if wait_for_transport(transport(), fd, write, code)? => {}
+                        PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {}
                         PumpExit::Rejected(error) => {
-                            let _ = flush_transport(self);
+                            let _ = flush_transport(self, wait);
                             latch_eof_code(self, error.0);
                             return tls_result(Err(error));
                         }
@@ -3210,8 +3309,8 @@ mod ssl_socket_methods {
                 // instead of the released pump -- which reads to the same
                 // record boundary.
                 while !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
-                    receive_transport(self)?;
-                    flush_transport(self)?;
+                    receive_transport(self, wait)?;
+                    flush_transport(self, wait)?;
                 }
             }
             Ok(pyre_object::gc_roots::shadow_stack_get(socket_slot))

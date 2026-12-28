@@ -3758,6 +3758,13 @@ pub struct TlsConnection {
     /// `process_new_packets()` call need not report that historical event.
     /// Keep the state on the connection, where OpenSSL/PyPy keep it.
     peer_sent_close_notify: bool,
+    /// OpenSSL `RECORD_LAYER.wnum`: how much of the current write is on the
+    /// transport. A write that raised is repeated by the caller with the same
+    /// data, and goes on from here.
+    write_sent: usize,
+    /// OpenSSL `RECORD_LAYER.wpend_tot`: the plaintext length of the record
+    /// that is made but not known to be on the transport.
+    write_pending: usize,
 }
 
 impl TlsConnection {
@@ -4170,6 +4177,8 @@ pub unsafe fn connection_new(
         server_hit_counted: false,
         peer_sent_fatal_alert: false,
         peer_sent_close_notify: false,
+        write_sent: 0,
+        write_pending: 0,
     })))
 }
 
@@ -4405,13 +4414,23 @@ pub unsafe fn connection_wants_read(connection: *const TlsConnection) -> bool {
         .map_or(connection.acceptor.is_some(), |inner| inner.wants_read())
 }
 
+/// `SSL3_RT_MAX_PLAIN_LENGTH`.
+const MAX_PLAIN_LENGTH: usize = 16384;
+
+/// Make the next record of a write of `data`, unless the previous one is
+/// still pending. The caller puts the record on the transport and then calls
+/// [`connection_record_written`].
+///
+/// `data` may be longer than in the call that raised, not shorter than what
+/// was taken from it (`ssl3_write_bytes`).
+///
 /// # Safety
 /// `connection` must point to a live connection.
 #[inline(never)]
-pub unsafe fn connection_write_plain(
+pub unsafe fn connection_write_record(
     connection: *mut TlsConnection,
     data: &[u8],
-) -> TlsResult<usize> {
+) -> TlsResult<()> {
     use std::io::Write;
     let connection = unsafe { &mut *connection };
     if connection.peer_sent_fatal_alert {
@@ -4420,11 +4439,52 @@ pub unsafe fn connection_write_plain(
             "TLS/SSL connection has been closed (EOF)".to_string(),
         ));
     }
-    connection
+    let rest = data
+        .get(connection.write_sent..)
+        .filter(|rest| rest.len() >= connection.write_pending)
+        .ok_or_else(|| (TLS_ERROR_SSL, "[SSL: BAD_LENGTH] bad length".to_string()))?;
+    if connection.write_pending != 0 || rest.is_empty() {
+        return Ok(());
+    }
+    let record = &rest[..rest.len().min(MAX_PLAIN_LENGTH)];
+    let written = connection
         .active_mut()?
         .writer()
-        .write(data)
-        .map_err(rustls_error)
+        .write(record)
+        .map_err(rustls_error)?;
+    if written == 0 {
+        return Err((
+            TLS_ERROR_WANT_WRITE,
+            "The operation did not complete (write)".to_string(),
+        ));
+    }
+    connection.write_pending = written;
+    Ok(())
+}
+
+/// Whether the record of a write that could not finish waits for the transport.
+///
+/// # Safety
+/// `connection` must point to a live connection.
+#[inline(never)]
+pub unsafe fn connection_record_is_pending(connection: *const TlsConnection) -> bool {
+    unsafe { (*connection).write_pending != 0 }
+}
+
+/// Account for a record that is on the transport. True when that was the last
+/// one of a write of `length` bytes.
+///
+/// # Safety
+/// `connection` must point to a live connection.
+#[inline(never)]
+pub unsafe fn connection_record_written(connection: *mut TlsConnection, length: usize) -> bool {
+    let connection = unsafe { &mut *connection };
+    connection.write_sent += std::mem::take(&mut connection.write_pending);
+    let done = connection.write_sent >= length;
+    if done {
+        connection.write_sent = 0;
+    }
+    done
 }
 
 /// # Safety

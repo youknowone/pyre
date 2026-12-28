@@ -6,9 +6,12 @@ import ctypes
 import gc
 import mmap
 import os
+import select
 import socket
 import ssl
 import sys
+import threading
+import time
 import weakref
 
 try:
@@ -360,5 +363,175 @@ for operation in (client.do_handshake, lambda: client.read(0), client.shutdown):
     else:
         raise AssertionError("the socket is closed")
 peer.close()
+
+
+def nonblocking_pair():
+    transports = socket.socketpair()
+    for transport in transports:
+        transport.setblocking(False)
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            transport.setsockopt(socket.SOL_SOCKET, option, 8192)
+    return (*transports, both._wrap_socket(transports[0], False),
+            both._wrap_socket(transports[1], True))
+
+
+def when_ready(operation, *args):
+    # What one side sends reaches the other at the pace of the transport.
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            return operation(*args)
+        except ssl.SSLWantReadError:
+            assert time.monotonic() < deadline, "the peer sends nothing"
+            time.sleep(0.001)
+
+
+def take(connection, size):
+    received = bytearray()
+    while len(received) < size:
+        received += when_ready(connection.read, 1 << 16)
+    return bytes(received)
+
+
+def write_early(client, server):
+    # A write completes the handshake first.
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            assert client.write(b"early") == 5
+            break
+        except ssl.SSLWantReadError:
+            assert time.monotonic() < deadline, "handshake stalled"
+        try:
+            server.do_handshake()
+        except ssl.SSLWantReadError:
+            time.sleep(0.001)
+    assert take(server, 5) == b"early"
+
+
+def finish(write, reader):
+    received = b""
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            written = write()
+            return written, received + take(reader, written - len(received))
+        except ssl.SSLWantWriteError:
+            assert time.monotonic() < deadline, "the write does not finish"
+        try:
+            received += reader.read(1 << 16)
+        except ssl.SSLWantReadError:
+            time.sleep(0.001)
+
+
+# A write that raised is repeated with the same data, or more, and goes on where
+# it stopped. The records are made one at a time, so the rest comes from the
+# data of the repetition. The data is more than any transport holds.
+first = bytes(range(251)) * 4200
+for callback in (None, lambda *args: None):
+    both._msg_callback = callback
+    for second in (first, first + b"more" * 5000, first[::-1]):
+        transport, peer, client, server = nonblocking_pair()
+        write_early(client, server)
+        assert raised(client.write, first)[0] is ssl.SSLWantWriteError
+        # The blocked write does not hold a read up.
+        assert server.write(b"answer") == 6
+        assert when_ready(client.read, 100) == b"answer"
+        written, received = finish(lambda: client.write(second), server)
+        assert written == len(second) == len(received)
+        taken = 0
+        while received[:taken + 16384] == first[:taken + 16384] and taken < len(first):
+            taken += 16384
+        assert taken > 0 and received[taken:] == second[taken:]
+        assert client.write(b"next") == 4 and take(server, 4) == b"next"
+        # Every wait of an operation counts toward its timeout.
+        transport.settimeout(0.05)
+        assert raised(client.read, 1) == (TimeoutError, "The read operation timed out")
+        assert raised(client.write, first) == (
+            TimeoutError, "The write operation timed out")
+        # The alert is small: when it still fits, the answer is what is missing.
+        error, message = raised(client.shutdown)
+        assert error is TimeoutError
+        assert message in (
+            "The write operation timed out", "The read operation timed out")
+        transport.close()
+        peer.close()
+    for shorter in (first[:100], b""):
+        transport, peer, client, server = nonblocking_pair()
+        write_early(client, server)
+        assert raised(client.write, first)[0] is ssl.SSLWantWriteError
+        error, message = raised(client.write, shorter)
+        assert error is ssl.SSLError
+        assert message.startswith("[SSL: BAD_LENGTH] bad length")
+        transport.close()
+        peer.close()
+    transport, peer, client, server = nonblocking_pair()
+    transport.settimeout(0.05)
+    assert raised(client.do_handshake)[1].endswith("The handshake operation timed out")
+    transport.close()
+    peer.close()
+
+# A callback that takes longer than the timeout does not keep a record from a
+# transport that is ready.
+both._msg_callback = None
+transport, peer, client, server = nonblocking_pair()
+write_early(client, server)
+transport.settimeout(0.05)
+both._msg_callback = lambda *args: time.sleep(0.1)
+assert client.write(b"late") == 4
+both._msg_callback = None
+assert take(server, 4) == b"late" and server.write(b"answer") == 6
+select.select([transport], [], [], 20)
+both._msg_callback = lambda *args: time.sleep(0.1)
+assert client.read(6) == b"answer"
+transport.close()
+peer.close()
+transport, peer, client, server = nonblocking_pair()
+transport.settimeout(0.05)
+assert raised(client.do_handshake)[1].endswith("The handshake operation timed out")
+peer.settimeout(20)
+assert peer.recv(1) == b"\x16"
+transport.close()
+peer.close()
+
+
+# A read completes the handshake first, on both sides, also when a message
+# callback keeps it out of the released region.
+def read_first(reader, callback):
+    client_context, server_context = contexts()
+    context = client_context if reader == 0 else server_context
+    events = []
+    if callback:
+        context._msg_callback = lambda *args: events.append(args[1])
+    transports = socket.socketpair()
+    for transport in transports:
+        transport.settimeout(20)
+    pair = [
+        client_context.wrap_socket(transports[0], do_handshake_on_connect=False),
+        server_context.wrap_socket(
+            transports[1], server_side=True, do_handshake_on_connect=False
+        ),
+    ]
+    writer = pair[1 - reader]
+    echoed = []
+
+    def write():
+        writer.sendall(b"hello")
+        echoed.append(writer.recv(5))
+
+    thread = threading.Thread(target=write)
+    thread.start()
+    data = pair[reader].recv(5)
+    pair[reader].sendall(data)
+    thread.join()
+    for connection in pair:
+        connection.close()
+    assert (data, echoed) == (b"hello", [b"hello"])
+    assert bool(events) == callback
+
+
+for reader in (0, 1):
+    for callback in (False, True):
+        read_first(reader, callback)
 
 print("OK")
