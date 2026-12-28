@@ -6975,6 +6975,10 @@ fn ready_portal_mainjitcode(key: &str) -> Option<std::sync::Arc<majit_metainterp
 }
 
 novable_portal_mainjitcode_loader!(
+    load_unpackiterable_portal_mainjitcode,
+    pyre_jit_trace::unpack_state::UNPACKITERABLE_PORTAL_KEY
+);
+novable_portal_mainjitcode_loader!(
     load_list_extend_portal_mainjitcode,
     pyre_jit_trace::extend_state::LIST_EXTEND_PORTAL_KEY
 );
@@ -7130,6 +7134,14 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd1.handle_jitexc_from_bh = Some(unpackiterable_portal_runner);
     jd1.get_printable_location_ptr = Some(unpackiterable_location_from_greens);
     d.meta_interp_mut().register_jitdriver_sd(jd1);
+    d.meta_interp_mut()
+        .jitdriver_sd_mut(
+            pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX,
+            |jd| {
+                jd.mainjitcode_loader = Some(load_unpackiterable_portal_mainjitcode);
+            },
+        )
+        .expect("unpackiterable jitdrivers_sd slot");
     // generator.py `generatorentry_driver`: greens `pycode`, reds `gen`/`w_arg`,
     // no virtualizable. Registered immediately after jd1 so it is
     // `jitdrivers_sd[2]`. No `can_enter_jit` in the source, so
@@ -12545,15 +12557,16 @@ fn drive_unpack_iterable_trace(
     // `jitcode_index` to the drain body rather than a stale runtime slot. The
     // jd1 resume path reads no `PyJitCodeMetadata` field (only the byte stream
     // + build-time `liveness_info`), so a degenerate metadata suffices.
-    let jitcode = match ready_portal_mainjitcode("baseobjspace::unpackiterable_portal") {
-        Some(jc) => jc,
-        None => {
-            if dbg {
-                eprintln!("[jd1] portal_jitcode_for_key returned None");
+    let jitcode =
+        match ready_portal_mainjitcode(pyre_jit_trace::unpack_state::UNPACKITERABLE_PORTAL_KEY) {
+            Some(jc) => jc,
+            None => {
+                if dbg {
+                    eprintln!("[jd1] portal_jitcode_for_key returned None");
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-    };
+        };
 
     // Diagnostic: dump the extracted jd1 body's op layout (pc / opname /
     // argcodes / raw operand bytes) so the merge-point register operands are
