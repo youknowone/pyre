@@ -59097,6 +59097,779 @@ fn niche_option_ext_eq_stays_a_call() {
     );
 }
 
+fn vec_partial_eq_llbc(leaf: &str, item: serde_json::Value, rhs_is_pair: bool) -> Llbc {
+    let span = serde_json::json!({"data": {"file_id": 0,
+            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(&span, &name, true);
+    let generics = mir_json::no_generics();
+    let impl_seg = serde_json::json!({"Impl": {"Trait": 0}});
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [item.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let vec_ref = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Shared"]});
+    let slice_ty = serde_json::json!({"Slice": [item.clone(), null]});
+    let slice_ref = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let rhs_ty = if rhs_is_pair {
+        slice_ref.clone()
+    } else {
+        vec_ref.clone()
+    };
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let vec_value = serde_json::json!({"Value": [0, vec_ty.clone()]});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("alloc"), ident("vec"), ident("Vec")]),
+                    "kind": "Opaque"
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![ident("alloc"), ident("string"), ident("String")]),
+                    "kind": "Opaque"
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": meta(vec![ident("fixture"), ident("Item")]),
+                    "kind": {"Struct": [{
+                        "name": "x",
+                        "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                        "attr_info": null
+                    }]}
+                }
+            ],
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("fixture"), ident("cmp_vec")]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [vec_ref.clone(), rhs_ty.clone()],
+                        "output": bool_ty.clone()
+                    },
+                    "body": {"Unstructured": {"span": span,
+                        "locals": {"arg_count": 2, "locals": [
+                            {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
+                            {"index": 1, "name": "lhs", "span": span, "ty": vec_ref.clone()},
+                            {"index": 2, "name": "rhs", "span": span, "ty": rhs_ty.clone()},
+                            {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
+                        ]},
+                        "body": [
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                "call": {
+                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                                    "args": [
+                                        {"Read": place(1, &vec_ref)},
+                                        {"Read": place(2, &rhs_ty)}
+                                    ]}, "dest": place(3, &bool_ty),
+                                "target": 1, "on_unwind": 2
+                            }}}},
+                            {"statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &bool_ty),
+                                    {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
+                                ]}
+                            }], "terminator": {"span": span, "kind": "Return"}},
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+                        ]
+                    }}
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![
+                        ident("alloc"), ident("vec"), ident("partial_eq"), impl_seg, ident(leaf)
+                    ]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [vec_ref.clone(), rhs_ty.clone()],
+                        "output": bool_ty
+                    },
+                    "body": "Opaque"
+                }
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![ident("core"), ident("cmp"), ident("PartialEq")]),
+                "methods": [{"skip_binder": {"name": "eq"}}, {"skip_binder": {"name": "ne"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [vec_value.clone(), vec_value]}
+                },
+                "methods": []
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("vec-eq fixture parses")
+}
+
+fn string_item_ty() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}})
+}
+
+fn u8_item_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}})
+}
+
+fn i64_item_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+}
+
+fn tuple_i64_pair_item_ty() -> serde_json::Value {
+    serde_json::json!({
+        "Tuple": [
+            {"Scalar": {"Integer": {"Signed": "I64"}}},
+            {"Scalar": {"Integer": {"Signed": "I64"}}}
+        ]
+    })
+}
+
+fn struct_adt_item_ty() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 2, "generics": mir_json::no_generics()}})
+}
+
+fn ref_i64_item_ty() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {"Scalar": {"Integer": {"Signed": "I64"}}}, "Shared"]
+    })
+}
+
+fn assert_vec_eq_stays_a_call(graph: &crate::model::FunctionGraph, why: &str) {
+    use crate::model::{CallTarget, OpKind};
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
+            .count(),
+        0,
+        "{why}: no list BinOp(eq)"
+    );
+    assert_eq!(
+        ops()
+            .filter(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => segments.last().map(String::as_str) == Some("eq"),
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } => name == "eq",
+                _ => false,
+            })
+            .count(),
+        1,
+        "{why}: one residual eq call"
+    );
+}
+
+/// `Vec<String> == Vec<String>` is list equality (`rlist.py` `rtype_eq`
+/// → `ll_listeq`): one `BinOp(eq)`, no residual `eq` call.
+#[test]
+fn vec_string_eq_lowers_to_binop() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = vec_partial_eq_llbc("eq", string_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("eq")
+            ))
+            .count(),
+        0,
+        "no residual `eq` call survives the list fold"
+    );
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
+            .count(),
+        1,
+        "Vec<String> == Vec<String> lowers to one list `BinOp(eq)`"
+    );
+}
+
+/// `Vec<String> != Vec<String>` is the same fold with leaf `ne`.
+#[test]
+fn vec_string_ne_lowers_to_binop() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = vec_partial_eq_llbc("ne", string_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("ne")
+            ))
+            .count(),
+        0,
+        "no residual `ne` call survives the list fold"
+    );
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne"))
+            .count(),
+        1,
+        "Vec<String> != Vec<String> lowers to one list `BinOp(ne)`"
+    );
+}
+
+/// `Vec<u8> == Vec<u8>` is the same list `BinOp`.
+#[test]
+fn vec_u8_eq_lowers_to_binop() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = vec_partial_eq_llbc("eq", u8_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("eq")
+            ))
+            .count(),
+        0,
+        "no residual `eq` call survives the list fold"
+    );
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
+            .count(),
+        1,
+        "Vec<u8> == Vec<u8> lowers to one list `BinOp(eq)`"
+    );
+}
+
+/// `Vec<(i64, i64)>` item equality is structural `PartialEq`; the list
+/// word compare would use identity (`rclass.py` `get_ll_eq_function`).
+#[test]
+fn vec_tuple_eq_stays_a_call() {
+    let llbc = vec_partial_eq_llbc("eq", tuple_i64_pair_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    assert_vec_eq_stays_a_call(&graph, "Vec<(i64, i64)>");
+}
+
+/// `Vec` of a struct ADT stays a residual `eq` call: `InstanceRepr`
+/// compares by identity.
+#[test]
+fn vec_struct_eq_stays_a_call() {
+    let llbc = vec_partial_eq_llbc("eq", struct_adt_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    assert_vec_eq_stays_a_call(&graph, "Vec of a struct ADT");
+}
+
+/// `Vec<&i64>`: Rust compares pointees, the list compares words.
+#[test]
+fn vec_ref_i64_eq_stays_a_call() {
+    let llbc = vec_partial_eq_llbc("eq", ref_i64_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    assert_vec_eq_stays_a_call(&graph, "Vec<&i64>");
+}
+
+/// A pair-carried `&[i64]` operand is not a list word; the compare stays
+/// a residual call.
+#[test]
+fn vec_eq_pair_operand_stays_a_call() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = vec_partial_eq_llbc("eq", i64_item_ty(), true);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
+            .count(),
+        0,
+        "a pair-carried operand is not list `BinOp(eq)`"
+    );
+    assert!(
+        ops().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("eq"),
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } => name == "eq",
+            _ => false,
+        }),
+        "a pair-carried operand keeps the residual `eq` call"
+    );
+}
+
+fn tagged_option_u32_eq_llbc(leaf: &str) -> Llbc {
+    let span = serde_json::json!({"data": {"file_id": 0,
+            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(&span, &name, true);
+    let generics = mir_json::no_generics();
+    let impl_seg = serde_json::json!({"Impl": {"Trait": 0}});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let option_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Shared"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let option_value = serde_json::json!({"Value": [0, option_ty.clone()]});
+    let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("core"), ident("option"), ident("Option")]),
+                    "kind": {"Enum": [
+                        {
+                            "name": "None",
+                            "fields": [],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+                        },
+                        {
+                            "name": "Some",
+                            "fields": [{
+                                "name": null,
+                                "is_positional": true,
+                                "ty": u32_ty.clone(),
+                                "attr_info": null
+                            }],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+                        }
+                    ]}
+                }
+            ],
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("fixture"), ident("cmp_option_u32")]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [option_ref.clone(), option_ref.clone()],
+                        "output": bool_ty.clone()
+                    },
+                    "body": {"Unstructured": {"span": span,
+                        "locals": {"arg_count": 2, "locals": [
+                            {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
+                            {"index": 1, "name": "lhs", "span": span, "ty": option_ref.clone()},
+                            {"index": 2, "name": "rhs", "span": span, "ty": option_ref.clone()},
+                            {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
+                        ]},
+                        "body": [
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                "call": {
+                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                                    "args": [
+                                        {"Read": place(1, &option_ref)},
+                                        {"Read": place(2, &option_ref)}
+                                    ]}, "dest": place(3, &bool_ty),
+                                "target": 1, "on_unwind": 2
+                            }}}},
+                            {"statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &bool_ty),
+                                    {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
+                                ]}
+                            }], "terminator": {"span": span, "kind": "Return"}},
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+                        ]
+                    }}
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![
+                        ident("core"), ident("option"), impl_seg, ident(leaf)
+                    ]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [option_ref.clone(), option_ref.clone()],
+                        "output": bool_ty
+                    },
+                    "body": "Opaque"
+                }
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![ident("core"), ident("cmp"), ident("PartialEq")]),
+                "methods": [{"skip_binder": {"name": "eq"}}, {"skip_binder": {"name": "ne"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [option_value.clone(), option_value]}
+                },
+                "methods": []
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("option-u32-eq fixture parses")
+}
+
+fn assert_tagged_option_u32_cmp(graph: &FunctionGraph, leaf: &str) {
+    use crate::model::{CallTarget, OpKind};
+
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => segments.last().map(String::as_str) == Some(leaf),
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } => name == leaf,
+                _ => false,
+            })
+            .count(),
+        0,
+        "no residual `Option::{leaf}` call survives the tagged fold"
+    );
+    assert!(
+        ops().any(
+            |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__discriminant")
+        ),
+        "tagged Option PartialEq reads both discriminants"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne")),
+        "tagged Option PartialEq compares discriminants with BinOp(ne)"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == leaf)),
+        "both-Some compares the u32 payloads with BinOp({leaf})"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::ConstBool(true))),
+        "None/None equal arm is present"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::ConstBool(false))),
+        "None/Some unequal arm is present"
+    );
+}
+
+/// Tagged `Option<u32> != Option<u32>`: discriminant compare plus payload
+/// compare. None/None is equal; None/Some is unequal.
+#[test]
+fn tagged_option_u32_ne_lowers_to_disc_and_payload() {
+    let llbc = tagged_option_u32_eq_llbc("ne");
+    let graph =
+        crate::test_support::lower_function(&llbc, "cmp_option_u32").expect("lower cmp_option_u32");
+    assert_tagged_option_u32_cmp(&graph, "ne");
+}
+
+fn tagged_option_ref_u32_ne_llbc() -> Llbc {
+    let span = serde_json::json!({"data": {"file_id": 0,
+            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(&span, &name, true);
+    let generics = mir_json::no_generics();
+    let impl_seg = serde_json::json!({"Impl": {"Trait": 0}});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let u32_ref = serde_json::json!({"Ref": ["Erased", u32_ty.clone(), "Shared"]});
+    let option_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [u32_ref.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Shared"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let option_value = serde_json::json!({"Value": [0, option_ty.clone()]});
+    let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("core"), ident("option"), ident("Option")]),
+                    "kind": {"Enum": [
+                        {
+                            "name": "None",
+                            "fields": [],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+                        },
+                        {
+                            "name": "Some",
+                            "fields": [{
+                                "name": null,
+                                "is_positional": true,
+                                "ty": u32_ref.clone(),
+                                "attr_info": null
+                            }],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+                        }
+                    ]}
+                }
+            ],
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("fixture"), ident("cmp_option_ref_u32")]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [option_ref.clone(), option_ref.clone()],
+                        "output": bool_ty.clone()
+                    },
+                    "body": {"Unstructured": {"span": span,
+                        "locals": {"arg_count": 2, "locals": [
+                            {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
+                            {"index": 1, "name": "lhs", "span": span, "ty": option_ref.clone()},
+                            {"index": 2, "name": "rhs", "span": span, "ty": option_ref.clone()},
+                            {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
+                        ]},
+                        "body": [
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                "call": {
+                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                                    "args": [
+                                        {"Read": place(1, &option_ref)},
+                                        {"Read": place(2, &option_ref)}
+                                    ]}, "dest": place(3, &bool_ty),
+                                "target": 1, "on_unwind": 2
+                            }}}},
+                            {"statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &bool_ty),
+                                    {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
+                                ]}
+                            }], "terminator": {"span": span, "kind": "Return"}},
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+                        ]
+                    }}
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![
+                        ident("core"), ident("option"), impl_seg, ident("ne")
+                    ]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [option_ref.clone(), option_ref.clone()],
+                        "output": bool_ty
+                    },
+                    "body": "Opaque"
+                }
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![ident("core"), ident("cmp"), ident("PartialEq")]),
+                "methods": [{"skip_binder": {"name": "eq"}}, {"skip_binder": {"name": "ne"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [option_value.clone(), option_value]}
+                },
+                "methods": []
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("option-ref-u32-ne fixture parses")
+}
+
+/// `Option<&u32> != Option<&u32>` stays a call: the Some payload is an
+/// address and Scalar would compare the `u32` words.
+#[test]
+fn tagged_option_ref_u32_ne_stays_a_call() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = tagged_option_ref_u32_ne_llbc();
+    let graph = crate::test_support::lower_function(&llbc, "cmp_option_ref_u32")
+        .expect("lower cmp_option_ref_u32");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert!(
+        ops().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("ne"),
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } => name == "ne",
+            _ => false,
+        }),
+        "`Option<&u32>` inequality stays a residual `Option::ne` call"
+    );
+}
+
+/// The `eq` half of the same tagged `Option<u32>` derive.
+#[test]
+fn tagged_option_u32_eq_lowers_to_disc_and_payload() {
+    let llbc = tagged_option_u32_eq_llbc("eq");
+    let graph =
+        crate::test_support::lower_function(&llbc, "cmp_option_u32").expect("lower cmp_option_u32");
+    assert_tagged_option_u32_cmp(&graph, "eq");
+}
+
+fn u8_array_ty(len: &str) -> serde_json::Value {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", len]}},
+        usize_ty()
+    ]);
+    serde_json::json!({"Array": [u8_ty, array_len, null]})
+}
+
+fn from_bytes_op_summary(graph: &FunctionGraph) -> Vec<String> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .map(|op| match &op.kind {
+            OpKind::ConstUInt(n) => format!("ConstUInt({n})"),
+            OpKind::ConstInt(n) => format!("ConstInt({n})"),
+            OpKind::BinOp { op, result_ty, .. } => format!("BinOp({op},{result_ty:?})"),
+            OpKind::ArrayRead {
+                item_ty,
+                nolength,
+                gckind,
+                ..
+            } => format!("ArrayRead({item_ty:?},{nolength},{gckind:?})"),
+            OpKind::RawLoad {
+                item_ty,
+                itemsize,
+                is_item_signed,
+                ..
+            } => format!("RawLoad({item_ty:?},{itemsize},{is_item_signed})"),
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                result_ty,
+            } => format!(
+                "Call({:?},{},{result_ty:?})",
+                segments.last().map(String::as_str),
+                args.len()
+            ),
+            other => {
+                let dbg = format!("{other:?}");
+                dbg.split(['(', '{'])
+                    .next()
+                    .unwrap_or(&dbg)
+                    .trim()
+                    .to_string()
+            }
+        })
+        .collect()
+}
+
+fn lower_from_bytes(prim: &str, leaf: &str, width: &str, dest: serde_json::Value) -> FunctionGraph {
+    let caller = format!("{prim}_{leaf}");
+    let llbc = std_extern_call_fixture(
+        &caller,
+        &["core", "num", prim, leaf],
+        &[u8_array_ty(width)],
+        dest,
+    );
+    crate::test_support::lower_function(&llbc, &caller)
+        .unwrap_or_else(|err| panic!("lower {caller}: {err}"))
+}
+
+/// `from_ne_bytes` is the little-endian load on this translator's
+/// little-endian layout (`try_lower_from_le_bytes`).
+#[test]
+fn from_ne_bytes_of_u32_matches_from_le_bytes() {
+    assert!(
+        cfg!(target_endian = "little"),
+        "translator layouts are little-endian"
+    );
+    let dest = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let le = lower_from_bytes("u32", "from_le_bytes", "4", dest.clone());
+    let ne = lower_from_bytes("u32", "from_ne_bytes", "4", dest);
+    let le_ops = from_bytes_op_summary(&le);
+    let ne_ops = from_bytes_op_summary(&ne);
+    assert_eq!(le_ops, ne_ops, "u32 from_ne_bytes ops={ne_ops:?}");
+    assert!(
+        le_ops
+            .iter()
+            .any(|op| op.starts_with("ArrayRead") || op.starts_with("RawLoad")),
+        "u32 from_ne_bytes must load bytes, ops={le_ops:?}"
+    );
+    assert!(
+        !le_ops
+            .iter()
+            .any(|op| op.contains("from_le_bytes") || op.contains("from_ne_bytes")),
+        "u32 from_ne_bytes must not stay a residual call, ops={le_ops:?}"
+    );
+}
+
+/// Same native-endian fold for `i64::from_ne_bytes`.
+#[test]
+fn from_ne_bytes_of_i64_matches_from_le_bytes() {
+    assert!(
+        cfg!(target_endian = "little"),
+        "translator layouts are little-endian"
+    );
+    let dest = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let le = lower_from_bytes("i64", "from_le_bytes", "8", dest.clone());
+    let ne = lower_from_bytes("i64", "from_ne_bytes", "8", dest);
+    let le_ops = from_bytes_op_summary(&le);
+    let ne_ops = from_bytes_op_summary(&ne);
+    assert_eq!(le_ops, ne_ops, "i64 from_ne_bytes ops={ne_ops:?}");
+    assert!(
+        le_ops
+            .iter()
+            .any(|op| op.starts_with("ArrayRead") || op.starts_with("RawLoad")),
+        "i64 from_ne_bytes must load bytes, ops={le_ops:?}"
+    );
+    assert!(
+        !le_ops
+            .iter()
+            .any(|op| op.contains("from_le_bytes") || op.contains("from_ne_bytes")),
+        "i64 from_ne_bytes must not stay a residual call, ops={le_ops:?}"
+    );
+}
+
 /// Anchor the fieldless-enum `PartialEq` fold to the real lowered IR of
 /// `w_dict_is_regular_empty` — `strategy_kind() == StrategyKind::Empty`
 /// over the fieldless `StrategyKind`. Both operands come back in the int

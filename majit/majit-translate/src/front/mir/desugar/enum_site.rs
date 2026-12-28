@@ -57,6 +57,26 @@ fn partial_eq_eq_ne_leaf(
     from_path.or(from_method)
 }
 
+/// `PartialEq::{eq,ne}` on `Vec` / `[T]` (`rlist.py` `rtype_eq` →
+/// `ll_listeq`). Harvest spelling is `alloc::vec::partial_eq::<Impl>::{eq,ne}`
+/// (`fmt_path_ends_with_owner_method` requires `<impl {Trait}>` and leaves
+/// Charon's `<Impl>` in the path).
+fn list_eq_ne_leaf(
+    segments: &[String],
+    method_hint: Option<&(String, String, Option<String>)>,
+) -> Option<&'static str> {
+    if let Some(leaf) = partial_eq_eq_ne_leaf(segments, method_hint, &["vec", "Vec"], "Vec") {
+        return Some(leaf);
+    }
+    if call_path_ends_with(segments, &["vec", "partial_eq", "<Impl>", "eq"]) {
+        Some("eq")
+    } else if call_path_ends_with(segments, &["vec", "partial_eq", "<Impl>", "ne"]) {
+        Some("ne")
+    } else {
+        None
+    }
+}
+
 fn diamond_arm_sources(carried: &[Variable], extras: &[Variable]) -> Vec<Variable> {
     let mut sources = carried.to_vec();
     for extra in extras {
@@ -3382,6 +3402,280 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
+    /// Pair/window carry in this frame (`pair_slice_kind`,
+    /// `tyref_is_u8_window`, `place_holds_pair`). A list-view local is
+    /// one list word even when its place type is a slice.
+    fn list_eq_ne_is_pair_or_window(&self, ty: Option<&TyRef>, op: Option<&Operand>) -> bool {
+        if let Some(op) = op {
+            if self.operand_is_list_view(op) {
+                return false;
+            }
+            match op {
+                Operand::Copy(place) | Operand::Move(place) if self.place_holds_pair(place) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        ty.is_some_and(|ty| self.pair_slice_kind(ty).is_some() || tyref_is_u8_window(ty, self.llbc))
+    }
+
+    /// After peeling one shared reference: a `Vec` header, or a slice
+    /// this lowering already carries as one list word (`rlist.py`
+    /// `ll_listeq`).
+    fn list_eq_ne_operand(&self, ty: Option<&TyRef>, op: Option<&Operand>) -> bool {
+        if op.is_some_and(|op| self.operand_is_list_view(op)) {
+            return true;
+        }
+        let Some(ty) = ty else {
+            return false;
+        };
+        if tyref_is_vec_value(ty, self.llbc) || tyref_is_u8_list(ty, self.llbc) {
+            return true;
+        }
+        let peeled = self.tyref_peel_ref_to_pointee(ty);
+        let ty = peeled.as_ref().unwrap_or(ty);
+        tyref_is_vec_value(ty, self.llbc) || tyref_is_u8_list(ty, self.llbc)
+    }
+
+    /// Item `TyRef` of a `Vec<T>` / `[T]` operand, or `None` when the
+    /// type is not a list that carries an item.
+    fn list_eq_ne_item_tyref(&self, ty: Option<&TyRef>) -> Option<TyRef> {
+        let ty = ty?;
+        let peeled = self.tyref_peel_ref_to_pointee(ty);
+        [peeled.as_ref(), Some(ty)]
+            .into_iter()
+            .flatten()
+            .find_map(|ty| self.list_eq_ne_item_tyref_of(ty))
+    }
+
+    fn list_eq_ne_item_tyref_of(&self, ty: &TyRef) -> Option<TyRef> {
+        if let Some(item) = tyref_rust_vec_item_ty(ty, self.llbc) {
+            // `tyref_rust_vec_item_ty` strips hash-cons wrappers. The raw
+            // `generics.types[0]` node still has a `Ref` for `Vec<&T>`.
+            if let Some(raw) = tyref_rust_vec_adt_node(ty, self.llbc).and_then(|node| {
+                node.get("Adt")?
+                    .get("generics")?
+                    .get("types")?
+                    .as_array()?
+                    .first()
+            }) {
+                return Some(crate::front::result_exc::tyref_from_json_ref(raw));
+            }
+            return Some(item);
+        }
+        if let Some(elem) = tyref_slice_elem(ty, self.llbc) {
+            return Some(crate::front::result_exc::tyref_from_json_ref(elem));
+        }
+        if let Some(elem) = tyref_bare_slice_item(ty, self.llbc) {
+            return Some(crate::front::result_exc::tyref_from_json_ref(elem));
+        }
+        None
+    }
+
+    fn list_eq_ne_item_is_ref(&self, item: &TyRef) -> bool {
+        tyref_node(item, self.llbc)
+            .and_then(|n| strip_ty_indirections(n, self.llbc))
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| obj.contains_key("Ref"))
+    }
+
+    fn list_eq_ne_item_is_string(&self, item: &TyRef) -> bool {
+        self.tyref_compares_as_string(item)
+            || tyref_strips_to_str(item, self.llbc)
+            || tyref_is_string_family(item, self.llbc)
+    }
+
+    /// Whether a `Vec<T>` / `[T]` item compares as the list's word
+    /// equality (`rlist.py` `rtype_eq` → `ll_listeq` with `get_eqfunc`
+    /// = `item_repr.get_ll_eq_function()`).
+    ///
+    /// `InstanceRepr.get_ll_eq_function` (`rclass.py`) is identity, so a
+    /// `Vec` of structs, tagged Options, or tuples would compare by
+    /// address. Rust `PartialEq` compares those by value. Only items
+    /// whose `PartialEq` is the word compare may lower to the list
+    /// `BinOp`: a string, a scalar, a fieldless enum, or a raw pointer
+    /// (`*const` / `*mut`, including the object-pointer alias).
+    ///
+    /// A `Ref` item that is not a string is declined: Rust compares the
+    /// pointees, the list compares words. `scalar_cmp_bank` peels a
+    /// `Ref` to a scalar; that rule still declines it.
+    fn list_eq_ne_item_is_repr_eq(&self, ty: Option<&TyRef>) -> bool {
+        let Some(item) = self.list_eq_ne_item_tyref(ty) else {
+            return false;
+        };
+        if self.list_eq_ne_item_is_ref(&item) {
+            return self.list_eq_ne_item_is_string(&item);
+        }
+        if self.list_eq_ne_item_is_string(&item) {
+            return true;
+        }
+        if self.scalar_cmp_bank(&item).is_some() {
+            return true;
+        }
+        if self.tyref_is_fieldless_enum(&item) {
+            return true;
+        }
+        tyref_is_raw_pointer(&item, self.llbc) || output_type_is_objectptr(&item, self.llbc)
+    }
+
+    /// `<Vec<_> as PartialEq>::eq` / `ne` and the `Vec`/`[T]` twins.
+    /// Annotator `binaryop.py` `pairtype(SomeList, SomeList).eq`;
+    /// rtyper `rlist.py` `rtype_eq` → `ll_listeq`. Same `BinOp` emit as
+    /// the NonNull arm. A pair/window operand stays a call: that would
+    /// compare a data pointer with a list.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+    )]
+    pub(in crate::front::mir) fn try_lower_list_eq_ne(
+        &mut self,
+        mir_bb: usize,
+        segments: &[String],
+        method_hint: Option<&(String, String, Option<String>)>,
+        args: &[Variable],
+        first_arg_ty: Option<&TyRef>,
+        second_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        target: usize,
+        arg_operands: &[Operand],
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 {
+            return Ok(false);
+        }
+        let Some(leaf) = list_eq_ne_leaf(segments, method_hint) else {
+            return Ok(false);
+        };
+        let lhs_op = arg_operands.first();
+        let rhs_op = arg_operands.get(1);
+        if self.list_eq_ne_is_pair_or_window(first_arg_ty, lhs_op)
+            || self.list_eq_ne_is_pair_or_window(second_arg_ty, rhs_op)
+        {
+            return Ok(false);
+        }
+        if !self.list_eq_ne_operand(first_arg_ty, lhs_op)
+            || !self.list_eq_ne_operand(second_arg_ty, rhs_op)
+        {
+            return Ok(false);
+        }
+        let first_ok = self.list_eq_ne_item_is_repr_eq(first_arg_ty);
+        let second_ok = self.list_eq_ne_item_is_repr_eq(second_arg_ty);
+        let first_item = self.list_eq_ne_item_tyref(first_arg_ty).is_some();
+        let second_item = self.list_eq_ne_item_tyref(second_arg_ty).is_some();
+        if first_item && second_item {
+            if !first_ok || !second_ok {
+                return Ok(false);
+            }
+        } else if !first_ok && !second_ok {
+            return Ok(false);
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::BinOp {
+                op: leaf.to_string(),
+                lhs: args[0].clone(),
+                rhs: args[1].clone(),
+                result_ty: ValueType::Int,
+            },
+        });
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// Tagged `<Option<T> as PartialEq>::eq` / `ne` (not a pointer niche).
+    /// Twin of [`Self::try_lower_result_eq_ne`]: `resolve_option_dest_owners`,
+    /// `classify_option_payload_eq`, `emit_tagged_eq`. A niche Option
+    /// (`tyref_is_niche_option_ptr`) stays a call.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+    )]
+    pub(in crate::front::mir) fn try_lower_option_tagged_eq_ne(
+        &mut self,
+        mir_bb: usize,
+        segments: &[String],
+        method_hint: Option<&(String, String, Option<String>)>,
+        args: &[Variable],
+        first_arg_ty: Option<&TyRef>,
+        second_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 {
+            return Ok(false);
+        }
+        let Some(leaf) =
+            partial_eq_eq_ne_leaf(segments, method_hint, &["option", "Option"], "Option")
+        else {
+            return Ok(false);
+        };
+        let Some(lhs_ty) = first_arg_ty.and_then(|ty| self.peel_to_option_or_result(ty)) else {
+            return Ok(false);
+        };
+        if !crate::front::result_exc::tyref_is_option(&lhs_ty, self.llbc) {
+            return Ok(false);
+        }
+        if self.tyref_is_niche_option_ptr(&lhs_ty) {
+            return Ok(false);
+        }
+        if let Some(rhs) = second_arg_ty {
+            let Some(rhs_ty) = self.peel_to_option_or_result(rhs) else {
+                return Ok(false);
+            };
+            if !crate::front::result_exc::tyref_is_option(&rhs_ty, self.llbc)
+                || self.tyref_is_niche_option_ptr(&rhs_ty)
+            {
+                return Ok(false);
+            }
+        }
+        let mut stack = Vec::new();
+        let Some(plan) = self.classify_option_payload_eq(&lhs_ty, &mut stack) else {
+            return Ok(false);
+        };
+
+        let bb_id = self.emit_bb(mir_bb);
+        let placeholder = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.local_var[dest_local] = Some(LocalValue::One(placeholder.clone()));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        let mut carried: Vec<Variable> = Vec::new();
+        for v in &link_args {
+            if *v != placeholder && !carried.contains(v) {
+                carried.push(v.clone());
+            }
+        }
+        let (join_val, join, join_thread) = self.emit_payload_eq_plan(
+            bb_id,
+            &carried,
+            leaf,
+            args[0].clone(),
+            args[1].clone(),
+            &plan,
+        );
+        let mut remap: std::collections::HashMap<u64, Variable> = std::collections::HashMap::new();
+        for (src, dst) in carried.iter().zip(join_thread.iter()) {
+            remap.insert(src.id(), dst.clone());
+        }
+        remap.insert(placeholder.id(), join_val);
+        for value in self.local_var.iter_mut().flatten() {
+            value.remap_words(&remap);
+        }
+        self.remap_forwarded_provenance(&remap);
+        self.emit_block.set(mir_bb, join);
+        let join_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(join, target_bb, join_args);
+        Ok(true)
+    }
+
     /// Operand of `<Result<T, E> as PartialEq>::eq` / `ne`: `&Result<T, E>`
     /// peeled to `core::result::Result`. Keyed on the ADT path, never on
     /// a caller symbol.
@@ -3485,6 +3779,14 @@ impl<'a> Lowering<'a> {
         let payload = crate::front::result_exc::tyref_option_payload(ty, self.llbc)?;
         let has = self.result_variant_carries_payload(ty, 1);
         let arm1 = Box::new(self.classify_payload_eq(&payload, has, stack)?);
+        // Residual `Some(&T)` payload is an address; Scalar would compare the `T` words.
+        if matches!(arm1.as_ref(), PayloadEqPlan::Scalar)
+            && tyref_node(&payload, self.llbc)
+                .and_then(|n| type_node_peel_aliases_subst(n, self.llbc))
+                .is_some_and(|n| n.get("Ref").is_some())
+        {
+            return None;
+        }
         Some(PayloadEqPlan::Tagged {
             owner: option_owner.clone(),
             arm0_owner: option_owner,

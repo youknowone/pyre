@@ -9516,6 +9516,31 @@ impl<'a> Lowering<'a> {
                 )? {
                     return Ok(());
                 }
+                if self.try_lower_option_tagged_eq_ne(
+                    mir_bb,
+                    &segments,
+                    method_hint.as_ref(),
+                    &args,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                if self.try_lower_list_eq_ne(
+                    mir_bb,
+                    &segments,
+                    method_hint.as_ref(),
+                    &args,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    target,
+                    &arg_operands,
+                )? {
+                    return Ok(());
+                }
                 // FunctionPath `result::Result::eq` / `ne`. Same
                 // `partial_eq_eq_ne_leaf` matcher as the niche Option
                 // fold; Result is a tagged sum, so the body is the
@@ -9964,6 +9989,31 @@ impl<'a> Lowering<'a> {
                                 second_arg_ty.as_ref(),
                                 dest_local,
                                 target,
+                            )? {
+                                return Ok(());
+                            }
+                            if self.try_lower_option_tagged_eq_ne(
+                                mir_bb,
+                                &segments,
+                                method_hint.as_ref(),
+                                &args,
+                                first_arg_ty.as_ref(),
+                                second_arg_ty.as_ref(),
+                                dest_local,
+                                target,
+                            )? {
+                                return Ok(());
+                            }
+                            if self.try_lower_list_eq_ne(
+                                mir_bb,
+                                &segments,
+                                method_hint.as_ref(),
+                                &args,
+                                first_arg_ty.as_ref(),
+                                second_arg_ty.as_ref(),
+                                dest_local,
+                                target,
+                                &arg_operands,
                             )? {
                                 return Ok(());
                             }
