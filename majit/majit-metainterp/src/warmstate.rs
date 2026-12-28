@@ -1288,7 +1288,23 @@ unsafe fn walk_confirm_value_refs(data: *const (), visitor: &mut dyn FnMut(&mut 
 pub(crate) struct ConfirmRefRoots<'a> {
     _area: Option<majit_gc::shadow_stack::MutatorExtraAreaGuard>,
     _walk: Option<Box<ConfirmValueSlice>>,
+    ptr: *mut Value,
+    len: usize,
     _values: std::marker::PhantomData<&'a mut [Value]>,
+}
+
+impl ConfirmRefRoots<'_> {
+    /// Read the slot the collector rewrites.
+    pub(crate) fn value(&self, index: usize) -> Value {
+        assert!(
+            index < self.len,
+            "ConfirmRefRoots::value index {index} >= len {}",
+            self.len
+        );
+        // SAFETY: `ptr`/`len` came from the exclusive `&mut [Value]` this
+        // guard holds; `index` is in range.
+        unsafe { *self.ptr.add(index) }
+    }
 }
 
 /// Root `values` for the duration of the returned guard (`push_roots` /
@@ -1299,17 +1315,18 @@ pub(crate) fn root_ref_values<'a>(
     values: &'a mut [Value],
     area: &'static str,
 ) -> ConfirmRefRoots<'a> {
+    let ptr = values.as_mut_ptr();
+    let len = values.len();
     if values.is_empty() || !majit_gc::shadow_stack::mutator_is_registered() {
         return ConfirmRefRoots {
             _area: None,
             _walk: None,
+            ptr,
+            len,
             _values: std::marker::PhantomData,
         };
     }
-    let walk = Box::new(ConfirmValueSlice {
-        ptr: values.as_mut_ptr(),
-        len: values.len(),
-    });
+    let walk = Box::new(ConfirmValueSlice { ptr, len });
     let guard = unsafe {
         majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
             walk_confirm_value_refs,
@@ -1320,6 +1337,8 @@ pub(crate) fn root_ref_values<'a>(
     ConfirmRefRoots {
         _area: Some(guard),
         _walk: Some(walk),
+        ptr,
+        len,
         _values: std::marker::PhantomData,
     }
 }
@@ -9581,6 +9600,8 @@ mod tests {
                 *root = GcRef(0x22A0);
             }
         });
+        assert_eq!(live_roots.value(1), Value::Ref(GcRef(0x1190)));
+        assert_eq!(live_roots.value(0), Value::Int(1));
         drop(live_roots);
         assert_eq!(values[0], Value::Int(1));
         assert_eq!(values[1], Value::Ref(GcRef(0x1190)));

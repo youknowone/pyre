@@ -7534,14 +7534,14 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py:2789 warmrunnerstate.trace_limit snapshot.
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
-        // history.py/268/314 — Const{Int,Float,Ptr}.value
-        // is inline on the Box; snapshot each value as an
-        // inline-const OpRef (ConstPtr gcrefs GC-forwarded in place).
-        drop(live_roots);
-        ctx.initial_inputarg_consts = live_values
-            .iter()
-            .map(OpRef::const_inline_from_value)
+        // history.py Const{Int,Float,Ptr}.value is inline on the Box;
+        // snapshot each value as an inline-const OpRef. `const_inline_from_value`
+        // interns a Ref, which can collect, so later elements are re-read from
+        // the rooted slice (ConstPtr gcrefs GC-forwarded in place).
+        ctx.initial_inputarg_consts = (0..num_inputs)
+            .map(|i| OpRef::const_inline_from_value(&live_roots.value(i)))
             .collect();
+        drop(live_roots);
         ctx.stamp_live_inputargs(live_values);
         if let Some(ref descriptor) = driver_descriptor {
             ctx.set_driver_descriptor(descriptor.clone());
@@ -8312,14 +8312,14 @@ impl<M: Clone> MetaInterp<M> {
         // a warmstate borrow at every check site.
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
-        // history.py/268/314 — Const{Int,Float,Ptr}.value is inline
-        // on the Box; snapshot each value as an inline-const OpRef
-        // (ConstPtr gcrefs GC-forwarded in place).
-        drop(live_roots);
-        ctx.initial_inputarg_consts = live_values
-            .iter()
-            .map(OpRef::const_inline_from_value)
+        // history.py Const{Int,Float,Ptr}.value is inline on the Box;
+        // snapshot each value as an inline-const OpRef. `const_inline_from_value`
+        // interns a Ref, which can collect, so later elements are re-read from
+        // the rooted slice (ConstPtr gcrefs GC-forwarded in place).
+        ctx.initial_inputarg_consts = (0..num_inputs)
+            .map(|i| OpRef::const_inline_from_value(&live_roots.value(i)))
             .collect();
+        drop(live_roots);
         ctx.stamp_live_inputargs(live_values);
         if let Some(ref descriptor) = driver_descriptor {
             ctx.set_driver_descriptor(descriptor.clone());
