@@ -12987,15 +12987,17 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 1
+            && (args.len() == 1 || args.len() == 2)
             && crate::front::slice_ascii::is_slice_is_ascii_segments(segments)
         {
-            let string_byte_view =
-                self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref());
+            let window = args.len() == 2;
+            let string_byte_view = !window
+                && self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref());
             self.slice_is_ascii_sites
                 .push(crate::front::slice_ascii::SliceIsAsciiSite {
                     result_var: result_var.clone(),
                     string_byte_view,
+                    window,
                 });
         }
         // `<[T]>::get(slice, start..)` returns an Option subslice.  Preserve
