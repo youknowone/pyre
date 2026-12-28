@@ -50,5 +50,6 @@ for _ in range(3):
     for cls, args in ((Plain, ()), (Bytes, ('ab',)), (Text, ('ab',)), (Buffer, ('ab',))):
         kept, last = build(cls, args, 3000)
         assert all(type(k) is cls for k in kept) and type(last) is cls
+        assert len({id(k) for k in kept + [last]}) == len(kept) + 1
     assert build_direct(3000) == 21000
 print("OK")
