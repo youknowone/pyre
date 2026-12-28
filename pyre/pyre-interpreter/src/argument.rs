@@ -1446,7 +1446,7 @@ impl Arguments {
     /// ```
     #[inline]
     pub fn firstarg(&self) -> Option<PyObjectRef> {
-        match self.arguments_w.first() {
+        match self.args_slice().first() {
             Some(&w) if !w.is_null() => Some(w),
             _ => None,
         }

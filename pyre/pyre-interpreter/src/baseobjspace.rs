@@ -18355,15 +18355,15 @@ pub fn call_args_and_c_profile_args(
     _flat_args: &[PyObjectRef],
 ) -> PyObjectRef {
     // Reaching here means a profile function is installed, so the tracer hooks
-    // below run Python — and the callee runs in between.  `callable` and the
-    // `Arguments` vectors are native storage no root walker updates.  Root
-    // them, dispatch from the roots, and refresh the `Arguments` vectors
-    // before the return hook reads them again.
+    // below run Python — and the callee runs in between.  The `Arguments`
+    // arrays' items are published at entry, because the hooks can collect.
+    // Dispatch from the roots, and refresh the `Arguments` vectors before
+    // the return hook reads them again.
     let roots = pyre_object::gc_roots::push_roots();
     let callable_slot = pyre_object::gc_roots::publish_roots(&[callable]);
-    let positional_base = pyre_object::gc_roots::publish_roots(&arguments.arguments_w);
-    let names: &[PyObjectRef] = arguments.keyword_names_w.as_deref().unwrap_or(&[]);
-    let keywords: &[PyObjectRef] = arguments.keywords_w.as_deref().unwrap_or(&[]);
+    let positional_base = pyre_object::gc_roots::publish_roots(arguments.args_slice());
+    let names: &[PyObjectRef] = arguments.keyword_names_slice();
+    let keywords: &[PyObjectRef] = arguments.keywords_slice();
     let npos = arguments.arguments_w.len();
     let nnames = names.len();
     let nkw = keywords.len();

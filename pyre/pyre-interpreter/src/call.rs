@@ -4218,9 +4218,19 @@ pub fn call_with_kwargs(
 /// `space.call_args(w_func, args)` — keywords stay on `Arguments`
 /// (`keyword_names_w` / `keywords_w`).
 pub fn call_args(callable: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
-    let pos = args.arguments_w.as_slice();
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::publish_roots(&[
+        callable,
+        args.arguments_w_gc as PyObjectRef,
+        args.keyword_names_w_gc as PyObjectRef,
+        args.keywords_w_gc as PyObjectRef,
+    ]);
+    pyre_object::gc_roots::normalize_roots(base, 4);
+    let callable = pyre_object::gc_roots::shadow_stack_get(base);
+    // The roots keep the arrays alive while the callee uses the slices.
+    let pos = args.args_slice();
+    let names = args.keyword_names_slice();
+    let values = args.keywords_slice();
     if names.is_empty() {
         return call_function_impl_result(callable, pos);
     }
