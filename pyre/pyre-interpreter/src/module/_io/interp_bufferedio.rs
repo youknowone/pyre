@@ -78,6 +78,56 @@ pub(super) fn raw_readinto_size(
     Ok(size as usize)
 }
 
+/// The raw half of `BufferedMixin._write`: call `raw.write(data)` until it is
+/// not interrupted, and check the count it answers. The caller adds the count
+/// to its own `abs_pos`.
+///
+/// `current_raw` reads the object's `w_raw` again for every attempt, as `_write`
+/// does: a raw `write` can re-initialise the object before it is interrupted.
+///
+/// [3.15-spec] A result that is no index, or one past a machine word, is
+/// `_bufferedwriter_raw_write`'s OSError with length -1; `_write` lets the
+/// TypeError through and words the overflow differently.
+pub(super) fn raw_write(
+    current_raw: impl Fn() -> PyObjectRef,
+    data: &[u8],
+) -> Result<usize, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let w_data = unsafe { crate::builtins::newbytes_collecting(data)? };
+    let data_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_data);
+    let w_written = loop {
+        let w_raw = current_raw();
+        let w_raw = if w_raw.is_null() {
+            pyre_object::w_none()
+        } else {
+            w_raw
+        };
+        match super::call_method_result(w_raw, "write", &[roots.get(data_slot)]) {
+            Ok(w_written) => break w_written,
+            Err(mut error) => {
+                if !super::trap_eintr(&mut error) {
+                    return Err(error);
+                }
+            }
+        }
+    };
+    if unsafe { pyre_object::is_none(w_written) } {
+        return Err(super::buffered_writer::make_write_blocking_error(0));
+    }
+    let written = crate::builtins::space_index_w(w_written)
+        .ok()
+        .and_then(|written| isize::try_from(written).ok())
+        .unwrap_or(-1);
+    let length = data.len();
+    if written < 0 || written as usize > length {
+        return Err(crate::PyError::os_error(format!(
+            "raw write() returned invalid length {written} (should have been between 0 and {length})"
+        )));
+    }
+    Ok(written as usize)
+}
+
 // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
 // BufferedReader heap spec.
 #[crate::pyre_class("_io.BufferedReader", cpython_heaptype, user_layout, weakrefable)]
