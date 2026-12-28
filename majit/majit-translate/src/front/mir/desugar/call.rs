@@ -5431,6 +5431,20 @@ impl<'a> Lowering<'a> {
                         ),
                     };
                     let res = self.graph.alloc_value_var_with_type(concrete);
+                    let call_args = if method == "new" && args.is_empty() {
+                        let size = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(size.clone()),
+                            kind: OpKind::ConstInt(
+                                crate::runtime_names::shims::STRINGBUILDER_INIT_SIZE,
+                            ),
+                        });
+                        crate::model::call_args(vec![size])
+                    } else {
+                        crate::model::call_args(args.clone())
+                    };
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::Call {
@@ -5442,7 +5456,7 @@ impl<'a> Lowering<'a> {
                                 specialization: crate::parse::GraphSpecialization::Regular,
                                 is_closure_body: false,
                             },
-                            args: crate::model::call_args(args.clone()),
+                            args: call_args,
                             result_ty,
                         },
                     });
@@ -5469,18 +5483,30 @@ impl<'a> Lowering<'a> {
                 // [`enable_builder_mode`] selected this canonical form; the
                 // accumulator test reads the per-body table.
                 //
-                // The ctor operands ride the marker verbatim: `new()` carries
-                // none and `with_capacity(n)` carries the size `n`
-                // ([`str_builder_ctor_leaf`]), so the
-                // marker's arg count mirrors `len(hop.args_v)` in
-                // `AbstractStringBuilderRepr.rtyper_new` (rtyper/rbuilder.py) —
-                // no arg selects `ll_new(INIT_SIZE)`, the size arg threads
-                // `ll_new(n)`.
+                // The marker always carries a size: `new()` emits
+                // `ConstInt(STRINGBUILDER_INIT_SIZE)` (`rstring.py`
+                // `INIT_SIZE`) and `with_capacity(n)` carries `n`
+                // ([`str_builder_ctor_leaf`]). `AbstractStringBuilderRepr.rtyper_new`
+                // (`rbuilder.py`) always calls `ll_new` with one argument.
                 let builder_ctor_leaf = str_builder_ctor_leaf(self.llbc, &reg);
                 if self.builder_mode && self.accumulator_is_builder_mode(dest_local) {
                     let res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    let ctor_args = if builder_ctor_leaf == Some("with_capacity") {
+                        crate::model::call_args(args.clone())
+                    } else {
+                        let size = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(size.clone()),
+                            kind: OpKind::ConstInt(
+                                crate::runtime_names::shims::STRINGBUILDER_INIT_SIZE,
+                            ),
+                        });
+                        crate::model::call_args(vec![size])
+                    };
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::Call {
@@ -5494,11 +5520,7 @@ impl<'a> Lowering<'a> {
                                 specialization: crate::parse::GraphSpecialization::Regular,
                                 is_closure_body: false,
                             },
-                            args: if builder_ctor_leaf == Some("with_capacity") {
-                                crate::model::call_args(args.clone())
-                            } else {
-                                Vec::new()
-                            },
+                            args: ctor_args,
                             // `AbstractStringBuilderRepr.rtyper_new`.
                             result_ty: ValueType::StringBuilder,
                         },

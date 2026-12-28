@@ -3198,9 +3198,11 @@ unsafe fn jit_getitem_tuple(
     }
 }
 
-/// `rbuilder.py` `StringBuilder` default `init_size=100`, STR item size 1.
-fn jit_stringbuilder_new() -> i64 {
-    pyre_object::rbuilder::rbuilder_runtime::ll_new(100, 1)
+/// Residual of the `__majit_stringbuilder_new` marker, `rbuilder.py`
+/// `ll_new(init_size)`, STR item size 1; the caller passes `INIT_SIZE`
+/// when the source gives no size.
+fn jit_stringbuilder_new(init_size: i64) -> i64 {
+    pyre_object::rbuilder::rbuilder_runtime::ll_new(init_size, 1)
 }
 
 /// Residual of the front `__majit_stringbuilder_append` marker
@@ -3305,7 +3307,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::baseobjspace::object_base_setslice",
         jit_object_base_setslice,
     );
-    p0!(
+    p1!(
         &mut entries,
         "__majit_stringbuilder_new",
         jit_stringbuilder_new,
