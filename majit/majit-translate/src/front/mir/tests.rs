@@ -22226,7 +22226,11 @@ fn primitive_self_trait_associated_function_names_impl_identity() {
         vec!["Sentinel".to_string(), "sentinel".to_string()],
         "impl identity must not collapse to the trait-declaration residual"
     );
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert!(
         harvested.iter().any(|(segments, _, result_ty, _)| {
             segments == &expected && *result_ty == crate::model::ValueType::Unsigned

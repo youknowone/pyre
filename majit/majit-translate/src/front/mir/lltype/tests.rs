@@ -3380,7 +3380,11 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
         "foreign-opaque residual of layout-present RefCell keeps the cell class"
     );
 
-    let harvested = super::collect_foreign_opaque_method_externals(&opaque_llbc, Some(&fields));
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &opaque_llbc,
+        crate::ErrorCarrierSpec::default(),
+        Some(&fields),
+    );
     let row = harvested
         .iter()
         .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("new"));
@@ -17479,7 +17483,11 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     // class root so the residual intern's a ClassDef, not a
     // classdef-less `SomeInstance`.
     let llbc = gc_alloc_outcome_from_hook_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments == &["GcAllocOutcome".to_string(), "from_hook".to_string()]
     });
@@ -17544,7 +17552,11 @@ fn string_new_opaque_fixture() -> Llbc {
 #[test]
 fn foreign_opaque_string_new_keeps_str_family_root() {
     let llbc = string_new_opaque_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("new")
             && segments.iter().any(|s| s == "String" || s == "string")
@@ -17608,7 +17620,11 @@ fn opaque_associated_constructor_fixture() -> Llbc {
 #[test]
 fn foreign_opaque_associated_constructor_is_harvested() {
     let llbc = opaque_associated_constructor_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("new") && segments.iter().any(|s| s == "Mutex")
     });
@@ -17676,7 +17692,11 @@ fn unstructured_identity_i64_body() -> serde_json::Value {
 fn foreign_opaque_free_function_is_harvested() {
     let llbc =
         foreign_free_function_fixture(&["othercrate", "m", "f"], None, opaque_free_fn_body());
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert_eq!(
         harvested.len(),
         1,
@@ -17703,7 +17723,11 @@ fn foreign_opaque_generic_free_function_is_not_harvested() {
         Some(generics),
         opaque_free_fn_body(),
     );
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert!(
         harvested.is_empty(),
         "a generic template has no single symbol: {harvested:?}"
@@ -17713,7 +17737,11 @@ fn foreign_opaque_generic_free_function_is_not_harvested() {
 #[test]
 fn sysroot_opaque_free_function_is_not_harvested() {
     let llbc = foreign_free_function_fixture(&["core", "m", "f"], None, opaque_free_fn_body());
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert!(
         harvested.is_empty(),
         "core rows are FOREIGN_STDLIB_EXTERNALS: {harvested:?}"
@@ -17727,10 +17755,226 @@ fn bodyful_foreign_free_function_is_not_harvested() {
         None,
         unstructured_identity_i64_body(),
     );
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert!(
         harvested.is_empty(),
         "a function with a body is not an Opaque import: {harvested:?}"
+    );
+}
+
+fn harvest_foreign(
+    llbc: &Llbc,
+) -> Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
+    super::collect_foreign_opaque_method_externals(llbc, crate::ErrorCarrierSpec::default(), None)
+}
+
+fn u32_scalar() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}})
+}
+
+fn shared_str_ref() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Static", {"Adt": {"builtin": "Str", "generics": empty_generics()}}, "Shared"]
+    })
+}
+
+fn generic_t_slice_ref() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    })
+}
+
+fn foreign_opaque_free_fn(
+    path: &[&str],
+    inputs: serde_json::Value,
+    output: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+) -> Llbc {
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(path),
+        "signature": mir_json::signature(inputs, &output),
+        "body": opaque_free_fn_body(),
+    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": type_decls, "fun_decls": [fun]}),
+    );
+    Llbc::from_slice(file.to_string().as_bytes())
+        .expect("foreign opaque free function fixture Llbc parses")
+}
+
+/// `callparse.py` `getrinputs`: `&[u8]` is pointer then length.
+#[test]
+fn foreign_opaque_u8_window_and_u32_is_three_argnames() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "f"],
+        serde_json::json!([window_shared_slice(), u32_scalar()]),
+        i64_scalar(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let names = &harvested[0].1.argnames;
+    assert_eq!(
+        names,
+        &[
+            "arg0".to_string(),
+            "arg0_len".to_string(),
+            "arg1".to_string()
+        ],
+        "window then scalar: {names:?}"
+    );
+}
+
+/// Unsubstituted `&[T]` stays one word (`pair_or_window_fun_inputs`).
+#[test]
+fn foreign_opaque_generic_slice_is_one_argname() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "f"],
+        serde_json::json!([generic_t_slice_ref()]),
+        i64_scalar(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let names = &harvested[0].1.argnames;
+    assert_eq!(names.len(), 1, "generic slice is one word: {names:?}");
+}
+
+/// `&str` is one STR word (`tyref_pair_slice_item_kind` answers None).
+#[test]
+fn foreign_opaque_str_view_arg_keeps_call_site_arity() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "f"],
+        serde_json::json!([shared_str_ref()]),
+        i64_scalar(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let names = &harvested[0].1.argnames;
+    assert_eq!(names.len(), 1, "&str is one STR word: {names:?}");
+}
+
+/// Inherent method `(&self, &[u8])` on an opaque owner: self plus window.
+#[test]
+fn foreign_opaque_method_self_and_u8_window_is_three_argnames() {
+    let item_meta =
+        |name: Vec<serde_json::Value>, is_local: bool| mir_json::item_meta(span(), &name, is_local);
+    let generics = empty_generics();
+    let owner_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics.clone()}
+    });
+    let impl_seg = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, owner_ty.clone()]},
+        "kind": "InherentImplBlock"
+    }}});
+    let owner_decl = opaque_type_decl(0, &["othercrate", "lzma", "Compressor"]);
+    let method = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(
+            vec![
+                ident("othercrate"),
+                ident("lzma"),
+                impl_seg,
+                ident("compress"),
+            ],
+            false,
+        ),
+        "signature": mir_json::signature(
+            serde_json::json!([
+                {"Ref": ["Erased", owner_ty, "Shared"]},
+                window_shared_slice(),
+            ]),
+            i64_scalar(),
+        ),
+        "body": "Opaque",
+    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [owner_decl], "fun_decls": [method]}),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("opaque method window fixture Llbc parses");
+    let harvested = harvest_foreign(&llbc);
+    let row = harvested
+        .iter()
+        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("compress"));
+    assert!(row.is_some(), "compress must be harvested: {harvested:?}");
+    let names = &row.unwrap().1.argnames;
+    assert_eq!(
+        names.len(),
+        3,
+        "self plus window pointer and length: {names:?}"
+    );
+}
+
+/// `&'static str` result is one STR word (`rstr.py`).
+#[test]
+fn foreign_opaque_static_str_result_is_harvested() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        shared_str_ref(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+}
+
+/// `Wtf8Buf` result is rstr `STR` (`is_rstr_str_layout_declaration`).
+#[test]
+fn foreign_opaque_wtf8buf_result_is_harvested() {
+    let wtf8buf = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(&["rustpython_wtf8", "Wtf8Buf"]),
+        "kind": "Opaque",
+    });
+    let wtf8buf_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": empty_generics()}
+    });
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "json", "encode_string"],
+        serde_json::json!([]),
+        wtf8buf_ty,
+        vec![wtf8buf],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+}
+
+/// `&T` of a struct is not a string residual.
+#[test]
+fn foreign_opaque_ref_to_struct_result_is_declined() {
+    let owner = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(&["othercrate", "Owner"]),
+        "kind": {"Struct": [{
+            "name": "n",
+            "ty": {"Scalar": {"Integer": {"Unsigned": "U64"}}},
+            "attr_info": null
+        }]},
+    });
+    let owner_ref = serde_json::json!({
+        "Ref": ["Erased", {"Adt": {"id": 0, "generics": empty_generics()}}, "Shared"]
+    });
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "as_ref"],
+        serde_json::json!([]),
+        owner_ref,
+        vec![owner],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "&T of a struct stays declined: {harvested:?}"
     );
 }
 
@@ -17836,7 +18080,11 @@ fn hashmap_get_mut_option_mut_i64_fixture() -> Llbc {
 #[test]
 fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
     let llbc = hashmap_get_option_ref_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("get")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
@@ -17858,7 +18106,11 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
 #[test]
 fn foreign_opaque_hashmap_get_mut_scalar_is_not_harvested() {
     let llbc = hashmap_get_mut_option_mut_i64_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     // `Option<&mut i64>` is no GC pointer, so the method has no row at all.
     let mut leaves = harvested.iter().map(|(segments, ..)| segments.last());
     assert!(leaves.all(|leaf| leaf.is_none_or(|leaf| leaf != "get_mut")));
@@ -17869,7 +18121,11 @@ fn range_contains_is_not_harvested_as_function_path() {
     // A bodyless `Range::contains` is not harvested as an opaque
     // external; the FunctionPath stays unregistered (census Skip).
     let llbc = range_contains_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert!(
         !harvested
             .iter()

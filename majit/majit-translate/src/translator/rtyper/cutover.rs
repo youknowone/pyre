@@ -8372,6 +8372,10 @@ fn foreign_opaque_method_return_shell(
     if matches!(result_ty, crate::model::ValueType::Void) {
         return default_someshell_for_lltype(&LowLevelType::Void);
     }
+    // `annotator/model.py` `SomeString.__init__` default `no_nul=False`.
+    if matches!(result_ty, crate::model::ValueType::Str) {
+        return Some(crate::annotator::model::s_str());
+    }
     if let crate::model::ValueType::Ref(Some(root)) = result_ty {
         if crate::front::mir::is_str_family_class_root(root) {
             return Some(crate::annotator::model::s_str());
@@ -29601,6 +29605,22 @@ mod tests {
         assert!(
             matches!(via_ll, SomeValue::None_(_)),
             "default_someshell_for_lltype(Void) is s_None, got {via_ll:?}"
+        );
+    }
+
+    #[test]
+    fn foreign_opaque_str_result_annotates_somestring() {
+        use crate::annotator::model::SomeValue;
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let shell = foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str)
+            .expect("a Str residual has a shell");
+        let SomeValue::String(s) = &shell else {
+            panic!("Str residual is SomeString, got {shell:?}");
+        };
+        assert!(
+            !s.inner.no_nul,
+            "Str residual is SomeString(no_nul=False) (SomeString.__init__ default)"
         );
     }
 

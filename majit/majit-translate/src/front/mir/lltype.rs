@@ -2249,6 +2249,7 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn collect_foreign_opaque_method_externals(
     llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
     use crate::flowspace::argument::Signature;
@@ -2285,7 +2286,8 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             else {
                 continue;
             };
-            let signature = Signature::new(fundecl_stub_argnames(fd), None, None);
+            let signature =
+                Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
             // `registered_leaf` is `spec_leaf` when Charon instantiated
             // this FunDecl (`FunctionDesc.cachedgraph`). A bodyless
             // generic is one `register_external` per substitution
@@ -2319,7 +2321,8 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             else {
                 continue;
             };
-            let signature = Signature::new(fundecl_stub_argnames(fd), None, None);
+            let signature =
+                Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
             let fun_decl_identity = registered_path_for_fun_decl(llbc, fd);
             if harvest != fun_decl_identity.segments {
                 out.push((
@@ -2332,7 +2335,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             out.push((harvest, signature, result_ty, fun_decl_identity));
             continue;
         }
-        if let Some(row) = opaque_free_function_external(llbc, fd, struct_fields) {
+        if let Some(row) = opaque_free_function_external(llbc, fd, error_carrier, struct_fields) {
             out.push(row);
         }
     }
@@ -2340,17 +2343,32 @@ pub(crate) fn collect_foreign_opaque_method_externals(
 }
 
 #[cfg(any(test, feature = "mir-frontend"))]
-pub(in crate::front::mir) fn fundecl_stub_argnames(fd: &FunDecl) -> Vec<String> {
+pub(in crate::front::mir) fn fundecl_stub_argnames(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
+) -> Vec<String> {
     let locals = fd.unstructured_locals();
-    (0..fd.signature.inputs.len())
-        .map(|i| {
-            locals
-                .as_ref()
-                .and_then(|l| l.locals.get(i + 1))
-                .and_then(|l| l.name.clone())
-                .unwrap_or_else(|| format!("arg{i}"))
-        })
-        .collect()
+    let mut names = Vec::new();
+    for i in 0..fd.signature.inputs.len() {
+        let name = locals
+            .as_ref()
+            .and_then(|l| l.locals.get(i + 1))
+            .and_then(|l| l.name.clone())
+            .unwrap_or_else(|| format!("arg{i}"));
+        names.push(name.clone());
+        let ty = &fd.signature.inputs[i];
+        // `&&[u8]` of a bodyless FunDecl is one pointer (`symbolic.py` `get_size`).
+        // A window / pair slot is pointer then length (`callparse.py` `getrinputs`,
+        // `splice_pair_lens`).
+        if tyref_is_shared_ref_to_u8_window(ty, llbc) {
+            continue;
+        }
+        if is_pair_or_window(ty, llbc, error_carrier, false) {
+            names.push(format!("{name}_len"));
+        }
+    }
+    names
 }
 
 /// Bodyless free function registered as `extfunc.py` `register_external`
@@ -2369,6 +2387,7 @@ pub(in crate::front::mir) fn fundecl_stub_argnames(fd: &FunDecl) -> Vec<String> 
 pub(in crate::front::mir) fn opaque_free_function_external(
     llbc: &Llbc,
     fd: &FunDecl,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
     use crate::flowspace::argument::Signature;
@@ -2400,7 +2419,7 @@ pub(in crate::front::mir) fn opaque_free_function_external(
         .collect();
     Some((
         segments,
-        Signature::new(fundecl_stub_argnames(fd), None, None),
+        Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None),
         result_ty,
         registered_path_for_fun_decl(llbc, fd),
     ))
@@ -2492,31 +2511,37 @@ pub(in crate::front::mir) fn first_input_is_adt_free(
 /// `Option<&T>` of a GC / str-family pointee keeps the Option spelling
 /// ([`tyref_niche_option_gc_payload_spelling`]) so intern noneifies
 /// (`Bookkeeper::niche_option_gc_payload_annotation`). A payload enum
-/// with no class root is declined. A fieldless enum, tuple, reference,
-/// or non-opaque struct is declined.
+/// with no class root is declined. A fieldless enum, tuple, reference
+/// that is not a string, or non-opaque struct is declined. A string
+/// result (`ValueType::Str`: rstr `STR`, `Wtf8Buf`, `&'static str`) is
+/// kept so intern shells `SomeString` (`annotator/model.py`
+/// `SomeString.__init__`).
 pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     output: &TyRef,
     llbc: &Llbc,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<ValueType> {
-    // A reference return (`&T`) is not the owned residual result the
-    // stub models; decline.
-    if output_type_is_ref(output, llbc) {
-        return None;
-    }
     let inputs = value_type_inputs(llbc);
-    match tyref_to_value_type_with(
+    let projected = tyref_to_value_type_with(
         output,
         llbc,
         no_tombstoned_leaves(),
         &inputs.gc_struct_ids,
         &inputs.raw_alloc_flavor_structs,
         struct_fields,
-    ) {
+    );
+    // A reference return (`&T`) is not the owned residual result the
+    // stub models, except a string (`&'static str` / rstr `STR` view)
+    // which is one STR word (`rstr.py`).
+    if output_type_is_ref(output, llbc) && !matches!(projected, ValueType::Str) {
+        return None;
+    }
+    match projected {
         // Scalar literal results are produced directly by the residual.
         vt @ (ValueType::Int | ValueType::Unsigned | ValueType::Float | ValueType::Bool) => {
             Some(vt)
         }
+        ValueType::Str => Some(ValueType::Str),
         // `()` is `lltype.Void`. FOREIGN_STDLIB already residualizes
         // `Vec::set_len` this way; an Opaque-owner `Vec::resize` is the
         // same `extfunc.py` `register_external(..., None)` shell.
