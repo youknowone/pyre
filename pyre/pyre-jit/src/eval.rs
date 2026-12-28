@@ -7152,8 +7152,8 @@ fn build_jit_driver_pair() -> JitDriverPair {
         .expect("generatorentry jitdrivers_sd slot");
     // tupleobject.py `hash_driver`: greens `w_type`, reds='auto', no
     // virtualizable. Registered immediately after jd2 so it is
-    // `jitdrivers_sd[3]`. Always on (no `PYRE_JD1` gate). The portal
-    // returns the xxHash accumulator (`warmspot.py` `result_kind == 'int'`).
+    // `jitdrivers_sd[3]`. The portal returns the xxHash accumulator
+    // (`warmspot.py` `result_kind == 'int'`).
     let mut jd3 =
         pyre_jit_trace::tuplehash_state::TupleHashJitState::tuple_hash_driver_descriptor();
     jd3.result_type = majit_ir::Type::Int;
@@ -7167,9 +7167,6 @@ fn build_jit_driver_pair() -> JitDriverPair {
             jd.mainjitcode_loader = Some(load_tuple_hash_portal_mainjitcode);
         })
         .expect("tuple.hash jitdrivers_sd slot");
-    // rlib/jit.py `set_param(driver, 'threshold', n)` on that driver's
-    // `jitdriver_sd.warmstate`; `PYRE_JIT` below is `set_param(None, ...)`.
-    // `hash_driver` gets no per-driver threshold: it keeps the global one.
     // listobject.py `_do_extend_jitdriver`: greens `strategy_type` /
     // `greenkey`, reds='auto', no virtualizable. Registered immediately
     // after jd3 (`tuple.hash`) so it is `jitdrivers_sd[4]`.
@@ -7221,7 +7218,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
         )
         .expect("unpack_into jitdrivers_sd slot");
     // listobject.py `sortkey_jmp`. Registered immediately after jd6 so
-    // `jitdrivers_sd[7]`. Always on (no PYRE_JD1). novable, no_loop_header.
+    // `jitdrivers_sd[7]`. novable, no_loop_header.
     let mut jd7 = pyre_jit_trace::sortkey_state::SortkeyJitState::sortkey_driver_descriptor();
     jd7.result_type = majit_ir::Type::Void;
     jd7.portal_runner_adr =
@@ -7252,20 +7249,6 @@ fn build_jit_driver_pair() -> JitDriverPair {
             },
         )
         .expect("update_set jitdrivers_sd slot");
-    // `unpackiterable_driver` / `generatorentry_driver` only:
-    // `JD1_TRACE_THRESHOLD` sits above short unpacks (`a, b = pair`).
-    // `_do_extend_jitdriver` / `filter_jitdriver` keep `PARAMETERS.threshold`
-    // (`rlib/jit.py`).
-    let extra_threshold = i64::from(jd1_trace_threshold());
-    for jd_no in [
-        pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX,
-        pyre_jit_trace::genentry_state::GENERATORENTRY_JD_INDEX,
-        pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX,
-    ] {
-        d.meta_interp_mut()
-            .warm_state_for_driver(jd_no)
-            .set_param("threshold", extra_threshold);
-    }
     // `finish_setup` installs opcode ids and `all_liveness` before a trace
     // clones `staticdata`. That install waits for the first trace
     // (`install_build_time_liveness_before_trace`). Doing it here decodes
@@ -9023,36 +9006,6 @@ fn set_jit_param_enable_opts_via_warmstate(value: &str) {
         .set_param_enable_opts_all_drivers(value);
 }
 
-/// Gate for jd1 (`unpackiterable_driver`): the merge-point hook drives a
-/// `JitCodeMachine` trace of `unpackiterable_portal` on hot unpack
-/// sites, closing and compiling the drain loop. This remains opt-in with
-/// `PYRE_JD1=1`. `maybe_compile_and_run` skips only the cell that carries
-/// `JC_TRACING` for those greens (`warmstate.py`), so a jd1 session does
-/// not suppress jd0 compiled-loop entry. A nested attempt parks the outer
-/// MetaInterp fields (`warmstate.py` `bound_reached`). It also follows the
-/// master JIT off-switches (`PYRE_NO_JIT`, `PYRE_JIT=0`) so "no JIT" means no
-/// jd1.
-///
-/// The walk executes the drain's residuals concretely, so it depends on the
-/// drain lowering to the fused exception-edge shape: when
-/// `front::result_exc::try_fuse_drain_match` declines, the `StopIteration`
-/// ctor/eq residuals survive with `symbolic_fnaddr_for_path` addresses and the
-/// walk calls a hash (`EXC_BAD_ACCESS`). `unpackiterable_drain_match_fuses_to_kind_test`
-/// guards that the fusion still fires.
-fn jd1_experiment_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        if env_var_os("PYRE_NO_JD1").is_some() || env_var("PYRE_JD1").as_deref() == Some("0") {
-            return false;
-        }
-        // No JIT at all → no jd1.
-        if env_var_os("PYRE_NO_JIT").is_some() || env_var("PYRE_JIT").as_deref() == Some("0") {
-            return false;
-        }
-        env_var("PYRE_JD1").as_deref() == Some("1")
-    })
-}
-
 /// The novable drivers (list_extend `_do_extend_jitdriver`, filter
 /// `filter_jitdriver`, unpack_into `generator.py` `_create_unpack_into`)
 /// follow the master JIT off-switches only (`warmstate.py
@@ -9551,35 +9504,6 @@ fn drive_portal_metatrace(
     }
 }
 
-/// Whether jd1 enters the compiled drain loop live on `RunCompiled` (the JIT
-/// speedup) versus only compiling and registering it (the cooperative-drain
-/// fallback, where the interpreter caller keeps draining). ON by default;
-/// `PYRE_JD1_NO_ENTER` keeps the compiled loop registered but leaves the drain
-/// to the interpreter caller.
-fn jd1_enter_enabled() -> bool {
-    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| env_var_os("PYRE_JD1_NO_ENTER").is_none())
-}
-
-/// `threshold` of `unpackiterable_driver`, `generatorentry_driver`, and
-/// `sortkey_jmp`, applied at registration through `set_param` on each
-/// `jitdriver_sd.warmstate` (rlib/jit.py `set_param(driver, 'threshold', n)`).
-/// Above trivial fixed-size unpacks (`a, b = pair`) so only genuinely long
-/// drains warm it, matching the hot-loop intent of `unpackiterable_driver`.
-const JD1_TRACE_THRESHOLD: u32 = 100;
-
-/// Effective threshold; overridable via `PYRE_JD1_THRESHOLD` for experiments
-/// (e.g. `=1` to drive on the first crossing of every iterator type).
-fn jd1_trace_threshold() -> u32 {
-    static T: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *T.get_or_init(|| {
-        env_var("PYRE_JD1_THRESHOLD")
-            .and_then(|s| s.trim().parse().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(JD1_TRACE_THRESHOLD)
-    })
-}
-
 /// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[UNPACKITERABLE_JD_INDEX]`.
 fn unpackiterable_resolve_jit_cell(
     hash: u64,
@@ -9598,8 +9522,13 @@ fn unpackiterable_resolve_jit_cell(
 /// jd1 (`unpackiterable_driver`) merge-point hook body. On the hot iterator
 /// type, drives one `JitCodeMachine` trace of the extracted
 /// `unpackiterable_portal` loop with the extracted `reds='auto'` banks.
-/// Inert when jd1 is disabled (see
-/// [`jd1_experiment_enabled`]).
+///
+/// The walk executes the drain's residuals concretely, so it depends on the
+/// drain lowering to the fused exception-edge shape: when
+/// `front::result_exc::try_fuse_drain_match` declines, the `StopIteration`
+/// ctor/eq residuals survive with `symbolic_fnaddr_for_path` addresses and the
+/// walk calls a hash (`EXC_BAD_ACCESS`). `unpackiterable_drain_match_fuses_to_kind_test`
+/// guards that the fusion still fires.
 ///
 /// The loop is `warmspot.py handle_jitexception`'s `while True`: the first
 /// thing `portal_ptr(*args)` does is reach this merge point again, so
@@ -9610,22 +9539,21 @@ fn unpack_merge_point_jit(
     mut w_iterator: pyre_object::PyObjectRef,
     mut items: pyre_object::PyObjectRef,
 ) -> Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> {
+    if !driver_jit_enabled() {
+        return None;
+    }
     if std::env::var_os("PYRE_JD1_DEBUG").is_some() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static HITS: AtomicU64 = AtomicU64::new(0);
         let n = HITS.fetch_add(1, Ordering::Relaxed);
         if n < 3 || n.is_multiple_of(500) {
             eprintln!(
-                "[jd1] hook hit #{n} enabled={} gk_null={} it_null={} items_null={}",
-                jd1_experiment_enabled(),
+                "[jd1] hook hit #{n} gk_null={} it_null={} items_null={}",
                 greenkey.is_null(),
                 w_iterator.is_null(),
                 items.is_null(),
             );
         }
-    }
-    if !jd1_experiment_enabled() || jit_is_off() {
-        return None;
     }
     // Untranslated body of the `can_enter_jit` that `rewrite_can_enter_jits`
     // inserts at the portal startblock (`warmspot.py`, reds='auto' has none).
@@ -10348,7 +10276,7 @@ fn unpack_into_merge_point_jit(
     )
 }
 
-/// listobject.py `sortkey_jmp.jit_merge_point`. Always on (no `PYRE_JD1`).
+/// listobject.py `sortkey_jmp.jit_merge_point`.
 /// Greens `strategy_type`, `tp` via `GreenKey::with_types`.
 fn sortkey_merge_point_jit(
     strategy_type: pyre_object::PyObjectRef,
@@ -12578,11 +12506,12 @@ fn run_compiled_unpack_iterable(
 /// each residual (`self.next`, `items.append`) concretely on the shared reds,
 /// so this advances the live iterator and grows the live list in place.
 /// A finished drain returns the portal's result (`DoneWithThisFrameRef` or
-/// `ExitFrameWithExceptionRef`). `None` leaves the drain at its merge point
-/// so the caller loop continues. On a hot green key the recorded trace is
-/// closed into a compiled drain loop (`CloseLoop` → `compile_loop`); subsequent
-/// hits re-enter it live when [`jd1_enter_enabled`], draining `items` in
-/// compiled code with a blackhole resume on guard failure.
+/// `ExitFrameWithExceptionRef`). `Ok(None)` leaves the drain to the
+/// interpreter. On a hot green key the recorded trace is closed into a
+/// compiled drain loop (`CloseLoop` → `compile_loop`); `Compiled` then
+/// raises `ContinueRunningNormally` (`pyjitpl.py raise_continue_running_normally`)
+/// so the merge-point loop re-enters and subsequent hits run the loop live,
+/// draining `items` in compiled code with a blackhole resume on guard failure.
 fn drive_unpack_iterable_trace(
     green_key: u64,
     greenkey_raw: pyre_object::PyObjectRef,
@@ -12653,9 +12582,6 @@ fn drive_unpack_iterable_trace(
     // matched cell (`AlreadyTracing` never reaches this door).
     // `RunCompiled` is EnterJitAssembler: no NestedTraceGuard / bound_reached.
     if !tracing {
-        if !jd1_enter_enabled() {
-            return Ok(None);
-        }
         let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
         // `EnterJitAssembler(procedure_token)`: the token the decision read;
         // a re-entry looks the token up by key.
@@ -12977,7 +12903,9 @@ fn drive_unpack_iterable_trace(
                         meta.finish_trace_live();
                         meta.clear_pending_abort();
                     }
-                    return Ok(None);
+                    drop(tracing_session);
+                    drop(driver);
+                    return Err(continue_from_close());
                 }
                 majit_metainterp::CompileOutcome::Cancelled if meta.is_tracing() => {
                     let _ = meta.take_keep_tracing_after_close();

@@ -1,10 +1,9 @@
-//! Dormant jd1 (`unpackiterable_driver`) symbolic + `JitState` scaffolding.
+//! jd1 (`unpackiterable_driver`) symbolic + `JitState` scaffolding.
 //!
 //! `baseobjspace.py`
 //! `unpackiterable_driver = JitDriver(greens=['greenkey'], reds='auto', ...)`
-//! drives the unknown-length unpack loop `unpackiterable_portal`
-//! (`baseobjspace.py`, merge at `:1012`). This module supplies the
-//! *dormant* second-driver types for the generic LLBC meta-tracer, via
+//! drives the unknown-length unpack loop `unpackiterable_portal`. This module
+//! supplies the second-driver types for the generic LLBC meta-tracer, via
 //! [`UnpackJitState`]'s [`JitState`] implementation, without touching jd0's
 //! `state.rs`:
 //!
@@ -12,14 +11,10 @@
 //!   `save_point`, `root_base`, and `items_slot`.
 //! * [`UnpackJitState`] — `Meta = PyreMeta`, `Sym = UnpackSym`, `Env = PyreEnv`.
 //!
-//! Dormant means gated, not unbuilt: the descriptor builder, its second
-//! `register_jitdriver_sd` registration in `build_jit_driver_pair`, the
-//! merge-point invocation (`eval.rs drive_unpack_iterable_trace`) and the
-//! blackhole entry (`pyre_jit::eval::resume_in_blackhole`) all exist.  What
-//! keeps them off the hot path is `PYRE_JD1`, which is opt-in because pyre
-//! drives jd1 through the same `MetaInterp.tracing` slot as the bytecode
-//! portal — see `eval.rs jd1_experiment_enabled` for why that is not yet
-//! RPython's independent second driver.
+//! The descriptor builder, its second `register_jitdriver_sd` registration in
+//! `build_jit_driver_pair`, the merge-point invocation
+//! (`eval.rs drive_unpack_iterable_trace`) and the blackhole entry
+//! (`pyre_jit::eval::resume_in_blackhole`) all exist.
 
 use majit_ir::{GreenKey, GreenType, OpRef, Type, Value};
 use majit_metainterp::{JitCodeSym, JitDriverStaticData, JitState};
@@ -210,8 +205,7 @@ impl JitState for UnpackJitState {
 
     fn extract_live(&mut self, meta: &Self::Meta) -> Vec<i64> {
         // The live reds are the tracer's InputArgs, not interpreter-frame
-        // values; the dormant driver holds no concrete frame to project them
-        // from.
+        // values; this driver holds no concrete frame to project them from.
         let _ = meta;
         Vec::new()
     }
