@@ -5303,9 +5303,10 @@ pub(crate) fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
 macro_rules! live_slice {
     ($($name:ident @ $base:expr),+ $(,)?) => {
         $(
-            let mut reloaded: Option<Vec<PyObjectRef>> = None;
+            let reloaded: Vec<PyObjectRef>;
             let $name: &[PyObjectRef] = if pyre_object::gc_roots::roots_moved($base, $name) {
-                reloaded.insert($crate::call::rooted_object_slice($base, $name.len()))
+                reloaded = $crate::call::rooted_object_slice($base, $name.len());
+                reloaded.as_slice()
             } else {
                 $name
             };
