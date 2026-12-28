@@ -15633,7 +15633,10 @@ pub(crate) fn cpython_type_layout(w_type: PyObjectRef) -> Option<(i64, i64)> {
         // CPython 3.14t `PyAsyncGenASend` / `PyAsyncGenAThrow`: the
         // free-threaded header, two owned references and the padded state.
         (7 * word, 0)
-    } else if is(&pyre_object::weakref::WEAKREF_LAYOUT_TYPE) {
+    } else if is(&pyre_object::weakref::WEAKREF_LAYOUT_TYPE)
+        || is(&pyre_object::weakref::PROXY_LAYOUT_TYPE)
+        || is(&pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE)
+    {
         // CPython 3.14 `PyWeakReference`: object header, doubly-linked
         // weakref list, callback, hash/cache word and vectorcall slot, plus
         // the word that serialises the referent without the lock.
@@ -15651,9 +15654,8 @@ pub(crate) fn cpython_type_layout(w_type: PyObjectRef) -> Option<(i64, i64)> {
     // per user slot to that same prefix.
     let mut slots = unsafe { pyre_object::w_type_get_nslots(w_type) } as i64;
     // Some composed instances own private Layout slots for a builtin's
-    // intrinsic fields: a dict subclass its mapping payload, a slotted
-    // `weakref.ref` subclass its three `W_WeakrefBase` fields. CPython keeps
-    // both in the fixed struct prefix, so neither contributes to the public
+    // intrinsic fields: a dict subclass its mapping payload. CPython keeps
+    // that in the fixed struct prefix, so it does not contribute to the public
     // `tp_basicsize` projection.
     let mut current = unsafe { pyre_object::w_type_get_layout_ptr(w_type) };
     while !current.is_null() {
@@ -15670,7 +15672,6 @@ pub(crate) fn cpython_type_layout(w_type: PyObjectRef) -> Option<(i64, i64)> {
 /// fields rather than for an attribute the class declared.
 fn is_reserved_payload_slot(name: &str) -> bool {
     name == crate::type_methods::DICT_DATA_SLOT
-        || crate::module::_weakref::interp__weakref::RESERVED_FIELD_SLOTS.contains(&name)
 }
 
 fn cpython_type_offsets(w_type: PyObjectRef) -> Option<(i64, i64)> {

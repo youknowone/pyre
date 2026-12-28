@@ -1269,22 +1269,24 @@ pub const SUBCLASS_RANGE_HIERARCHY: &[(u32, Option<u32>)] = &[
     // `_getusercls(W_ObjectObject)`). Same payload as
     // `W_OBJECT_OBJECT_GC_TYPE_ID`.
     (217, Some(53)),
+    (218, Some(0)), // W_AbstractProxy
     // `_sre.SRE_Template` — registered immediately before the cfg-gated
-    // posix / console tail, after the `_getusercls` layouts (158-217).
-    (218, Some(0)),
-    // Native-only type IDs 219 and 220 represent `posix.DirEntry` and
+    // posix / console tail, after the `_getusercls` layouts (158-217)
+    // and `W_AbstractProxy`.
+    (219, Some(0)),
+    // Native-only type IDs 220 and 221 represent `posix.DirEntry` and
     // `posix.ScandirIterator`, matching `build_gc`'s registration order.
     #[cfg(not(target_arch = "wasm32"))]
-    (219, Some(0)),
-    #[cfg(not(target_arch = "wasm32"))]
     (220, Some(0)),
+    #[cfg(not(target_arch = "wasm32"))]
+    (221, Some(0)),
     // PEP 528 `_io._WindowsConsoleIO` is a subclassable `_RawIOBase` payload
     // and closes the interpreter's classes. `pyre-interpreter` drops it where
     // it compiles the class out.
     #[cfg(windows)]
-    (221, Some(0)),
+    (222, Some(0)),
     #[cfg(windows)]
-    (222, Some(221)), // W_WinConsoleIOUser
+    (223, Some(222)), // W_WinConsoleIOUser
                       // The classes `pyre-module` registers follow, numbered by `build_gc` in
                       // the order the module hooks list them; `pyre-interpreter` appends them.
 ];
@@ -1935,6 +1937,8 @@ pub fn all_subclass_range_aliases() -> Vec<SubclassRangeAlias> {
         subclass_range_alias(52, &crate::weakref::GC_WEAKREF_BOX_TYPE),
         subclass_range_alias(53, &INSTANCE_TYPE),
         subclass_range_alias(217, &INSTANCE_USER_TYPE),
+        subclass_range_alias(218, &crate::weakref::PROXY_LAYOUT_TYPE),
+        subclass_range_alias(218, &crate::weakref::CALLABLE_PROXY_LAYOUT_TYPE),
         subclass_range_alias(54, &COMPLEX_TYPE),
         subclass_range_alias(55, &crate::celldict::VERSION_TAG_TYPE),
         subclass_range_alias(56, &crate::interp_exceptions::EXC_EXCEPTION_TYPE),
