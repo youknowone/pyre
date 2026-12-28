@@ -10675,16 +10675,16 @@ fn dict_fromkeys_impl(
             return Ok(pyre_object::gc_roots::shadow_stack_get(sp));
         }
         let items = {
-            // descr_fromkeys: `for w_key in space.listview(w_keys)`.
-            // listview unwraps an exact list or a tuple that still uses
-            // the builtin iterator; other iterables fall through to
-            // unpackiterable. `d` is a fresh dict with no heap edge yet
-            // and dicts are nursery-allocated, so it is rooted and read
-            // back here — the loop below re-roots what it is handed,
-            // which cannot cover this window.
+            // descr_fromkeys uses `space.listview(w_keys)`.
+            // `fixedview_no_hint` is used because `_PyDict_FromKeys`
+            // does not ask for a hint. `d` is a fresh dict with no heap
+            // edge yet and dicts are nursery-allocated, so it is rooted
+            // and read back here — the loop below re-roots what it is
+            // handed, which cannot cover this window.
             let _roots = pyre_object::gc_roots::push_roots();
             let base = pyre_object::gc_roots::pin_roots(&[d, value]);
-            let items = crate::baseobjspace::listview(iterable, -1)?;
+            let items =
+                unsafe { (*crate::baseobjspace::fixedview_no_hint(iterable, -1)?).as_slice() };
             d = pyre_object::gc_roots::shadow_stack_get(base);
             value = pyre_object::gc_roots::shadow_stack_get(base + 1);
             items
@@ -10695,7 +10695,7 @@ fn dict_fromkeys_impl(
         let d = unsafe {
             let _roots = pyre_object::gc_roots::push_roots();
             let sp = pyre_object::gc_roots::publish_roots(&[d, value]);
-            let key_base = pyre_object::gc_roots::publish_roots(&items);
+            let key_base = pyre_object::gc_roots::publish_roots(items);
             pyre_object::gc_roots::normalize_roots(sp, 2 + items.len());
             let key_len = pyre_object::gc_roots::shadow_stack_len() - key_base;
             for i in 0..key_len {
@@ -10711,10 +10711,12 @@ fn dict_fromkeys_impl(
     } else {
         // dictmultiobject.py — `space.call_function(w_type)` runs
         // before `space.listview(w_keys)`, so the subclass constructor
-        // observes the iterable unconsumed.  That constructor and each
-        // `setitem` can execute Python and move objects, so the iterable,
-        // the fill value, the new dict and every collected key ride the
-        // shadow stack rather than a raw `Vec`.
+        // observes the iterable unconsumed. descr_fromkeys uses
+        // `space.listview`; `fixedview_no_hint` is used because
+        // `_PyDict_FromKeys` does not ask for a hint. That constructor
+        // and each `setitem` can execute Python and move objects, so
+        // the iterable, the fill value, the new dict and every collected
+        // key ride the shadow stack rather than a raw `Vec`.
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::pin_roots(&[iterable, value, cls]);
         let d = crate::call::call_function_impl_result(
@@ -10749,9 +10751,14 @@ fn dict_fromkeys_impl(
             }
             let work_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(work);
-            let items =
-                crate::baseobjspace::listview(pyre_object::gc_roots::shadow_stack_get(sp), -1)?;
-            let key_base = pyre_object::gc_roots::pin_roots(&items);
+            let items = unsafe {
+                (*crate::baseobjspace::fixedview_no_hint(
+                    pyre_object::gc_roots::shadow_stack_get(sp),
+                    -1,
+                )?)
+                .as_slice()
+            };
+            let key_base = pyre_object::gc_roots::pin_roots(items);
             let key_len = pyre_object::gc_roots::shadow_stack_len() - key_base;
             for i in 0..key_len {
                 let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
@@ -10765,8 +10772,14 @@ fn dict_fromkeys_impl(
                 &[pyre_object::gc_roots::shadow_stack_get(work_slot)],
             );
         }
-        let items = crate::baseobjspace::listview(pyre_object::gc_roots::shadow_stack_get(sp), -1)?;
-        let key_base = pyre_object::gc_roots::pin_roots(&items);
+        let items = unsafe {
+            (*crate::baseobjspace::fixedview_no_hint(
+                pyre_object::gc_roots::shadow_stack_get(sp),
+                -1,
+            )?)
+            .as_slice()
+        };
+        let key_base = pyre_object::gc_roots::pin_roots(items);
         let key_len = pyre_object::gc_roots::shadow_stack_len() - key_base;
         for i in 0..key_len {
             let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
