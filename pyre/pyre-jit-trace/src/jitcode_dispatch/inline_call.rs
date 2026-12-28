@@ -25647,11 +25647,9 @@ fn finish_generator_resume_subraise<Sym: WalkSym>(
         exc_concrete = ctx.last_exc_value_concrete();
     }
     ctx.set_last_exc_value(exc, exc_concrete);
-    walker_record_guard_exception(ctx, op.pc)?;
-    let exc = ctx
-        .last_exc_value()
-        .expect("handle_possible_exception seeds last_exc_value");
-    let exc_concrete = ctx.last_exc_value_concrete();
+    // `pyjitpl.py` `finishframe_exception` unwinds with `last_exc_box` and
+    // records no guard: the raise is in the trace, and the calls of the tail
+    // above do not raise.
     Ok(Some((
         DispatchOutcome::SubRaise { exc, exc_concrete },
         op.next_pc,
