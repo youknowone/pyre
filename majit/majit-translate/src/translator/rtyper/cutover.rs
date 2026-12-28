@@ -132,8 +132,7 @@ pub(crate) type FunDeclIdentityAlias = (
 /// result shell, the FunDecl identity the collector already held
 /// (`registered_path_for_fun_decl` / `_about_ = function`), whether a
 /// string result can be None (`annotator/model.py` `SomeString.noneify`),
-/// and the arguments declared by a type variable (`specialize.py`
-/// `specialize_argtype`). The result of a generic function is `Unknown`:
+/// and how its calls are specialized. The result of a generic function is `Unknown`:
 /// each call has its own ([`generic_external_entry`]).
 pub(crate) type ForeignOpaqueMethodExternal = (
     Vec<String>,
@@ -141,8 +140,39 @@ pub(crate) type ForeignOpaqueMethodExternal = (
     crate::model::ValueType,
     crate::parse::CallPath,
     bool,
-    Vec<usize>,
+    StubSpecialization,
 );
+
+/// The `_annspecialcase_` of a declared function, from the formals its type
+/// variables type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StubSpecialization {
+    /// No formal names a type variable.
+    #[default]
+    Default,
+    /// `f(x: T)`: `specialize.py` `specialize_argtype` over these arguments.
+    Argtype(Vec<usize>),
+    /// `f(x: Vec<T>)`: `specialize.py` `specialize_arglistitemtype` of this
+    /// argument.
+    ArgListItemType(usize),
+}
+
+impl StubSpecialization {
+    pub(crate) fn annspecialcase(&self) -> Option<String> {
+        match self {
+            Self::Default => None,
+            Self::Argtype(indices) => Some(format!(
+                "specialize:argtype({})",
+                indices
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )),
+            Self::ArgListItemType(index) => Some(format!("specialize:arglistitemtype({index})")),
+        }
+    }
+}
 
 /// Residual FUNC.RESULT token for an rstr `STR` result (`ValueType::Str`):
 /// ref-kind, annotated `SomeString` and lowered `Ptr(STR)`.
@@ -4206,7 +4236,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
                     registry.get_or_register_with_func(
                         key.clone(),
                         signature,
-                        source_graph_func(&graph),
+                        registered_graph_func(registry, &graph),
                     )
                 })
             }
@@ -4231,7 +4261,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
                 registry.get_or_register_with_func(
                     key.clone(),
                     signature,
-                    source_graph_func(&graph),
+                    registered_graph_func(registry, &graph),
                 )
             });
             by_canonical_path.insert(canonical_strip, key.clone());
@@ -4454,7 +4484,7 @@ fn describe_declared_funcobj(
     let entry = registry.get_or_register_with_func(
         key.clone(),
         signature.clone(),
-        source_graph_func(&graph),
+        registered_graph_func(registry, &graph),
     );
     alias_graphstore_spellings(Some(store), registry, key, &entry);
     publish_source_signature(&graph, &entry);
@@ -4987,7 +5017,7 @@ fn alias_opaque_stub_keys_onto_graphstore(
         let entry = registry.get_or_register_with_func(
             canonical_key.clone(),
             signature.clone(),
-            source_graph_func(&header),
+            registered_graph_func(registry, &header),
         );
         alias_graphstore_spellings(Some(store), registry, &key, &entry);
         publish_source_signature(&header, &entry);
@@ -5405,6 +5435,29 @@ fn source_graph_func(graph: &LegacyGraph) -> GraphFunc {
         .filter(|opname| !opname.is_empty())
         .map(str::to_string);
     func.return_is_result = graph.return_is_result;
+    func
+}
+
+/// Prefix of the harvested `_annspecialcase_` that holds while the body of a
+/// generic function is not looked into.
+pub(crate) const RESIDUAL_HINT_PREFIX: &str = "residual_";
+
+/// [`source_graph_func`] of a graph that `registry` describes. The front end
+/// makes one graph per instantiation of a generic function it looks into. One
+/// that gets the signature stub instead ([`install_source_graph`]) is a single
+/// function object, so its instantiations are told apart as those of an
+/// external function are ([`StubSpecialization`]).
+fn registered_graph_func(registry: &CallRegistry, graph: &LegacyGraph) -> GraphFunc {
+    let mut func = source_graph_func(graph);
+    if func.annspecialcase.is_none()
+        && (func._elidable_function_ || registry.see_function_refusal(graph).is_some())
+    {
+        func.annspecialcase = graph
+            .hints
+            .iter()
+            .find_map(|hint| hint.strip_prefix(RESIDUAL_HINT_PREFIX))
+            .map(str::to_string);
+    }
     func
 }
 
@@ -6574,10 +6627,24 @@ pub(crate) fn register_unsafe_fn_stubs(
                 if declared_token != Some("ref") && declared_token != Some(GCREF_RETURN_TYPE) {
                     return None;
                 }
+                // A result that names the struct itself (`&T`, or a
+                // by-value aggregate) has that struct's annotation. The
+                // spec does not say whether it can be null, so it can.
                 let root = return_class_root.as_deref()?;
                 let bk = registry.bookkeeper();
-                bk.raw_ptr_declared_owner_pointee(root)?;
-                Some(bk.project_struct_field_type(root))
+                if bk.raw_ptr_declared_owner_pointee(root).is_some() {
+                    return Some(bk.project_struct_field_type(root));
+                }
+                if !bk.owner_layout_is_declared(root) {
+                    return None;
+                }
+                let s = bk.project_struct_field_type(root);
+                matches!(
+                    s,
+                    crate::annotator::model::SomeValue::Instance(_)
+                        | crate::annotator::model::SomeValue::Ptr(_)
+                )
+                .then(|| crate::annotator::bookkeeper::Bookkeeper::nullable_raw_ptr_annotation(s))
             })
             .or_else(|| residual_return_annotation(declared_token, Some(registry.bookkeeper())));
         // GraphStore body: Pass 2 residualizes through
@@ -6777,8 +6844,7 @@ fn declared_source_graph_func(
 ///   accessors — `Float` result, empty arg list. These plus the `f64`
 ///   predicates above close the complex-division (`_Py_c_quot` /
 ///   `_Py_c_prod`) foreign-leaf cluster.
-/// - `core::f64::<Impl>::to_bits` returns `u64` reinterpreted as `i64` —
-///   `Signed` result.
+/// - `core::f64::<Impl>::to_bits` returns `u64` — `Unsigned` result.
 ///
 /// `<[T]>::as_ptr` / `Vec::as_ptr` are NOT registered here: in the erased
 /// array-pointer value-model the slice's data pointer is the receiver value,
@@ -6887,19 +6953,6 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, Lo
         None,
         LowLevelType::Address,
     ),
-    // `Rc::clone(&self) -> Rc<T>` counts one more owner and returns the
-    // same handle.
-    (
-        &[
-            "rc",
-            "Rc",
-            "<impl core::clone::Clone<alloc::rc::Rc<v0,v1>>>",
-            "clone",
-        ],
-        &["self"],
-        None,
-        LowLevelType::Address,
-    ),
     // `AtomicUsize` is layout-transparent over `usize`; `new(v)` yields that
     // inner unsigned word.
     (
@@ -6986,7 +7039,7 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, Lo
         &["core", "f64", "<Impl>", "to_bits"],
         &["self"],
         Some(&[LowLevelType::Float]),
-        LowLevelType::Signed,
+        LowLevelType::Unsigned,
     ),
     (
         &["core", "f64", "<Impl>", "abs"],
@@ -7190,18 +7243,30 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, Lo
     ),
 ];
 
-/// Generic pointer-atomic methods whose declared result is the keyed
-/// argument's instantiated `*mut T`. One FunctionDesc, many cached
+/// Generic methods whose declared result is the keyed argument's
+/// instantiated type. One FunctionDesc, many cached
 /// graphs (`specialize.py` `specialize_argtype`). No source-template
 /// Address stub: a unique Address shell would first-bind every
 /// instantiation.
-const ATOMIC_PTR_ARGTYPE_EXTERNALS: &[(&[&str], &[&str], usize)] = &[
+const ARGTYPE_RESULT_EXTERNALS: &[(&[&str], &[&str], usize)] = &[
     (
         &["sync", "atomic", "AtomicPtr", "swap"],
         &["self", "val", "order"],
         1,
     ),
     (&["sync", "atomic", "AtomicPtr", "new"], &["v"], 0),
+    // `Rc::clone(&self) -> Rc<T>` counts one more owner and returns the
+    // same handle.
+    (
+        &[
+            "rc",
+            "Rc",
+            "<impl core::clone::Clone<alloc::rc::Rc<v0,v1>>>",
+            "clone",
+        ],
+        &["self"],
+        0,
+    ),
 ];
 
 /// Generic foreign externals whose result lltype is independent of the
@@ -7877,7 +7942,7 @@ fn register_host_display_about(
         }
     }
     if !matched {
-        for (path, argnames, argtype_index) in ATOMIC_PTR_ARGTYPE_EXTERNALS {
+        for (path, argnames, argtype_index) in ARGTYPE_RESULT_EXTERNALS {
             if path_segments_eq(path, segs) {
                 register_opaque_external_argtype(registry, path, argnames, *argtype_index);
                 matched = true;
@@ -8055,7 +8120,7 @@ pub(crate) fn register_foreign_stdlib_externals(
             return_lltype.clone(),
         );
     }
-    for (segments, argnames, argtype_index) in ATOMIC_PTR_ARGTYPE_EXTERNALS {
+    for (segments, argnames, argtype_index) in ARGTYPE_RESULT_EXTERNALS {
         register_opaque_external_argtype(registry, segments, argnames, *argtype_index);
     }
     // `AtomicPtr::compare_exchange` returns `Result<*mut T, *mut T>`,
@@ -8212,7 +8277,7 @@ pub(crate) fn register_foreign_opaque_method_externals(
         *harvest_count.entry(segments.as_slice()).or_default() += 1;
     }
     let mut by_ident: IndexMap<FunctionPathKey, (bool, Vec<ForeignMethodRow>)> = IndexMap::new();
-    for (segments, signature, result_ty, identity, can_be_none, argtype_indices) in externals {
+    for (segments, signature, result_ty, identity, can_be_none, specialization) in externals {
         let ident_key = FunctionPathKey::from(identity);
         let spelling = FunctionPathKey::from_segments(segments.iter().cloned());
         by_ident
@@ -8224,11 +8289,11 @@ pub(crate) fn register_foreign_opaque_method_externals(
                 signature.clone(),
                 result_ty.clone(),
                 identity.clone(),
-                argtype_indices.clone(),
+                specialization.clone(),
             ));
     }
     for (ident_key, (can_be_none, rows)) in &by_ident {
-        let Some((_, signature, result_ty, identity, declared_argtypes)) = rows.first() else {
+        let Some((_, signature, result_ty, identity, declared)) = rows.first() else {
             continue;
         };
         if matches!(result_ty, crate::model::ValueType::Unknown) {
@@ -8236,7 +8301,7 @@ pub(crate) fn register_foreign_opaque_method_externals(
                 registry.declare_generic_external(
                     spelling.clone(),
                     signature.clone(),
-                    declared_argtypes.clone(),
+                    declared.clone(),
                 );
             }
             continue;
@@ -8250,16 +8315,24 @@ pub(crate) fn register_foreign_opaque_method_externals(
             !signature.argnames.is_empty()
                 && harvest_count.get(spelling.segments()).copied().unwrap_or(0) > 1
         });
-        let mut argtype_indices = declared_argtypes.clone();
-        if colliding && !argtype_indices.contains(&0) {
-            argtype_indices.insert(0, 0);
+        let mut specialization = declared.clone();
+        if colliding {
+            match &mut specialization {
+                StubSpecialization::Default => {
+                    specialization = StubSpecialization::Argtype(vec![0]);
+                }
+                StubSpecialization::Argtype(indices) if !indices.contains(&0) => {
+                    indices.insert(0, 0);
+                }
+                _ => {}
+            }
         }
         let Some(entry) = resolve_or_create_foreign_method_entry(
             registry,
             ident_key,
             rows,
             &return_someval,
-            &argtype_indices,
+            &specialization,
         ) else {
             continue;
         };
@@ -8284,7 +8357,7 @@ pub(crate) fn generic_external_entry(
     key: &FunctionPathKey,
     result_ty: &crate::model::ValueType,
 ) -> Option<Rc<FunctionEntry>> {
-    let (signature, argtype_indices) = registry.generic_external(key)?;
+    let (signature, specialization) = registry.generic_external(key)?;
     let result = match result_ty {
         crate::model::ValueType::Ref(Some(root)) => root.clone(),
         other => format!("{other:?}"),
@@ -8306,7 +8379,7 @@ pub(crate) fn generic_external_entry(
         &instance,
         signature,
         return_someval,
-        &argtype_indices,
+        &specialization,
     ))
 }
 
@@ -8316,7 +8389,7 @@ type ForeignMethodRow = (
     Signature,
     crate::model::ValueType,
     crate::parse::CallPath,
-    Vec<usize>,
+    StubSpecialization,
 );
 
 fn create_foreign_method_stub(
@@ -8324,28 +8397,21 @@ fn create_foreign_method_stub(
     key: &FunctionPathKey,
     signature: Signature,
     return_someval: crate::annotator::model::SomeValue,
-    argtype_indices: &[usize],
+    specialization: &StubSpecialization,
 ) -> Rc<FunctionEntry> {
     let stub_pygraph = build_stub_pygraph_with_result_shell(
         key.name().to_string(),
         signature.clone(),
         return_someval.clone(),
     );
-    let entry = if !argtype_indices.is_empty() {
-        // Preserve `specialize.py specialize_argtype` for opaque generic
-        // calls while their spellings are grouped by FunDecl identity.
+    let entry = if let Some(annspecialcase) = specialization.annspecialcase() {
+        // Each instantiation of an opaque generic is a function of its own
+        // while their spellings are grouped by FunDecl identity.
         let mut func = GraphFunc::new(
             key.name().to_string(),
             Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
         );
-        func.annspecialcase = Some(format!(
-            "specialize:argtype({})",
-            argtype_indices
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        func.annspecialcase = Some(annspecialcase);
         registry.get_or_register_with_func(key.clone(), signature, func)
     } else {
         registry.get_or_register(key.clone(), signature)
@@ -8363,7 +8429,7 @@ fn resolve_or_create_foreign_method_entry(
     ident_key: &FunctionPathKey,
     rows: &[ForeignMethodRow],
     return_someval: &crate::annotator::model::SomeValue,
-    argtype_indices: &[usize],
+    specialization: &StubSpecialization,
 ) -> Option<Rc<FunctionEntry>> {
     let signature = rows.first()?.1.clone();
     let store = registry.function_graphs();
@@ -8399,7 +8465,7 @@ fn resolve_or_create_foreign_method_entry(
             ident_key,
             signature,
             return_someval.clone(),
-            argtype_indices,
+            specialization,
         ));
     }
     for (spelling, spelling_sig, ..) in rows {
@@ -8409,7 +8475,7 @@ fn resolve_or_create_foreign_method_entry(
                 spelling,
                 spelling_sig.clone(),
                 return_someval.clone(),
-                argtype_indices,
+                specialization,
             ));
         }
     }
@@ -8468,6 +8534,9 @@ fn foreign_opaque_method_return_shell(
         // rlist.py ListRepr / listdef.py ListDef: project a list-family
         // root as SomeList. Interning it would mint a ClassDef.
         let projected = bk.project_struct_field_type(root);
+        if crate::front::std_identity::registry_ty_is_raw_ptr(root) {
+            return Some(projected);
+        }
         if matches!(
             projected,
             crate::annotator::model::SomeValue::List(_)
@@ -18835,7 +18904,7 @@ mod tests {
                     result.clone(),
                     mutex_identity.clone(),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
                 (
                     mutex_new.clone(),
@@ -18843,7 +18912,7 @@ mod tests {
                     result.clone(),
                     mutex_identity,
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
                 (
                     vec!["HashMap".into(), "new".into()],
@@ -18851,7 +18920,7 @@ mod tests {
                     result.clone(),
                     crate::parse::CallPath::from_segments(["foreign", "HashMap", "new"]),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
             ],
         );
@@ -18877,7 +18946,7 @@ mod tests {
                 result.clone(),
                 get_or_init.clone(),
                 false,
-                vec![1],
+                StubSpecialization::Argtype(vec![1]),
             )],
         );
         let once = registry
@@ -19079,6 +19148,59 @@ mod tests {
             "majit_translate::translator::rtyper::module::ll_os",
             None
         ));
+    }
+
+    /// The instantiations of a residual generic function have a graph each
+    /// and one address, which the residual call finds by the function's name.
+    /// An `__inst_` path is a function of its own.
+    #[test]
+    fn residual_instantiations_keep_the_name_of_the_function() {
+        use crate::annotator::model::{SomeBool, SomeInteger, SomeValue};
+        use crate::translator::rtyper::lltypesystem::lltype;
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let mut graph = empty_return_graph("fixture::probe");
+        let arg = graph.alloc_value_var();
+        graph.block_mut(graph.startblock).inputargs.push(arg);
+        graph.func.jit_look_inside = Some(false);
+        graph.hints = vec!["residual_specialize:argtype(0)".into()];
+        graph.return_type = Some("bool".into());
+        let path = crate::parse::CallPath::from_segments(["fixture", "probe"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        graphs.insert(path.clone(), graph);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry).unwrap();
+
+        let funcptr_name = |key: FunctionPathKey, arg: SomeValue| {
+            let entry = registry.lookup(&key).expect("registered");
+            let pygraph = entry
+                .function_desc
+                .borrow()
+                .specialize(&mut vec![Some(arg)], None)
+                .unwrap()
+                .expect_graph()
+                .unwrap();
+            let ty = lltype::FuncType {
+                args: vec![LowLevelType::Signed],
+                result: LowLevelType::Bool,
+                _id: Default::default(),
+            };
+            let ptr = lltype::functionptr_for_graph_with_type(&pygraph.graph, ty);
+            let lltype::_ptr_obj::Func(func) = ptr._obj().unwrap() else {
+                panic!("a function pointer")
+            };
+            let graph_name = pygraph.graph.borrow().name.clone();
+            (graph_name, func._name.clone())
+        };
+        let int = SomeValue::Integer(SomeInteger::default());
+        let probe = || FunctionPathKey::from(&path);
+        let (int_graph, int_name) = funcptr_name(probe(), int.clone());
+        let (bool_graph, bool_name) = funcptr_name(probe(), SomeValue::Bool(SomeBool::new()));
+        assert_ne!(int_graph, bool_graph);
+        assert_eq!(int_name, "fixture::probe");
+        assert_eq!(bool_name, "fixture::probe");
+
+        let inst = FunctionPathKey::from_segments(["fixture", "probe__inst_i64"]);
+        assert_eq!(funcptr_name(inst, int).1, "probe__inst_i64");
     }
 
     /// `extregistry.lookup`: a second `install_source_graph` of an
@@ -32173,7 +32295,7 @@ mod tests {
     fn pointer_atomic_argtype_row(
         leaf: &str,
     ) -> (&'static [&'static str], &'static [&'static str], usize) {
-        ATOMIC_PTR_ARGTYPE_EXTERNALS
+        ARGTYPE_RESULT_EXTERNALS
             .iter()
             .copied()
             .find(|(segments, _, _)| segments.last() == Some(&leaf))
@@ -32231,7 +32353,7 @@ mod tests {
         use crate::annotator::policy::Specializer;
 
         let (_ann, registry) = pointer_atomic_argtype_registry();
-        for (segments, argnames, argtype_index) in ATOMIC_PTR_ARGTYPE_EXTERNALS {
+        for (segments, argnames, argtype_index) in ARGTYPE_RESULT_EXTERNALS {
             let entry = registry
                 .lookup(&FunctionPathKey::from_segments(segments.iter().copied()))
                 .unwrap_or_else(|| panic!("{segments:?} must register"));
@@ -34531,7 +34653,7 @@ mod tests {
                 crate::model::ValueType::Int,
                 identity.clone(),
                 false,
-                Vec::new(),
+                StubSpecialization::Default,
             )],
         );
         let ident_entry = registry
@@ -34571,7 +34693,7 @@ mod tests {
                 crate::model::ValueType::Int,
                 identity_b.clone(),
                 false,
-                Vec::new(),
+                StubSpecialization::Default,
             )],
         );
         let display_entry = registry
@@ -34603,7 +34725,7 @@ mod tests {
                 ValueType::Unknown,
                 crate::parse::CallPath::from_segments(path),
                 false,
-                vec![0],
+                StubSpecialization::Argtype(vec![0]),
             )],
         );
         assert!(registry.lookup_registered(&key).is_none());
@@ -34645,7 +34767,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity.clone(),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
                 (
                     owner_leaf.clone(),
@@ -34653,7 +34775,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity.clone(),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
             ],
         );
@@ -34700,7 +34822,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity_a.clone(),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
                 (
                     shared.clone(),
@@ -34708,7 +34830,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity_b.clone(),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
                 (
                     harvest_b.clone(),
@@ -34716,7 +34838,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity_b.clone(),
                     false,
-                    Vec::new(),
+                    StubSpecialization::Default,
                 ),
             ],
         );

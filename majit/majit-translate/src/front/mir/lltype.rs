@@ -2286,7 +2286,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             };
             let can_be_none =
                 foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
-            let (signature, argtype_indices) = fundecl_stub_signature(fd, llbc, error_carrier);
+            let (signature, specialization) = fundecl_stub_signature(fd, llbc, error_carrier);
             // `registered_leaf` is `spec_leaf` when Charon instantiated
             // this FunDecl (`FunctionDesc.cachedgraph`). A bodyless
             // generic is one `register_external` per substitution
@@ -2310,7 +2310,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                     result_ty.clone(),
                     fun_decl_identity.clone(),
                     can_be_none,
-                    argtype_indices.clone(),
+                    specialization.clone(),
                 ));
             }
             out.push((
@@ -2319,7 +2319,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                 result_ty,
                 fun_decl_identity,
                 can_be_none,
-                argtype_indices,
+                specialization,
             ));
             continue;
         }
@@ -2331,14 +2331,14 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             };
             let can_be_none =
                 foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
-            let (signature, argtype_indices) = fundecl_stub_signature(fd, llbc, error_carrier);
+            let (signature, specialization) = fundecl_stub_signature(fd, llbc, error_carrier);
             out.push((
                 harvest,
                 signature,
                 result_ty,
                 registered_path_for_fun_decl(llbc, fd),
                 can_be_none,
-                argtype_indices,
+                specialization,
             ));
             continue;
         }
@@ -2380,31 +2380,54 @@ pub(in crate::front::mir) fn fundecl_stub_words(
 }
 
 /// The [`Signature`](crate::flowspace::argument::Signature) of the bodyless
-/// `fd`, and the arguments its declaration types by a type variable. Each
-/// instantiation of `F` in `fn f(init: F)` is a function of its own, so those
-/// arguments key `specialize.py` `specialize_argtype`.
+/// `fd`, and how its calls are specialized. Each instantiation of `F` in
+/// `fn f(init: F)` is a function of its own, so the arguments a type variable
+/// types key `specialize.py` `specialize_argtype`. A `Vec<T>` is one
+/// `knowntype` for every `T`; its item type is the key
+/// (`specialize_arglistitemtype`).
 #[cfg(any(test, feature = "mir-frontend"))]
-pub(in crate::front::mir) fn fundecl_stub_signature(
+pub(crate) fn fundecl_stub_signature(
     fd: &FunDecl,
     llbc: &Llbc,
     error_carrier: crate::ErrorCarrierSpec<'_>,
-) -> (crate::flowspace::argument::Signature, Vec<usize>) {
-    let is_type_var = |formal: usize| {
-        tyref_node(&fd.signature.inputs[formal], llbc)
-            .and_then(|node| strip_ty_wrappers(node, llbc))
+) -> (
+    crate::flowspace::argument::Signature,
+    crate::translator::rtyper::cutover::StubSpecialization,
+) {
+    use crate::translator::rtyper::cutover::StubSpecialization;
+    let is_type_var = |node: &serde_json::Value| {
+        strip_ty_wrappers(node, llbc)
             .is_some_and(|node| crate::front::clause_spec::type_var_index(node).is_some())
     };
+    let is_type_var_list = |formal: &TyRef| {
+        crate::front::semantic::is_list_family_spelling(&tyref_to_ast_string(formal, llbc))
+            && tyref_node(formal, llbc)
+                .and_then(|node| strip_ty_wrappers(node, llbc))
+                .and_then(|node| node.get("Adt")?.as_object())
+                .and_then(|adt| type_decl_ref_generics(adt, llbc)?.get("types")?.get(0))
+                .is_some_and(is_type_var)
+    };
     let words = fundecl_stub_words(fd, llbc, error_carrier);
-    let argtype_indices = words
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, formal))| is_type_var(*formal))
-        .map(|(word, _)| word)
-        .collect();
+    let words_typed = |accepts: &dyn Fn(&TyRef) -> bool| -> Vec<usize> {
+        words
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, formal))| accepts(&fd.signature.inputs[*formal]))
+            .map(|(word, _)| word)
+            .collect()
+    };
+    let argtypes = words_typed(&|ty| tyref_node(ty, llbc).is_some_and(is_type_var));
+    let specialization = if !argtypes.is_empty() {
+        StubSpecialization::Argtype(argtypes)
+    } else if let Some(&list) = words_typed(&is_type_var_list).first() {
+        StubSpecialization::ArgListItemType(list)
+    } else {
+        StubSpecialization::Default
+    };
     let argnames = words.into_iter().map(|(name, _)| name).collect();
     (
         crate::flowspace::argument::Signature::new(argnames, None, None),
-        argtype_indices,
+        specialization,
     )
 }
 
@@ -2436,10 +2459,20 @@ pub(in crate::front::mir) fn opaque_free_function_external(
     if !extracted && matches!(root.as_str(), "core" | "alloc" | "std") {
         return None;
     }
+    let output = &fd.signature.output;
     let result_ty = if !extracted && crate::front::clause_spec::decl_is_generic(fd) {
         ValueType::Unknown
+    } else if !extracted
+        && super::desugar::callee::tyref_is_raw_ptr_value(output, llbc)
+        && raw_ptr_opaque_pointee(output, llbc).is_none()
+        && !matches!(tyref_to_value_type(output, llbc), ValueType::Str)
+    {
+        // The pointer is typed as a struct field that holds it is. One to an
+        // Opaque TypeDecl is typed by its `_copaque_` declaration below, and
+        // one to a string is the string.
+        ValueType::Ref(Some(tyref_to_ast_string(output, llbc)))
     } else {
-        foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?
+        foreign_opaque_method_result_valuetype(output, llbc, struct_fields)?
     };
     let can_be_none = foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
     let segments: Vec<String> = fd
@@ -2448,14 +2481,14 @@ pub(in crate::front::mir) fn opaque_free_function_external(
         .split("::")
         .map(str::to_string)
         .collect();
-    let (signature, argtype_indices) = fundecl_stub_signature(fd, llbc, error_carrier);
+    let (signature, specialization) = fundecl_stub_signature(fd, llbc, error_carrier);
     Some((
         segments,
         signature,
         result_ty,
         registered_path_for_fun_decl(llbc, fd),
         can_be_none,
-        argtype_indices,
+        specialization,
     ))
 }
 
@@ -6022,6 +6055,15 @@ pub(in crate::front::mir) fn raw_ptr_nongc_adt_is_int_bank(
     })
 }
 
+/// The Opaque TypeDecl a `RawPtr` points to.
+fn raw_ptr_opaque_pointee<'a>(ty: &'a TyRef, llbc: &'a Llbc) -> Option<&'a serde_json::Value> {
+    let node = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
+    let pointee = node.as_object()?.get("RawPtr")?.as_array()?.first()?;
+    let pointee = strip_ty_wrappers(pointee, llbc)?;
+    let td = llbc.type_by_id(adt_node_def_id(pointee)?)?;
+    matches!(td.kind, TypeDeclKind::Opaque).then_some(pointee)
+}
+
 /// Whether a `RawPtr` peels to a harvested Opaque TypeDecl
 /// (`rffi.py` `COpaquePtr`). A flavor-raw Struct is not this arm:
 /// [`flavor_raw_pointer_class_root`] paints it `Ref(Some(root))`.
@@ -6030,24 +6072,8 @@ fn raw_ptr_flavor_raw_pointee_is_opaque(
     llbc: &Llbc,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) -> bool {
-    let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc)) else {
-        return false;
-    };
-    let Some(pointee) = node
-        .as_object()
-        .and_then(|obj| obj.get("RawPtr"))
-        .and_then(serde_json::Value::as_array)
-        .and_then(|args| args.first())
-        .and_then(|pointee| strip_ty_wrappers(pointee, llbc))
-    else {
-        return false;
-    };
-    if !flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
-        return false;
-    }
-    adt_node_def_id(pointee)
-        .and_then(|id| llbc.type_by_id(id))
-        .is_some_and(|td| matches!(td.kind, TypeDeclKind::Opaque))
+    raw_ptr_opaque_pointee(ty, llbc)
+        .is_some_and(|pointee| flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs))
 }
 
 pub(in crate::front::mir) fn tyref_to_value_type_with(
@@ -9092,7 +9118,11 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     {
         return None;
     }
-    if let Some(root) = registered_gc_ptr_class_root_with(
+    // A `GcArray` result is named by the declared struct, as the casts of a
+    // lowered body name it: the ITEM comes from the struct's own tail
+    // (`Bookkeeper.project_struct_field_type`), and a second spelling of
+    // the array would be a class of its own.
+    if let Some((root, _)) = registered_gc_ptr_owner_with(
         ty,
         llbc,
         no_tombstoned_leaves(),
@@ -16393,6 +16423,25 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) -> Option<String> {
+    let (owner, array_id) = registered_gc_ptr_owner_with(
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    )?;
+    Some(array_id.unwrap_or(owner))
+}
+
+/// The declared struct behind [`registered_gc_ptr_class_root_with`], and the
+/// ARRAY identity that stands for it when the struct is a `GcArray`.
+fn registered_gc_ptr_owner_with(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Option<(String, Option<String>)> {
     if ty_is_raw_address(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
         return None;
     }
@@ -16426,15 +16475,13 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
         if !gc_struct_ids.contains(&sid) {
             return None;
         }
-        if let Some(array_id) = adt_node_scalar_flexible_gcarray_array_type_id(
+        let array_id = adt_node_scalar_flexible_gcarray_array_type_id(
             pointee,
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,
-        ) {
-            return Some(array_id);
-        }
-        return Some(root);
+        );
+        return Some((root, array_id));
     }
     let pointee = one_level_pointer_pointee(node, llbc)?;
     let pointee = strip_ty_wrappers(pointee.as_ref(), llbc)?;
@@ -16446,19 +16493,17 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
     if !struct_id_is_declared_gc(gc_struct_ids, sid, name) {
         return None;
     }
-    if let Some(array_id) = adt_node_scalar_flexible_gcarray_array_type_id(
-        pointee,
-        llbc,
-        gc_struct_ids,
-        raw_alloc_flavor_structs,
-    ) {
-        return Some(array_id);
-    }
     let root = adt_node_class_root_with(pointee, llbc, tombstoned)?;
     if crate::annotator::bookkeeper::is_gcref_type_spelling(&root) {
         return None;
     }
-    Some(root)
+    let array_id = adt_node_scalar_flexible_gcarray_array_type_id(
+        pointee,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    );
+    Some((root, array_id))
 }
 
 /// STR family or a registered GC struct (`GcType` / first-field ancestor).

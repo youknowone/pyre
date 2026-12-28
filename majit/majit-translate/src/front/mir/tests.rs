@@ -66413,6 +66413,75 @@ fn format_string_as_bytes_into_window_param_binds_the_str() {
     );
 }
 
+/// `String::new` ends one block and `as_bytes` reads its result in the next:
+/// the window is the header's two words there as well.
+#[test]
+fn heap_string_as_bytes_after_a_block_boundary_is_the_header_pair() {
+    let string = string_adt();
+    let unit = unit_ty();
+    let shared = ref_string("Shared");
+    let window = window_shared_slice();
+    let slice = window_slice();
+    let name = "heap_string_as_bytes_next_block";
+    let graph = lower_owned_concat(
+        name,
+        vec![string_decl()],
+        vec![
+            subject_decl(
+                name,
+                0,
+                vec![],
+                unit.clone(),
+                vec![
+                    local_of(0, &unit),
+                    local_of(1, &string),
+                    local_of(2, &shared),
+                    local_of(3, &window),
+                    local_of(4, &window),
+                ],
+                vec![
+                    bb(vec![], call_term(1, vec![], place_of(1, &string), 1, 4)),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(2, &shared),
+                            ref_rvalue(place_of(1, &string), "Shared"),
+                        )],
+                        call_term(
+                            3,
+                            vec![move_op(place_of(2, &shared))],
+                            place_of(3, &window),
+                            2,
+                            4,
+                        ),
+                    ),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(4, &window),
+                            ref_rvalue(deref_place(3, &window, &slice), "Shared"),
+                        )],
+                        call_term(
+                            2,
+                            vec![move_op(place_of(4, &window))],
+                            place_of(0, &unit),
+                            3,
+                            4,
+                        ),
+                    ),
+                    bb(vec![], json!("Return")),
+                    bb(vec![], json!("UnwindResume")),
+                ],
+            ),
+            string_new_decl(),
+            opaque_decl(2, &["fixture", "g"], vec![window], unit),
+            string_as_bytes_decl(),
+        ],
+    );
+    assert!(
+        !has_path_leaf(&graph, "as_bytes"),
+        "the window must be read off the String header: {graph:#?}"
+    );
+}
+
 /// The `String` local is also defined by `String::new` on another
 /// `If` arm, so it is not a format_str local: the codewriter picks the
 /// layout the window words are read from.

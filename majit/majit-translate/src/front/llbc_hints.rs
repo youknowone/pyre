@@ -357,6 +357,25 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                     push_hint(&mut out, key, "dont_look_inside");
                 }
             }
+            if crate::front::clause_spec::decl_is_generic(fd)
+                // The carrier only decides whether a `Result<&[T], E>` argument
+                // is two words.
+                && let Some(annspecialcase) = crate::front::mir::fundecl_stub_signature(
+                    fd,
+                    llbc,
+                    crate::ErrorCarrierSpec::default(),
+                )
+                .1
+                .annspecialcase()
+            {
+                let hint = format!(
+                    "{}{annspecialcase}",
+                    crate::translator::rtyper::cutover::RESIDUAL_HINT_PREFIX
+                );
+                for key in fun_decl_hint_keys(llbc, fd) {
+                    push_hint(&mut out, key, &hint);
+                }
+            }
             // Impl-method instantiations are keyed `{owner}::{leaf}` /
             // `{owner}::{leaf}::<T, U>` (`fun_decl_hint_keys`), not Charon's
             // `<Impl>` name_path. Feed those keys to the memo copy so a

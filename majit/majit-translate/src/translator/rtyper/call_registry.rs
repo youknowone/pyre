@@ -76,6 +76,7 @@ use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCal
 use crate::flowspace::pygraph::PyGraph;
 use crate::model::{FunctionGraph, PrebuiltConst, PrebuiltGlobalKey};
 use crate::parse::{CallPath, GraphSpecialization};
+use crate::translator::rtyper::cutover::StubSpecialization;
 use crate::translator::rtyper::error::TyperError;
 
 /// Stable hashable key for a function path.
@@ -678,10 +679,10 @@ pub struct CallRegistry {
     /// (`find_global` → `const(value)`). Keyed by artefact identity so
     /// the bookkeeper and reprs share that object.
     prebuilt_globals: RefCell<IndexMap<PrebuiltGlobalKey, ConstValue>>,
-    /// Generic functions with no body in any artefact, with the arguments a
-    /// type variable declares (`extregistry.py` `EXT_REGISTRY_BY_VALUE`).
+    /// Generic functions with no body in any artefact, with how their calls
+    /// are specialized (`extregistry.py` `EXT_REGISTRY_BY_VALUE`).
     /// `cutover::generic_external_entry` makes the entry of a call.
-    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, Vec<usize>)>>,
+    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, StubSpecialization)>>,
     /// `JitPolicy.look_inside_function`. A function `look_inside_graph` does
     /// not see gets no jitcode, so its body is not annotated either
     /// (`cutover::install_source_graph`). `None` until `find_all_graphs` has
@@ -1581,18 +1582,18 @@ impl CallRegistry {
         &self,
         key: FunctionPathKey,
         signature: Signature,
-        argtype_indices: Vec<usize>,
+        specialization: StubSpecialization,
     ) {
         self.generic_externals
             .borrow_mut()
             .entry(key)
-            .or_insert((signature, argtype_indices));
+            .or_insert((signature, specialization));
     }
 
     pub(crate) fn generic_external(
         &self,
         key: &FunctionPathKey,
-    ) -> Option<(Signature, Vec<usize>)> {
+    ) -> Option<(Signature, StubSpecialization)> {
         self.generic_externals.borrow().get(key).cloned()
     }
 

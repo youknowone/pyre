@@ -7157,7 +7157,7 @@ mod tests {
                     ValueType::Int,
                     identity.clone(),
                     false,
-                    Vec::new(),
+                    Default::default(),
                 ),
                 (
                     owner_leaf,
@@ -7165,7 +7165,7 @@ mod tests {
                     ValueType::Int,
                     identity.clone(),
                     false,
-                    Vec::new(),
+                    Default::default(),
                 ),
             ],
         );

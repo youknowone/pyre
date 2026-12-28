@@ -13475,6 +13475,7 @@ pub use self::gcroot::{
     shadow_stack_erase_status,
 };
 pub(crate) use self::lltype::fieldless_enum_path;
+pub(crate) use self::lltype::fundecl_stub_signature;
 #[cfg(test)]
 pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
 pub(crate) use self::lltype::is_refcount_header_instantiation;

@@ -18441,10 +18441,24 @@ fn foreign_opaque_hashmap_get_mut_scalar_is_not_harvested() {
 /// standard library's functions are hand-written rows.
 #[test]
 fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
+    use crate::translator::rtyper::cutover::StubSpecialization;
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let bytes = serde_json::json!({"Ref": ["Erased", {"Slice": [u8_ty, null]}, "Shared"]});
     let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let raw = serde_json::json!({"RawPtr": [u8_ty, "Mut"]});
+    let name = serde_json::json!({"Ref": [
+        "Erased",
+        {"Adt": {"builtin": "Str", "generics": window_empty_generics()}},
+        "Shared",
+    ]});
+    let list = serde_json::json!({"Ref": [
+        "Erased",
+        {"Adt": {"id": 0, "generics": {
+            "regions": [], "types": [type_var], "const_generics": [], "trait_refs": [],
+        }}},
+        "Shared",
+    ]});
     let opaque = |def_id: u64, path: &[&str], inputs: serde_json::Value| {
         let name: Vec<_> = path.iter().map(|segment| ident(segment)).collect();
         serde_json::json!({
@@ -18459,14 +18473,25 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
         &["helper", "visit"],
         serde_json::json!([usize_ty, type_var]),
     );
-    generic["generics"] = serde_json::json!({"types": [{"index": 0, "name": "F"}]});
+    let type_params = serde_json::json!({"types": [{"index": 0, "name": "F"}]});
+    generic["generics"] = type_params.clone();
+    let mut open = opaque(3, &["helper", "open"], serde_json::json!([]));
+    open["signature"] = mir_json::signature(serde_json::json!([]), &raw);
+    let mut name_of = opaque(4, &["helper", "name"], serde_json::json!([]));
+    name_of["signature"] = mir_json::signature(serde_json::json!([usize_ty]), &name);
+    let mut same = opaque(5, &["helper", "same"], serde_json::json!([list, list]));
+    same["generics"] = type_params;
     let file = mir_json::krate(
         "fixture",
         serde_json::json!({
+            "type_decls": [type_decl_struct(0, &["alloc", "vec", "Vec"], vec![])],
             "fun_decls": [
                 opaque(0, &["helper", "codec", "measure"], serde_json::json!([bytes, usize_ty])),
                 opaque(1, &["core", "hint", "measure"], serde_json::json!([usize_ty])),
                 generic,
+                open,
+                name_of,
+                same,
             ],
         }),
     );
@@ -18477,21 +18502,33 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
         None,
     );
     let [
-        (segments, signature, result_ty, _, _, argtype_indices),
-        (visit, visit_signature, visit_result, _, _, visit_argtypes),
+        (segments, signature, result_ty, _, _, specialization),
+        (visit, visit_signature, visit_result, _, _, visit_specialization),
+        (_, _, open_result, ..),
+        (_, _, name_result, ..),
+        (_, _, _, _, _, same_specialization),
     ] = harvested.as_slice()
     else {
-        panic!("only the two helpers are harvested: {harvested:?}");
+        panic!("only the helpers are harvested: {harvested:?}");
     };
     assert_eq!(segments.join("::"), "helper::codec::measure");
     assert_eq!(signature.argnames, ["arg0", "arg0_len", "arg1"]);
     assert_eq!(*result_ty, crate::model::ValueType::Unsigned);
-    assert!(argtype_indices.is_empty());
+    assert_eq!(*specialization, StubSpecialization::Default);
 
     assert_eq!(visit.join("::"), "helper::visit");
     assert_eq!(visit_signature.argnames, ["arg0", "arg1"]);
     assert_eq!(*visit_result, crate::model::ValueType::Unknown);
-    assert_eq!(*visit_argtypes, [1]);
+    assert_eq!(*visit_specialization, StubSpecialization::Argtype(vec![1]));
+
+    // A raw pointer keeps the spelling of a field that holds it, and a
+    // `&str` is a string.
+    assert_eq!(
+        *open_result,
+        crate::model::ValueType::Ref(Some("*mut u8".into()))
+    );
+    assert_eq!(*name_result, crate::model::ValueType::Str);
+    assert_eq!(*same_specialization, StubSpecialization::ArgListItemType(0));
 }
 
 #[test]
@@ -41886,6 +41923,21 @@ fn declared_gc_scalar_gcarray_header_is_not_an_instance() {
         tyref_to_value_type_with(&ptr_ty(0), &llbc, tomb, &gc, flavors, None),
         ValueType::Ref(Some(LIST_INT_ITEMS_ARRAY.to_string())),
         "pointer dest is GcArray<i64>"
+    );
+    let spec = crate::ErrorCarrierSpec::default();
+    assert_eq!(
+        super::dont_look_inside_return_class_root(
+            &ptr_ty(0),
+            &llbc,
+            spec,
+            tomb,
+            &gc,
+            flavors,
+            None
+        )
+        .as_deref(),
+        Some("lltypesystem::rlist::ItemsHeader"),
+        "a declared result names the struct, as a cast in a lowered body does"
     );
     assert!(
         tyref_interned_as_gc_instance(&named, &llbc, &gc, flavors),
