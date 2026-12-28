@@ -20569,15 +20569,15 @@ impl<'a> Transformer<'a> {
         // if the call can raise or may call jitcodes.
         // jtransform.py: `handle_regular_indirect_call` passes
         // `may_call_jitcodes=True`, which forces a trailing `-live-`.
-        let convert_rust_heap_string = indirect_targets.is_none()
+        let returns_rust_heap_string = indirect_targets.is_none()
             && self.residual_call_needs_rust_heap_string_to_str(target, result_ty);
         let mut descriptor = descriptor;
-        if convert_rust_heap_string {
-            // The trampoline's `write_raw_owned_header` is
-            // `raw_malloc_varsize_char` (`support.py`
-            // `build_raw_malloc_varsize_builder` / `rffi.py`
-            // `MakeEntry.specialize_call`). A descr that cannot raise
-            // would omit `-live-` / `GUARD_NO_EXCEPTION`
+        if returns_rust_heap_string {
+            // The trampoline's `write_raw_owned_header` and a generated
+            // adapter's `alloc_utf8_payload` both allocate and can raise
+            // MemoryError (`support.py` `build_raw_malloc_varsize_builder`
+            // / `rffi.py` `MakeEntry.specialize_call`). A descr that
+            // cannot raise would omit `-live-` / `GUARD_NO_EXCEPTION`
             // (`effectinfo.py` `check_can_raise`). Upgrade after
             // `getcalldescr`: passing `EF_CAN_RAISE` into getcalldescr
             // for an elidable callee panics.
@@ -20586,7 +20586,7 @@ impl<'a> Transformer<'a> {
             );
         }
         let can_raise = descriptor.extra_info.check_can_raise(false) || indirect_targets.is_some();
-        let published = self
+        let target_published = self
             .callcontrol
             .as_deref()
             .is_some_and(|cc| !cc.fnaddr_binding_for_target(target).symbolic);
@@ -20596,12 +20596,22 @@ impl<'a> Transformer<'a> {
         // (`core::ptr::write_bytes` for every byte instance) keeps that
         // Constant instead of an unbound instance hash.
         let instance_path = instance_path.filter(|path| {
-            !published
+            !target_published
                 || self
                     .callcontrol
                     .as_deref()
                     .is_some_and(|cc| !cc.fnaddr_binding_for_path(path).symbolic)
         });
+        // Header conversion is for the address that is actually called: a
+        // generic instance with its own published trampoline, or the
+        // uninstantiated target when that is the Constant.
+        let published = match instance_path.as_ref() {
+            Some(path) => self
+                .callcontrol
+                .as_deref()
+                .is_some_and(|cc| !cc.fnaddr_binding_for_path(path).symbolic),
+            None => target_published,
+        };
         let funcptr = if instance_path.is_none() && published {
             CallFuncPtr::Target(target.clone())
         } else {
@@ -20643,12 +20653,14 @@ impl<'a> Transformer<'a> {
         }
         // `rstr.py` `StringRepr.lowleveltype` is `Ptr(STR)` even when this
         // call is residual (`policy.py` `JitPolicy.look_inside_graph` does
-        // not change representation). Native ABI is still rust-heap
-        // `String`; `helper_return_to_i64` moves it into a
-        // `write_raw_owned_header` CHAR header. Convert once here with the
+        // not change representation). A published trampoline
+        // (`helper_return_to_i64`) moves the rust-heap `String` into a
+        // `write_raw_owned_header` CHAR header; convert once here with the
         // owning helper (`jit_ll_str_from_owned_rust_string`): copy into
-        // STR, drop the `String`, free the header. Leftover `str()` keeps
-        // the borrowed helper.
+        // STR, drop the `String`, free the header. A generated adapter
+        // returns STR already (`ResultConversion::StringToStr`), so the
+        // conversion is only for that published header. Leftover `str()`
+        // keeps the borrowed helper.
         //
         // The conversion ops are appended here so `rewrite_operation`
         // still sees one residual. `optimize_block` then peels them onto
@@ -20658,7 +20670,7 @@ impl<'a> Transformer<'a> {
         // `handle_exception_in_frame` still finds `catch_exception`
         // adjacent after one `-live-`. On the exception successor no
         // header exists (the trampoline did not return), so nothing leaks.
-        if convert_rust_heap_string {
+        if returns_rust_heap_string && published {
             if self.config.rust_string_owned_helper.is_empty() {
                 return self.abort_unwired_ref_result(op);
             }
@@ -20703,6 +20715,12 @@ impl<'a> Transformer<'a> {
                 result: None,
                 kind: OpKind::live(),
             });
+        } else if returns_rust_heap_string {
+            if let Some(result) = op.result.as_ref() {
+                result.set_concretetype(Some(
+                    crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
+                ));
+            }
         }
         RewriteResult::Replace(ops)
     }
@@ -34373,8 +34391,7 @@ mod tests {
     /// (`rffi.py` `MakeEntry.specialize_call`). A CannotRaise descr would
     /// omit `-live-` / `GUARD_NO_EXCEPTION` (`effectinfo.py`
     /// `check_can_raise`).
-    #[test]
-    fn rust_heap_string_residual_header_malloc_can_raise() {
+    fn rust_heap_string_residual_ops(published: bool) -> Vec<crate::model::SpaceOperation> {
         let mut callee = FunctionGraph::new("ll_string_new");
         callee.return_is_str = true;
         callee.return_class_root = Some("String".into());
@@ -34383,6 +34400,12 @@ mod tests {
             crate::parse::CallPath::from_segments(["ll_string_new"]),
             callee,
         );
+        if published {
+            cc.register_function_fnaddr(
+                crate::parse::CallPath::from_segments(["ll_string_new"]),
+                0x1000,
+            );
+        }
 
         let mut graph = FunctionGraph::new("wrap");
         let result_var = graph
@@ -34428,6 +34451,12 @@ mod tests {
         ) else {
             panic!("jtransform.py handle_residual_call replaces the direct_call");
         };
+        ops
+    }
+
+    #[test]
+    fn rust_heap_string_residual_header_malloc_can_raise() {
+        let ops = rust_heap_string_residual_ops(true);
 
         let residual_idxs: Vec<usize> = ops
             .iter()
@@ -34468,6 +34497,39 @@ mod tests {
                     if path == "jit_ll_str_from_owned_rust_string"
             )),
             "conversion helper is the owned residual: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn unpublished_rust_heap_string_residual_returns_str_without_header_conversion() {
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        let ops = rust_heap_string_residual_ops(false);
+
+        let residual_idxs: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op.kind, OpKind::CallResidual { .. }).then_some(i))
+            .collect();
+        assert_eq!(
+            residual_idxs.len(),
+            1,
+            "generated adapter returns STR; one CallResidual: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::ConstFnAddr { path, .. }
+                    if path == "jit_ll_str_from_owned_rust_string"
+            )),
+            "unpublished entry is not converted from a header: {ops:?}"
+        );
+        assert_eq!(
+            ops[residual_idxs[0]]
+                .result
+                .as_ref()
+                .and_then(|v| v.concretetype()),
+            Some(STRPTR.clone()),
+            "unpublished adapter result is STRPTR: {ops:?}"
         );
     }
 

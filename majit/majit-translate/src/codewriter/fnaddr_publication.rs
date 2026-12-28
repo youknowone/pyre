@@ -169,13 +169,14 @@ pub enum ResultConversion {
     /// calldescr result is an Int: `RustVecRepr` represents the vector by
     /// that header's address, and `ll_vec_free_*` releases it.
     VecHeader,
-    /// Owned `String` moved into a raw three-word header, the word a
-    /// `#[dont_look_inside]` trampoline returns (`helper_return_to_i64`).
-    /// `jtransform.py` `handle_residual_call` reads a residual `String`
-    /// result as that header, whichever entry published the callee.
+    /// Owned `String` moved into a raw three-word header, for a graph whose
+    /// calldescr result is an Int: `helper_return_to_i64` returns that
+    /// header's address. `jtransform.py` `handle_residual_call` converts
+    /// a published trampoline's header into STR.
     StringHeader,
-    /// `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`, and an owned `String`
-    /// inside an `Option` or an rtyped shell.
+    /// `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`, an owned `String` under
+    /// a Ref calldescr class (`rstr.py` `StringRepr.lowleveltype`), and an
+    /// owned `String` inside an `Option` or an rtyped shell.
     StringToStr {
         wtf8: bool,
         owned: bool,
@@ -1031,11 +1032,12 @@ fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static st
 
 /// Word-sized calldescr class. `'i'` is what an unlowered `Vec`/`String`
 /// graph records (`getkind` of the native owner): its callers read the word
-/// as the address of the native header. A `Vec` under `'i'` is moved into
-/// that raw header ([`ResultConversion::VecHeader`]), and a `String` under
-/// any class ([`ResultConversion::StringHeader`]); [`gc_result_class`]
-/// admits no GC list/STR/`TUPLE` (`rlist.py` / `rstr.py` / `rtuple.py`) for
-/// `'i'`.
+/// as the address of the native header. A `Vec` or `String` under `'i'` is
+/// moved into that raw header ([`ResultConversion::VecHeader`] /
+/// [`ResultConversion::StringHeader`]); any other word class boxes them as
+/// a GC list/STR ([`ResultConversion::VecToGcList`] /
+/// [`ResultConversion::StringToStr`]). [`gc_result_class`] admits no GC
+/// list/STR/`TUPLE` (`rlist.py` / `rstr.py` / `rtuple.py`) for `'i'`.
 fn is_word_result_class(class: char) -> bool {
     matches!(class, 'i' | 'r' | 'S')
 }
@@ -2074,7 +2076,13 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         return Err("ret-shape");
     }
     if is_string_adt(ty) && is_word_result_class(class) {
-        return Ok(ResultConversion::StringHeader);
+        if class == 'i' {
+            return Ok(ResultConversion::StringHeader);
+        }
+        return Ok(ResultConversion::StringToStr {
+            wtf8: false,
+            owned: true,
+        });
     }
     if is_wtf8buf_adt(ty) && is_word_result_class(class) {
         return Ok(ResultConversion::StringToStr {
@@ -6298,20 +6306,29 @@ mod tests {
     }
 
     #[test]
-    fn string_result_is_raw_header() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], string_ty(), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("String is one header word");
-        assert_eq!(plan.result, ResultConversion::StringHeader);
+    fn string_result_is_str_or_the_raw_header_of_an_int_class() {
+        let plan = |result| {
+            plan_adapter(&target(
+                "w>w",
+                decl(vec![raw_ptr()], string_ty(), false),
+                LoweredSignature {
+                    args: vec!['r'],
+                    result,
+                    exception_transformed: false,
+                    source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+                },
+                false,
+            ))
+            .expect("String is STR or one header word")
+        };
+        assert_eq!(plan('i').result, ResultConversion::StringHeader);
+        assert_eq!(
+            plan('r').result,
+            ResultConversion::StringToStr {
+                wtf8: false,
+                owned: true,
+            }
+        );
     }
 
     fn generic_decl(
