@@ -3285,7 +3285,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     register_pyre_class(
         &mut gc,
         &mut pytype_to_tid,
-        <pyre_object::typedef::GetSetProperty
+        <pyre_interpreter::typedef::GetSetProperty
             as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR,
     );
     // resume.py allocate_array(length, arraydescr, clear)

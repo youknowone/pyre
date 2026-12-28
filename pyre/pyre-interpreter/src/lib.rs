@@ -1419,6 +1419,11 @@ pub fn all_foreign_pytypes() -> &'static [(
             &crate::pytraceback::PYTRACEBACK_TYPE,
             &pyre_object::W_ROOT_TYPE,
         ),
+        // `pypy/interpreter/typedef.py GetSetProperty.typedef`.
+        (
+            &crate::typedef::GETSET_DESCRIPTOR_TYPE,
+            &pyre_object::W_ROOT_TYPE,
+        ),
     ];
     PYTYPES
 }
@@ -1459,6 +1464,7 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
         subclass_range_alias(14, &crate::function::METHOD_DESCRIPTOR_TYPE),
         subclass_range_alias(14, &crate::function::SLOT_WRAPPER_TYPE),
         subclass_range_alias(37, &crate::pyframe::FRAME_TYPE),
+        subclass_range_alias(40, &crate::typedef::GETSET_DESCRIPTOR_TYPE),
         subclass_range_alias(43, &crate::pycode::CODE_TYPE),
         subclass_range_alias(44, &crate::pytraceback::PYTRACEBACK_TYPE),
         // `_random.Random` and `_pickle`'s picklers and memo proxies live in

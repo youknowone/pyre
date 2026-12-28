@@ -2286,7 +2286,7 @@ pub unsafe fn w_frozendict_copy_from(obj: PyObjectRef) -> PyObjectRef {
 /// the translator is not there to reload the local. A moving nursery birth
 /// leaves `init` holding the corpse; `w_dict_setitem_str` then reads
 /// poison (`posix.DirEntry` under `PYPY_GC_NURSERY=1`). Young-nonmoving
-/// keeps the header address stable the way [`w_getset_property_new`] does.
+/// keeps the header address stable the way `w_getset_property_new` does.
 #[majit_macros::dont_look_inside]
 pub fn w_dict_new_nonmoving() -> PyObjectRef {
     let value = W_DictObject {

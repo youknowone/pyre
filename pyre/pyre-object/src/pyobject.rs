@@ -1748,14 +1748,6 @@ pub fn all_foreign_pytypes() -> &'static [(&'static PyType, &'static PyType)] {
         (&crate::dictmultiobject::DICT_KEYS_TYPE, &W_ROOT_TYPE),
         (&crate::dictmultiobject::DICT_VALUES_TYPE, &W_ROOT_TYPE),
         (&crate::dictmultiobject::DICT_ITEMS_TYPE, &W_ROOT_TYPE),
-        // `pypy/interpreter/typedef.py GetSetProperty.typedef`.
-        // Registered in the foreign-pytype loop so the `instantiate`
-        // back-pointer is set before the first GetSetProperty
-        // allocation runs (typedef.rs::getset_descriptor_type forces
-        // it for the W_TypeObject side, but the static PyType also
-        // needs the foreign-loop entry to seed pytype_to_tid for the
-        // GC vtable lookup).
-        (&crate::typedef::GETSET_DESCRIPTOR_TYPE, &W_ROOT_TYPE),
         // Appended at the TAIL: inserting mid-list would shift the
         // positionally-assigned type ids of every following entry,
         // silently breaking GuardClass / pytype_to_tid lookups.  The
@@ -1927,7 +1919,6 @@ pub fn all_subclass_range_aliases() -> Vec<SubclassRangeAlias> {
         subclass_range_alias(36, &MODULE_TYPE),
         subclass_range_alias(38, &MAPPING_PROXY_TYPE),
         // The dict view aliases are at the interpreter tail, with their own ids.
-        subclass_range_alias(40, &crate::typedef::GETSET_DESCRIPTOR_TYPE),
         subclass_range_alias(45, &NONE_TYPE),
         subclass_range_alias(46, &NOTIMPLEMENTED_TYPE),
         subclass_range_alias(47, &ELLIPSIS_TYPE),

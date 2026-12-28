@@ -12135,11 +12135,17 @@ fn install_exception_getsets(ns: PyObjectRef, class_name: &str) {
     let _ = pyre_object::gc_roots::pin_root(ns);
     for attr in exception_typedef_attrs(class_name) {
         let (fget, fset, fdel) = exception_getset_for(attr);
-        type_ns_store(
-            ns_slot,
-            attr,
-            crate::typedef::make_getset_property_named(fget, fset, fdel, attr),
-        );
+        let descr = crate::typedef::make_getset_property_named(fget, fset, fdel, attr);
+        if *attr == "__cause__" {
+            unsafe {
+                crate::typedef::w_getset_set_accessors(
+                    descr,
+                    crate::typedef::exception_fget_cause,
+                    crate::typedef::exception_fset_cause,
+                )
+            };
+        }
+        type_ns_store(ns_slot, attr, descr);
     }
 }
 
