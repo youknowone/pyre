@@ -9783,7 +9783,7 @@ fn unpack_maybe_compile_and_run(
     Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>>,
     UnpackIterableContinue,
 > {
-    if greenkey.is_null() || w_iterator.is_null() || items.is_null() {
+    if w_iterator.is_null() || items.is_null() {
         return Ok(None);
     }
     let pin = majit_metainterp::GreenRefPin::pin_one(greenkey as usize);
@@ -9951,7 +9951,7 @@ fn list_extend_maybe_compile_and_run(
     if !driver_jit_enabled() {
         return Ok(None);
     }
-    if greenkey.is_null() || w_iterator.is_null() || w_list.is_null() {
+    if w_iterator.is_null() || w_list.is_null() {
         return Ok(None);
     }
     debug_assert_eq!(
@@ -10053,7 +10053,7 @@ fn update_set_merge_point_jit(
     if jit_disabled() {
         return None;
     }
-    if tp.is_null() || w_iter.is_null() || w_set.is_null() || w_item.is_null() {
+    if w_iter.is_null() || w_set.is_null() || w_item.is_null() {
         return None;
     }
     let roots = pyre_object::gc_roots::push_roots();
@@ -10161,7 +10161,7 @@ fn update_set_function_entry_jit(
     if jit_disabled() {
         return None;
     }
-    if tp.is_null() || w_iter.is_null() || w_set.is_null() || w_item.is_null() {
+    if w_iter.is_null() || w_set.is_null() || w_item.is_null() {
         return None;
     }
     let roots = pyre_object::gc_roots::push_roots();
@@ -10297,7 +10297,7 @@ fn filter_merge_point_jit(
     if !driver_jit_enabled() {
         return None;
     }
-    if greenkey.is_null() || w_iterable.is_null() {
+    if w_iterable.is_null() {
         return None;
     }
     debug_assert_eq!(
@@ -12548,7 +12548,6 @@ impl UnpackIterableContinue {
         let items_slot = red_int.get(2).copied()? as usize;
         if pyre_object::gc_roots::shadow_stack_get(root_base).is_null()
             || pyre_object::gc_roots::shadow_stack_get(items_slot).is_null()
-            || pyre_object::gc_roots::shadow_stack_get(root_base + 2).is_null()
         {
             return None;
         }
@@ -13269,8 +13268,7 @@ impl ListExtendContinue {
         } else {
             greenkey
         };
-        if greenkey.is_null()
-            || pyre_object::gc_roots::shadow_stack_get(root_base).is_null()
+        if pyre_object::gc_roots::shadow_stack_get(root_base).is_null()
             || pyre_object::gc_roots::shadow_stack_get(list_slot).is_null()
         {
             return None;
@@ -14232,7 +14230,10 @@ fn drive_update_set_trace(
     };
 
     use majit_metainterp::{JitState, TraceAction};
+    let mut restart: Option<(Vec<majit_ir::Value>, usize)> = None;
     loop {
+        // The latch below must speak for this walk only.
+        let _ = majit_metainterp::take_residual_committed();
         let drove =
             meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
 
@@ -14327,6 +14328,7 @@ fn drive_update_set_trace(
                         &sym,
                         &close_live,
                     );
+                    restart = Some((close_live, live_base));
                     continue;
                 }
                 majit_metainterp::CompileOutcome::Cancelled => {
@@ -14427,8 +14429,21 @@ fn drive_update_set_trace(
                 other => panic!("jd8 cancel_tracing: unexpected portal exit {other:?}"),
             }
         } else {
+            // `pyjitpl.py _compile_and_run_once` leaves an aborted walk only through
+            // `run_blackhole_interp_to_cancel_tracing`. Without a frame to resume, the
+            // merge point can be run again only while the walk has had no effect.
+            let committed = majit_metainterp::take_residual_committed();
             meta.abort_trace(false);
-            return None;
+            assert!(
+                !committed,
+                "update_set: the trace stopped after a call with effects and left no frame to resume"
+            );
+            drop(tracing_session);
+            drop(driver);
+            return restart.map(|(mut live, live_base)| {
+                refresh_close_live(&mut live, &roots, live_base);
+                update_set_continue_from_close_live(live, roots.get(base))
+            });
         }
     }
 }
@@ -17671,7 +17686,7 @@ fn unpackiterable_portal_runner(
     let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
     let items = pyre_object::gc_roots::shadow_stack_get(items_slot);
     assert!(
-        !greenkey.is_null() && !w_iterator.is_null() && !items.is_null(),
+        !w_iterator.is_null() && !items.is_null(),
         "unpackiterable portal runner: ContinueRunningNormally missing extracted reds \
          green_ref={} red_int={} red_ref={}",
         args.green_ref.len(),
@@ -17744,7 +17759,7 @@ fn list_extend_portal_runner(
     let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
     let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot);
     assert!(
-        !greenkey.is_null() && !w_iterator.is_null() && !w_list.is_null(),
+        !w_iterator.is_null() && !w_list.is_null(),
         "list_extend portal runner: ContinueRunningNormally missing extracted reds \
          green_int={} green_ref={} red_int={} red_ref={}",
         args.green_int.len(),
@@ -17865,7 +17880,7 @@ fn update_set_portal_runner(
     let (w_iter, w_set, w_item, wrap_hash_error) =
         pyre_jit_trace::update_set_state::update_set_portal_args(&args.red_int, &args.red_ref);
     assert!(
-        !tp.is_null() && !w_iter.is_null() && !w_set.is_null() && !w_item.is_null(),
+        !w_iter.is_null() && !w_set.is_null() && !w_item.is_null(),
         "update_set portal runner: ContinueRunningNormally missing extracted reds \
          green_int={} green_ref={} red_int={} red_ref={}",
         args.green_int.len(),
@@ -17953,7 +17968,7 @@ fn filter_portal_runner(
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(root_base);
     let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot);
     assert!(
-        !greenkey.is_null() && !w_iterable.is_null(),
+        !w_iterable.is_null(),
         "filter portal runner: ContinueRunningNormally missing extracted reds \
          green_int={} green_ref={} red_int={} red_ref={}",
         args.green_int.len(),
