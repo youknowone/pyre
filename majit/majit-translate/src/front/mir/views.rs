@@ -4765,17 +4765,21 @@ impl<'a> Lowering<'a> {
         let index = index?;
         let index = self.retype_word(mir_bb, index, &ValueType::Int, &ValueType::Unsigned);
         let iter_ty = self.body.locals.locals.get(iter).map(|loc| &loc.ty);
-        // Shared `Iter<[u8; N]>` / `Iter<u8>` yield the element's address
-        // in the byte buffer: `from_le_bytes` ArrayReads that pointer,
-        // and a later `*byte` is `raw_load`. Word-item `Iter` still loads
-        // the item below.
+        // Shared `Iter<[u8; N]>` yields the element's address in the byte
+        // buffer: `from_le_bytes` ArrayReads that pointer. `Iter<u8>`
+        // yields the loaded byte, as word-item `Iter` does below: a shared
+        // `&u8` is the value word and its `Deref` reads nothing.
         if let Some(n) = iter_ty.and_then(|ty| tyref_u8_array_iter_n(ty, self.llbc)) {
             let size = self.emit_const_uint(mir_bb, n);
             let offset = self.emit_uint_binop(mir_bb, "mul", index, size);
             return Ok(self.window_ptr_add(mir_bb, ptr, offset));
         }
         if iter_ty.is_some_and(|ty| tyref_is_u8_slice_iter(ty, self.llbc)) {
-            return Ok(self.window_ptr_add(mir_bb, ptr, index));
+            return Ok(if ref_kind_is_mut(payload_ty, self.llbc) {
+                self.window_ptr_add(mir_bb, ptr, index)
+            } else {
+                self.emit_window_raw_load(mir_bb, ptr, index)
+            });
         }
         // `IterMut` yields `&mut T`: the item's address in the slice buffer,
         // so a later `*slot = v` writes through `ptr`. Shared `Iter` yields

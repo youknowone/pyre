@@ -70063,6 +70063,40 @@ fn byte_window_contains_passes_items_length_and_item() {
     assert!(!graph_calls_leaf(&graph, "contains"), "{}", graph.dump());
 }
 
+/// `for &c in string` over a `&[u8]` window compares the loaded byte, not
+/// its address.
+#[test]
+fn byte_window_for_loop_loads_the_byte() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "remove_underscores")
+        .expect("lower remove_underscores");
+    let ops: Vec<&SpaceOperation> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
+    let bytes: Vec<&Variable> = ops
+        .iter()
+        .filter(|op| matches!(&op.kind, OpKind::RawLoad { itemsize: 1, .. }))
+        .filter_map(|op| op.result.as_ref())
+        .collect();
+    assert_eq!(bytes.len(), 1, "{}", graph.dump());
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::BinOp { op, lhs, .. }
+                if op == "eq" && lhs == bytes[0]
+        )),
+        "{}",
+        graph.dump()
+    );
+    assert!(
+        !graph_calls_leaf(&graph, "direct_ptradd"),
+        "{}",
+        graph.dump()
+    );
+}
+
 /// `for cp in rendered.code_points()` in `wtf8_display_string` moves the
 /// iterator into the loop variable; the move is not an instance cast.
 #[test]
