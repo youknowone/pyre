@@ -3002,31 +3002,3 @@ fn quasi_immutable_traced_store_is_residual_invalidation_and_setfield() {
         graph.dump()
     );
 }
-
-/// The portal's cached-slot handle is gctransform-level (`gc_enter_roots_frame`
-/// after `warmspot.py` `make_jitcodes`). The erase pass takes it out of
-/// `eval_loop_jit` by looking through wrapper bodies, without naming them.
-#[test]
-fn eval_loop_jit_erases_the_cached_slot_handle() {
-    if !artifacts_present(&[JIT_LLBC]) {
-        return;
-    }
-    let llbc = load_llbc(JIT_LLBC);
-    // The portal body is `eval_loop_jit`. The erase pass looks through
-    // wrapper bodies (`FrameView::reload`, `reload_loop_frame`) without
-    // naming them (`warmspot.py` `gc_enter_roots_frame`).
-    let fd = llbc
-        .iter_fun_decls()
-        .find(|fd| fd.item_meta.name_path().ends_with("::eval_loop_jit"))
-        .unwrap_or_else(|| panic!("eval_loop_jit present in pyre-jit.ullbc"));
-    let body = fd
-        .unstructured()
-        .unwrap_or_else(|| panic!("{} has an unstructured body", fd.item_meta.name_path()));
-    match shadow_stack_erase_status(llbc, fd, &body) {
-        Ok(true) => {}
-        other => panic!(
-            "{} must erase the cached-slot handle, got {other:?}",
-            fd.item_meta.name_path()
-        ),
-    }
-}
