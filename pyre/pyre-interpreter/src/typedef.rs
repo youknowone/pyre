@@ -3615,12 +3615,11 @@ fn new_typeobject_with_base_and_layout(
     ))
 }
 
-/// [`new_typeobject_with_base_and_layout`] for a type whose own type is not
-/// `type` — the `metaclass` a C extension names through `PyType_FromMetaclass`,
-/// and the metatype a static `PyTypeObject` declares in its `ob_type`.
+/// `W_TypeObject.__init__` for [`new_typeobject_with_metatype_and_layout`]:
+/// everything up to, but not including, `W_TypeObject.ready`.
 ///
-/// `PY_NULL` asks for `type`, which is what every builtin here passes.
-fn new_typeobject_with_metatype_and_layout(
+/// Returns null when an allocation failed.
+fn init_typeobject_with_metatype_and_layout(
     name: &str,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
@@ -3782,6 +3781,38 @@ fn new_typeobject_with_metatype_and_layout(
     }
     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     unsafe { stamp_new_descr_self(ns, pyre_object::gc_roots::shadow_stack_get(type_slot)) };
+    pyre_object::gc_roots::shadow_stack_get(type_slot)
+}
+
+/// [`new_typeobject_with_base_and_layout`] for a type whose own type is not
+/// `type` — the `metaclass` a C extension names through `PyType_FromMetaclass`,
+/// and the metatype a static `PyTypeObject` declares in its `ob_type`.
+///
+/// `PY_NULL` asks for `type`, which is what every builtin here passes.
+fn new_typeobject_with_metatype_and_layout(
+    name: &str,
+    init: impl FnOnce(PyObjectRef),
+    base: PyObjectRef,
+    layout_pytype: *const PyType,
+    w_metatype: PyObjectRef,
+    overridetypedef: *const pyre_object::typedef::TypeDef,
+    method_descriptor: bool,
+) -> PyObjectRef {
+    let type_obj = init_typeobject_with_metatype_and_layout(
+        name,
+        init,
+        base,
+        layout_pytype,
+        w_metatype,
+        overridetypedef,
+        method_descriptor,
+    );
+    if type_obj.is_null() {
+        return PY_NULL;
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(type_obj);
     // `TypeCache.ready(w_type)` runs `W_TypeObject.ready()`
     // for every builtin typedef the space cache builds, exactly as
     // `_type_new` does for a heap type — so a builtin
@@ -4016,7 +4047,11 @@ pub fn mark_cpython_static_extension_type(type_obj: PyObjectRef) {
 ///
 /// The metatype must be a subclass of `type` whose instances are laid out as
 /// `W_TypeObject` — the caller establishes both; `PY_NULL` asks for `type`.
-pub fn make_builtin_type_with_metatype(
+///
+/// The type is not registered with its base yet: the caller writes the
+/// remaining flags and then calls `w_type_ready`, as `_type_realize` runs
+/// `W_PyCTypeObject.__init__` before `ready()`.
+pub fn init_builtin_type_with_metatype(
     name: &str,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
@@ -4029,7 +4064,7 @@ pub fn make_builtin_type_with_metatype(
     } else {
         unsafe { (*parent_layout).typedef }
     };
-    new_typeobject_with_metatype_and_layout(
+    init_typeobject_with_metatype_and_layout(
         name,
         init,
         base,
