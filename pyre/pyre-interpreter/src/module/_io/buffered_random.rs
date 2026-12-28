@@ -1276,26 +1276,14 @@ impl W_BufferedRandom {
     fn __repr__(&self) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let mut self_obj = Self::from_slot(slot).self_obj();
-        let Some(_guard) = crate::display::ReprGuard::enter(self_obj) else {
+        if !crate::display::c_repr_enter(Self::from_slot(slot).self_obj())? {
             return Err(crate::PyError::runtime_error(
                 "reentrant call inside BufferedRandom.__repr__",
             ));
-        };
-        let typename = crate::type_methods::arg_type_name(self_obj);
-        match pyre_object::with_roots!(self_obj => crate::baseobjspace::getattr_str(self_obj, "name"))
-        {
-            Ok(mut name) => Ok(crate::display::wtf8_format!(
-                format!("<{typename} name="),
-                unsafe {
-                    pyre_object::with_roots!(self_obj, name => crate::display::py_repr_wtf8(name))?
-                },
-                ">"
-            )),
-            Err(_) => Ok(rustpython_wtf8::Wtf8Buf::from_string(format!(
-                "<{typename}>"
-            ))),
         }
+        let result =
+            super::interp_bufferedio::buffered_repr_inner(Self::from_slot(slot).self_obj());
+        crate::display::c_repr_leave(Self::from_slot(slot).self_obj(), result)
     }
 }
 

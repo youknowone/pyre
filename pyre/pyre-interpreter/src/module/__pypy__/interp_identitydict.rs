@@ -116,7 +116,7 @@ fn raise_missing_key(w_key: PyObjectRef) -> Result<PyObjectRef, PyError> {
 
 /// `interp_identitydict.py W_IdentityDict.descr_setitem`.
 #[majit_macros::dont_look_inside]
-fn w_identity_dict_setitem(
+pub(crate) fn w_identity_dict_setitem(
     w_self: PyObjectRef,
     w_key: PyObjectRef,
     w_value: PyObjectRef,
@@ -149,7 +149,7 @@ fn w_identity_dict_getitem(w_self: PyObjectRef, w_key: PyObjectRef) -> PyObjectR
 
 /// `interp_identitydict.py W_IdentityDict.descr_contains`.
 #[majit_macros::dont_look_inside]
-fn w_identity_dict_contains(w_self: PyObjectRef, w_key: PyObjectRef) -> bool {
+pub(crate) fn w_identity_dict_contains(w_self: PyObjectRef, w_key: PyObjectRef) -> bool {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_self, w_key]);
     let guard = unsafe { w_identity_dict_lock(roots.get(base)) };
@@ -160,7 +160,10 @@ fn w_identity_dict_contains(w_self: PyObjectRef, w_key: PyObjectRef) -> bool {
 
 /// `interp_identitydict.py W_IdentityDict.descr_delitem`.
 #[majit_macros::dont_look_inside]
-fn w_identity_dict_delitem(w_self: PyObjectRef, w_key: PyObjectRef) -> Result<(), PyError> {
+pub(crate) fn w_identity_dict_delitem(
+    w_self: PyObjectRef,
+    w_key: PyObjectRef,
+) -> Result<(), PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_self, w_key]);
     let guard = unsafe { w_identity_dict_lock(roots.get(base)) };
