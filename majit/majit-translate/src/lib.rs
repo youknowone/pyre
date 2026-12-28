@@ -1220,6 +1220,7 @@ fn symbolic_fnaddr_targets_from(
                 abi,
                 lowered,
                 exception_transformed,
+                returns_str: graph.as_ref().is_some_and(|graph| graph.return_is_str),
                 decl,
                 decl_path,
                 cell_args,

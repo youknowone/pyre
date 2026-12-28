@@ -20738,14 +20738,9 @@ impl<'a> Transformer<'a> {
         if !matches!(result_ty, ValueType::Str) {
             return false;
         }
-        self.callcontrol.as_deref().is_some_and(|cc| {
-            cc.target_to_path_and_graph(target).is_some_and(|(_, g)| {
-                g.return_is_str
-                    && g.return_class_root
-                        .as_deref()
-                        .is_some_and(crate::front::mir::is_rust_heap_string_root)
-            })
-        })
+        self.callcontrol
+            .as_deref()
+            .is_some_and(|cc| cc.returns_rust_heap_string_as_str(target))
     }
 
     /// `effectinfo.py` `check_can_raise`: `extraeffect > EF_CANNOT_RAISE`.

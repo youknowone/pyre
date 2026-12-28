@@ -169,13 +169,14 @@ pub enum ResultConversion {
     /// calldescr result is an Int: `RustVecRepr` represents the vector by
     /// that header's address, and `ll_vec_free_*` releases it.
     VecHeader,
-    /// Owned `String` moved into a raw three-word header, for a graph whose
-    /// calldescr result is an Int: `helper_return_to_i64` returns that
+    /// Owned `String` moved into a raw three-word header, for a graph that
+    /// returns the rust-heap `String` itself (`return_is_str` is false) or
+    /// whose calldescr result is an Int: `helper_return_to_i64` returns that
     /// header's address. `jtransform.py` `handle_residual_call` converts
     /// a published trampoline's header into STR.
     StringHeader,
-    /// `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`, an owned `String` under
-    /// a Ref calldescr class (`rstr.py` `StringRepr.lowleveltype`), and an
+    /// `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`, an owned `String` of a
+    /// graph that returns STR (`rstr.py` `StringRepr.lowleveltype`), and an
     /// owned `String` inside an `Option` or an rtyped shell.
     StringToStr {
         wtf8: bool,
@@ -1034,9 +1035,10 @@ fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static st
 /// graph records (`getkind` of the native owner): its callers read the word
 /// as the address of the native header. A `Vec` or `String` under `'i'` is
 /// moved into that raw header ([`ResultConversion::VecHeader`] /
-/// [`ResultConversion::StringHeader`]); any other word class boxes them as
-/// a GC list/STR ([`ResultConversion::VecToGcList`] /
-/// [`ResultConversion::StringToStr`]). [`gc_result_class`] admits no GC
+/// [`ResultConversion::StringHeader`]); any other word class boxes a `Vec` as
+/// a GC list ([`ResultConversion::VecToGcList`]), and a `String` as STR
+/// ([`ResultConversion::StringToStr`]) when the graph returns STR
+/// (`returns_str`). [`gc_result_class`] admits no GC
 /// list/STR/`TUPLE` (`rlist.py` / `rstr.py` / `rtuple.py`) for `'i'`.
 fn is_word_result_class(class: char) -> bool {
     matches!(class, 'i' | 'r' | 'S')
@@ -2040,7 +2042,11 @@ fn infer_result_class(ty: &TyShape) -> char {
     }
 }
 
-fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'static str> {
+fn classify_result(
+    ty: &TyShape,
+    class: char,
+    returns_str: bool,
+) -> Result<ResultConversion, &'static str> {
     if ty_has_fat_native_layout(ty) {
         return Err("ret-fat-layout");
     }
@@ -2076,7 +2082,7 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         return Err("ret-shape");
     }
     if is_string_adt(ty) && is_word_result_class(class) {
-        if class == 'i' {
+        if class == 'i' || !returns_str {
             return Ok(ResultConversion::StringHeader);
         }
         return Ok(ResultConversion::StringToStr {
@@ -2156,6 +2162,7 @@ fn plan_result(
     decl: &SymbolicTargetDecl,
     lowered: Option<&LoweredSignature>,
     exception_transformed: bool,
+    returns_str: bool,
     result_abi: char,
     fat_pair: bool,
 ) -> Result<ResultConversion, &'static str> {
@@ -2184,7 +2191,7 @@ fn plan_result(
         let ok = if fat_pair {
             fat_pair_result(ret)?
         } else {
-            classify_result(ret, class)?
+            classify_result(ret, class, returns_str)?
         };
         let class = gc_result_class(&ok, lowered, class)?;
         let result = ResultConversion::ExceptionTransformed {
@@ -2223,7 +2230,7 @@ fn plan_result(
     let class = lowered
         .map(|signature| signature.result)
         .unwrap_or_else(|| infer_result_class(ret));
-    let result = classify_result(ret, class)?;
+    let result = classify_result(ret, class, returns_str)?;
     gc_result_class(&result, lowered, class)?;
     if result_abi_char(&result) != result_abi {
         return Err("ret-shape");
@@ -2295,6 +2302,7 @@ pub fn plan_adapter(target: &SymbolicFnaddrTarget) -> Result<AdapterPlan, &'stat
         decl,
         lowered,
         target.exception_transformed,
+        target.returns_str,
         result_abi,
         fat_pair,
     )?;
@@ -5751,7 +5759,7 @@ mod tests {
             TyShape::adt("core::option::Option", vec![frame()]),
             TyShape::adt("core::result::Result", vec![frame(), pyerror]),
         ] {
-            assert_eq!(classify_result(&carrier, 'r'), Err("ret-shape"));
+            assert_eq!(classify_result(&carrier, 'r', false), Err("ret-shape"));
         }
     }
 
@@ -6306,9 +6314,9 @@ mod tests {
     }
 
     #[test]
-    fn string_result_is_str_or_the_raw_header_of_an_int_class() {
-        let plan = |result| {
-            plan_adapter(&target(
+    fn string_result_is_str_only_for_a_graph_that_returns_str() {
+        let plan = |result, returns_str| {
+            let mut target = target(
                 "w>w",
                 decl(vec![raw_ptr()], string_ty(), false),
                 LoweredSignature {
@@ -6318,12 +6326,16 @@ mod tests {
                     source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
                 },
                 false,
-            ))
-            .expect("String is STR or one header word")
+            );
+            target.returns_str = returns_str;
+            plan_adapter(&target)
+                .expect("String is STR or one header word")
+                .result
         };
-        assert_eq!(plan('i').result, ResultConversion::StringHeader);
+        assert_eq!(plan('i', false), ResultConversion::StringHeader);
+        assert_eq!(plan('r', false), ResultConversion::StringHeader);
         assert_eq!(
-            plan('r').result,
+            plan('r', true),
             ResultConversion::StringToStr {
                 wtf8: false,
                 owned: true,

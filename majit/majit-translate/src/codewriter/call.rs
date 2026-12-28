@@ -18534,6 +18534,20 @@ impl CallControl {
         })
     }
 
+    /// Whether `target` is declared to return a rust-heap `String`
+    /// (`return_class_root`) while its graph returns STR
+    /// (`rstr.py` `StringRepr.lowleveltype`).
+    pub(crate) fn returns_rust_heap_string_as_str(&self, target: &CallTarget) -> bool {
+        self.target_to_path_and_graph(target)
+            .is_some_and(|(_, graph)| {
+                graph.return_is_str
+                    && graph
+                        .return_class_root
+                        .as_deref()
+                        .is_some_and(crate::front::mir::is_rust_heap_string_root)
+            })
+    }
+
     /// RPython: call.py:240 — check if target has `_jit_loop_invariant_`.
     pub fn is_loopinvariant(&self, target: &CallTarget) -> bool {
         self.target_func_effects(target)
@@ -20437,7 +20451,13 @@ impl CallControl {
             CallShape::Indirect(graphs) => self.cached_readwrite_family(graphs, cache),
         };
         let can_collect = match shape {
-            CallShape::Direct(target) => self.cached_can_collect(target, cache),
+            // The generated adapter of a `String` function that returns STR
+            // allocates that STR (`mallocstr`) after the body returns, which
+            // `CollectAnalyzer` does not see in the graph.
+            CallShape::Direct(target) => {
+                self.returns_rust_heap_string_as_str(target)
+                    || self.cached_can_collect(target, cache)
+            }
             CallShape::Indirect(graphs) => self.cached_can_collect_family(graphs, cache),
         };
         // `call.py` `getcalldescr`: `tgt_func, tgt_saveerr =
@@ -42052,6 +42072,34 @@ mod tests {
             !descriptor.extra_info.can_collect,
             "fn-const residual of a proven non-collecting graph stays false"
         );
+    }
+
+    /// The adapter of a `String` function whose graph returns STR allocates
+    /// the STR, so its call collects although the graph does not.
+    #[test]
+    fn call_of_a_string_function_that_returns_str_collects() {
+        let can_collect = |return_is_str| {
+            let mut cc = CallControl::new();
+            let mut graph = FunctionGraph::new("leaf");
+            graph.return_is_str = return_is_str;
+            graph.return_class_root = Some("String".to_string());
+            graph.set_return(graph.startblock, None);
+            cc.register_function_graph(CallPath::from_segments(["leaf"]), graph);
+            cc.getcalldescr(
+                &direct_call_op(CallTarget::function_path(["leaf"])),
+                Vec::new(),
+                Type::Void,
+                OopSpecIndex::None,
+                None,
+                &mut AnalysisCache::default(),
+                None,
+                None,
+            )
+            .extra_info
+            .can_collect
+        };
+        assert!(can_collect(true));
+        assert!(!can_collect(false));
     }
 
     /// `graphanalyze.py` `GraphAnalyzer.analyze` of a `direct_call` reads

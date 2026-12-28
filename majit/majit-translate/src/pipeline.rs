@@ -188,6 +188,11 @@ pub struct SymbolicFnaddrTarget {
     /// For a funcobj without a graph, whether its calls take the peeled `T` back
     /// ([`crate::model::CallSiteAbi`]).
     pub exception_transformed: bool,
+    /// The graph's `return_is_str`: a `String` result is `Ptr(STR)` to its
+    /// callers (`rstr.py` `StringRepr.lowleveltype`). False for a graph that
+    /// returns the rust-heap `String` itself, whose callers read its header.
+    #[serde(default)]
+    pub returns_str: bool,
     /// The LLBC function declaration whose name path equals `path`,
     /// or `<local crate>::<path>` for exactly one local crate root. `None` when there is none or more than one.
     pub decl: Option<SymbolicTargetDecl>,
