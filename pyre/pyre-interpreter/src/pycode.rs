@@ -3093,12 +3093,7 @@ pub unsafe fn code_hash(obj: PyObjectRef) -> Result<i64, crate::PyError> {
     Ok(if result == -1 { -2 } else { result })
 }
 
-/// pycode.py `PyCode.get_repr`.
-///
-/// # Safety
-/// `obj` must be a valid code object. Allocations (`w_code_name_obj`,
-/// `repr_gc_addr`, `code_filename_bytes`) run with `obj` pinned.
-pub unsafe fn get_repr(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
+unsafe fn format_code_repr(obj: PyObjectRef, addr: Option<&str>) -> rustpython_wtf8::Wtf8Buf {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
@@ -3113,8 +3108,10 @@ pub unsafe fn get_repr(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
     if !w_name.is_null() {
         repr.push_wtf8(unsafe { pyre_object::w_str_get_wtf8(w_name) });
     }
-    repr.push_str(" at ");
-    repr.push_str(&crate::display::repr_gc_addr(obj));
+    if let Some(addr) = addr {
+        repr.push_str(" at ");
+        repr.push_str(addr);
+    }
     repr.push_str(", file \"");
     let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let filename = crate::gateway::fsdecode_filename_wtf8(&unsafe { code_filename_bytes(obj) });
@@ -3125,6 +3122,15 @@ pub unsafe fn get_repr(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
     repr
 }
 
+/// pycode.py `PyCode.get_repr`.
+///
+/// # Safety
+/// `obj` must be a valid code object. Allocations (`w_code_name_obj`,
+/// `code_filename_bytes`) run with `obj` pinned.
+pub unsafe fn get_repr(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
+    format_code_repr(obj, None)
+}
+
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
@@ -3133,7 +3139,11 @@ pub unsafe fn code_repr(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError>
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let obj = pyre_object::gc_roots::pin_root(obj);
     let _code = unsafe { require_code(obj, "__repr__")? };
-    let repr = get_repr(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    let addr = crate::display::repr_gc_addr(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    let repr = format_code_repr(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        Some(&addr),
+    );
     Ok(pyre_object::w_str_from_wtf8_managed(repr))
 }
 
@@ -6499,6 +6509,25 @@ mod tests {
             unsafe { pyre_object::unicodeobject::w_str_get_value_opt(w_filename) },
             Some(stored.source_path.as_str())
         );
+    }
+
+    #[test]
+    fn get_repr_omits_the_address_that_code_repr_prints() {
+        let code = compile_exec("answer = 42\n").expect("compile failed");
+        let w_code = box_code_object(code).unwrap();
+        let get_buf = unsafe { get_repr(w_code) };
+        let get = get_buf.as_str().expect("utf-8");
+        assert!(get.starts_with("<code object "));
+        assert!(get.contains(", file \""));
+        assert!(!get.contains(" at 0x"));
+        let printed = unsafe { code_repr(w_code).expect("repr") };
+        let printed =
+            unsafe { pyre_object::unicodeobject::w_str_get_value_opt(printed) }.expect("utf-8");
+        assert!(printed.contains(" at 0x"));
+        let start = printed.find(" at 0x").expect("address");
+        let end = start + printed[start..].find(", file \"").expect("file");
+        let stripped = format!("{}{}", &printed[..start], &printed[end..]);
+        assert_eq!(stripped, get);
     }
 
     #[test]
