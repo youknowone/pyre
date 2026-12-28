@@ -16096,6 +16096,29 @@ impl<'a> Lowering<'a> {
                 result_ty,
             },
         });
+        // `float2longlong` answers an `r_int64`; `to_bits` is the same word
+        // as a `u64`.
+        let res = if to_float {
+            res
+        } else {
+            let mask = if crate::codewriter::longlong::is_64_bit() {
+                "r_uint"
+            } else {
+                "r_ulonglong"
+            };
+            let bits = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(bits.clone()),
+                kind: crate::front::mir::operation::rarithmetic_mask(
+                    mask,
+                    res,
+                    ValueType::Unsigned,
+                ),
+            });
+            bits
+        };
         self.local_var[dest_local] = Some(LocalValue::One(res));
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;

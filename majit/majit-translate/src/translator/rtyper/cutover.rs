@@ -8531,6 +8531,11 @@ fn foreign_opaque_method_return_shell(
             return Some(crate::annotator::model::s_str());
         }
         let bk = registry.bookkeeper();
+        // A by-value Raw ADT is Ptr of that struct, as in
+        // [`declared_return_annotation`].
+        if let Some(cell) = bk.raw_struct_ptr_annotation(root) {
+            return Some(cell);
+        }
         // rlist.py ListRepr / listdef.py ListDef: project a list-family
         // root as SomeList. Interning it would mint a ClassDef.
         let projected = bk.project_struct_field_type(root);

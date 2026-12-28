@@ -40480,6 +40480,18 @@ fn f64_to_bits_projects_to_float2longlong() {
             )),
             "f64::to_bits must become float2longlong; ops={ops:?}"
         );
+    // The bits are a `u64`, so the `r_int64` word is converted.
+    assert!(
+        matches!(
+            &ops.last().expect("an operation").kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty: ValueType::Unsigned,
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "r_uint")
+        ),
+        "f64::to_bits is unsigned; ops={ops:?}"
+    );
 }
 
 #[test]

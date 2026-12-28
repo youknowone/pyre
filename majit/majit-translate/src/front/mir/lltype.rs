@@ -2459,6 +2459,12 @@ pub(in crate::front::mir) fn opaque_free_function_external(
     if !extracted && matches!(root.as_str(), "core" | "alloc" | "std") {
         return None;
     }
+    // A method whose `Self` is not a struct or enum has no owner path. Every
+    // such impl of the crate spells it `<Impl>::method`, so one declaration
+    // would stand for all of them.
+    if !extracted && fd.item_meta.name.iter().any(NameSeg::is_impl) {
+        return None;
+    }
     let output = &fd.signature.output;
     let result_ty = if !extracted && crate::front::clause_spec::decl_is_generic(fd) {
         ValueType::Unknown
@@ -2769,6 +2775,19 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
                 // (`CellFamily.ever_mutated`). A Struct artefact still
                 // residualizes `Cell::new` as that instance.
                 _ if tyref_is_std_cell(output, llbc) => Some(ValueType::Ref(root)),
+                // A by-value struct whose fields and layout are harvested
+                // has the class an aggregate of it has.
+                TypeDeclKind::Struct(_)
+                    if !td.item_meta.is_local
+                        && harvest_layout_for_target(
+                            td,
+                            llbc,
+                            &std::env::var("TARGET").unwrap_or_default(),
+                        )
+                        .is_some() =>
+                {
+                    root.map(|r| ValueType::Ref(Some(r)))
+                }
                 _ => None,
             }
         }

@@ -18481,6 +18481,17 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
     name_of["signature"] = mir_json::signature(serde_json::json!([usize_ty]), &name);
     let mut same = opaque(5, &["helper", "same"], serde_json::json!([list, list]));
     same["generics"] = type_params;
+    // `impl Measure for usize`: its path names no owner.
+    let mut method = opaque(6, &["helper"], serde_json::json!([usize_ty]));
+    method["item_meta"] = mir_json::item_meta(
+        span(),
+        &[
+            ident("helper"),
+            serde_json::json!({"Impl": {"Ty": {"skip_binder": usize_ty}}}),
+            ident("measure"),
+        ],
+        false,
+    );
     let file = mir_json::krate(
         "fixture",
         serde_json::json!({
@@ -18492,6 +18503,7 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
                 open,
                 name_of,
                 same,
+                method,
             ],
         }),
     );
@@ -18509,7 +18521,7 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
         (_, _, _, _, _, same_specialization),
     ] = harvested.as_slice()
     else {
-        panic!("only the helpers are harvested: {harvested:?}");
+        panic!("only the free helpers are harvested: {harvested:?}");
     };
     assert_eq!(segments.join("::"), "helper::codec::measure");
     assert_eq!(signature.argnames, ["arg0", "arg0_len", "arg1"]);
@@ -41936,7 +41948,7 @@ fn declared_gc_scalar_gcarray_header_is_not_an_instance() {
             None
         )
         .as_deref(),
-        Some("lltypesystem::rlist::ItemsHeader"),
+        Some("rlist::ItemsHeader"),
         "a declared result names the struct, as a cast in a lowered body does"
     );
     assert!(
