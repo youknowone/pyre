@@ -10840,7 +10840,7 @@ fn drive_generatorentry_trace(
     // The walk executed the resume concretely. The yielded ref is the
     // FINISH result; the portal runner returns it and does not run the
     // body again. An exception FINISH, including StopIteration, is `Err`.
-    let produced: Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> =
+    let mut produced: Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> =
         match &drove {
             Some(TraceAction::Finish {
                 finish_args,
@@ -10916,6 +10916,19 @@ fn drive_generatorentry_trace(
         exc_value: _,
     }) = drove
     {
+        // Pin `produced` across the collecting compile (`shadowstack.py`
+        // `push_roots`). The finish Ref was read before
+        // `compile_finish_from_active_session`.
+        let produced_roots = pyre_object::gc_roots::push_roots();
+        let produced_slot = match &mut produced {
+            Some(Ok(ptr)) => {
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                *ptr = produced_roots.pin_root(*ptr);
+                Some(slot)
+            }
+            Some(Err(err)) => Some(err.pin(&produced_roots)),
+            None => None,
+        };
         if exit_with_exception {
             crate::call_jit::drain_backend_jit_exc();
         }
@@ -10941,6 +10954,13 @@ fn drive_generatorentry_trace(
                     eprintln!("[jd2] compile_finish aborted reason={}", stb.reason);
                 }
                 meta.aborted_tracing(stb.reason);
+            }
+        }
+        if let Some(slot) = produced_slot {
+            match &mut produced {
+                Some(Ok(ptr)) => *ptr = produced_roots.get(slot),
+                Some(Err(err)) => err.reload(&produced_roots, slot),
+                None => {}
             }
         }
     } else {
@@ -11732,7 +11752,7 @@ fn drive_tuple_hash_trace(
         // The walk executed the remaining iterations concretely. An Int
         // FINISH is the accumulator; the portal runner returns it and does
         // not run the body again. An exception FINISH is `Err`.
-        let produced: Option<Box<pyre_interpreter::call::TupleHashJitExit>> = match &drove {
+        let mut produced: Option<Box<pyre_interpreter::call::TupleHashJitExit>> = match &drove {
             Some(TraceAction::Finish {
                 finish_args,
                 exit_with_exception: false,
@@ -11873,6 +11893,18 @@ fn drive_tuple_hash_trace(
             exc_value: _,
         }) = drove
         {
+            // Pin a finish Ref / `PyError` across the collecting compile
+            // (`shadowstack.py` `push_roots`).
+            let produced_roots = pyre_object::gc_roots::push_roots();
+            let produced_slot = match produced.as_mut() {
+                Some(exit) => match exit.as_mut() {
+                    pyre_interpreter::call::TupleHashJitExit::Done(Err(err)) => {
+                        Some(err.pin(&produced_roots))
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
             if exit_with_exception {
                 crate::call_jit::drain_backend_jit_exc();
             }
@@ -11899,6 +11931,12 @@ fn drive_tuple_hash_trace(
                     }
                     meta.aborted_tracing(stb.reason);
                 }
+            }
+            if let Some(slot) = produced_slot
+                && let Some(exit) = produced.as_mut()
+                && let pyre_interpreter::call::TupleHashJitExit::Done(Err(err)) = exit.as_mut()
+            {
+                err.reload(&produced_roots, slot);
             }
             return produced;
         } else {
