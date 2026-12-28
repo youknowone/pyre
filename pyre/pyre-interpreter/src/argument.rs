@@ -1158,6 +1158,7 @@ impl Arguments {
         &self,
         func: PyObjectRef,
     ) -> Result<PyObjectRef, crate::PyError> {
+        let methodcall = self.methodcall;
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::publish_roots(&[
             func,
@@ -1166,16 +1167,29 @@ impl Arguments {
             self.keywords_w_gc as PyObjectRef,
         ]);
         pyre_object::gc_roots::normalize_roots(base, 4);
-        // The arrays do not move, so the slices stay valid while the roots keep the arrays alive.
+        // The struct can move here and is not read again; the roots keep
+        // the arrays alive while the callee uses the slices.
         crate::call::call_with_kwargs_in_ctx_impl(
             crate::call::getexecutioncontext(),
             pyre_object::gc_roots::shadow_stack_get(base),
-            self.args_slice(),
-            self.keyword_names_slice(),
-            self.keywords_slice(),
+            unsafe {
+                (*(pyre_object::gc_roots::shadow_stack_get(base + 1)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()
+            },
+            unsafe {
+                (*(pyre_object::gc_roots::shadow_stack_get(base + 2)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()
+            },
+            unsafe {
+                (*(pyre_object::gc_roots::shadow_stack_get(base + 3)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()
+            },
             true,
             std::ptr::null_mut(),
-            self.methodcall,
+            methodcall,
         )
     }
 

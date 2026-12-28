@@ -2008,21 +2008,22 @@ pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) 
     if crate::argument::arguments_keyword_count(args) > 0 {
         return args.call_function_with_kwargs(func);
     }
+    let methodcall = args.methodcall;
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::publish_roots(&[func, args.arguments_w_gc as PyObjectRef]);
     pyre_object::gc_roots::normalize_roots(base, 2);
     let func = pyre_object::gc_roots::shadow_stack_get(base);
-    // The root keeps the array alive while the callee uses the slice.
+    // The struct can move here and is not read again; the roots keep
+    // the arrays alive while the callee uses the slices.
+    let pos = unsafe {
+        (*(pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut pyre_object::FixedObjectArray))
+            .as_slice()
+    };
     let code = unsafe { crate::getcode(func) };
     if unsafe { crate::gateway::is_builtin_code(code as PyObjectRef) } {
-        return call_function_impl_result(func, args.args_slice());
+        return call_function_impl_result(func, pos);
     }
-    call_user_function_with_ctx(
-        getexecutioncontext(),
-        func,
-        args.args_slice(),
-        args.methodcall,
-    )
+    call_user_function_with_ctx(getexecutioncontext(), func, pos, methodcall)
 }
 
 /// Call a user function whose scope is already bound.
@@ -4218,6 +4219,7 @@ pub fn call_with_kwargs(
 /// `space.call_args(w_func, args)` — keywords stay on `Arguments`
 /// (`keyword_names_w` / `keywords_w`).
 pub fn call_args(callable: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
+    let methodcall = args.methodcall;
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::publish_roots(&[
         callable,
@@ -4227,10 +4229,20 @@ pub fn call_args(callable: PyObjectRef, args: &crate::argument::Arguments) -> Py
     ]);
     pyre_object::gc_roots::normalize_roots(base, 4);
     let callable = pyre_object::gc_roots::shadow_stack_get(base);
-    // The roots keep the arrays alive while the callee uses the slices.
-    let pos = args.args_slice();
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
+    // The struct can move here and is not read again; the roots keep
+    // the arrays alive while the callee uses the slices.
+    let pos = unsafe {
+        (*(pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut pyre_object::FixedObjectArray))
+            .as_slice()
+    };
+    let names = unsafe {
+        (*(pyre_object::gc_roots::shadow_stack_get(base + 2) as *mut pyre_object::FixedObjectArray))
+            .as_slice()
+    };
+    let values = unsafe {
+        (*(pyre_object::gc_roots::shadow_stack_get(base + 3) as *mut pyre_object::FixedObjectArray))
+            .as_slice()
+    };
     if names.is_empty() {
         return call_function_impl_result(callable, pos);
     }
@@ -4247,7 +4259,7 @@ pub fn call_args(callable: PyObjectRef, args: &crate::argument::Arguments) -> Py
         values,
         true,
         std::ptr::null_mut(),
-        args.methodcall,
+        methodcall,
     )
 }
 

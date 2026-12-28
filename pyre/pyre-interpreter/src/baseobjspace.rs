@@ -18091,12 +18091,12 @@ fn call_args_generic(
         pyre_object::gc_roots::publish_roots(&[callable, args.arguments_w_gc as PyObjectRef]);
     pyre_object::gc_roots::normalize_roots(base, 2);
     let callable = pyre_object::gc_roots::shadow_stack_get(base);
-    // The root keeps the array alive while the callee uses the slice.
-    crate::call::call_callable_in_ctx(
-        crate::call::getexecutioncontext(),
-        callable,
-        args.args_slice(),
-    )
+    // The struct can move here and is not read again; the roots keep
+    // the arrays alive while the callee uses the slices.
+    crate::call::call_callable_in_ctx(crate::call::getexecutioncontext(), callable, unsafe {
+        (*(pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut pyre_object::FixedObjectArray))
+            .as_slice()
+    })
 }
 
 /// Residual: `descroperation.py call_args` looks up `__call__` and
