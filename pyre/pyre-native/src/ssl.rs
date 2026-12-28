@@ -4442,14 +4442,24 @@ pub unsafe fn connection_read_plain(
     // `resize` below cannot grow past what this reserved, so it cannot abort
     // either.  It also comes before the queued records are fed in: those
     // advance the read cursor and latch the peer's close/alert state, and a
-    // refused reservation must not consume them.
+    // refused reservation must not consume them.  Reserving does not write to
+    // the memory.
     let mut output: Vec<u8> = Vec::new();
     if output.try_reserve_exact(size).is_err() {
         return Err((TLS_ERROR_NO_MEMORY, String::new()));
     }
-    output.resize(size, 0);
     connection.process_received_tls()?;
-    match connection.active_mut()?.reader().read(&mut output) {
+    let active = connection.active_mut()?;
+    // `SSL_read` writes the plaintext it has and leaves the rest of the
+    // destination alone, so only that much is initialized: the caller asks
+    // again after every record, and `size` may be a whole download.  The one
+    // byte lets the reader tell an open connection from a closed one.
+    let buffered = match active.process_new_packets() {
+        Ok(state) => state.plaintext_bytes_to_read().max(1),
+        Err(_) => size,
+    };
+    output.resize(size.min(buffered), 0);
+    match active.reader().read(&mut output) {
         // A clean close_notify is EOF at the Python stream layer. CPython's
         // SSL_read wrapper returns b"" here; SSLZeroReturnError is reserved
         // for lower-level error reporting paths, not ordinary recv().

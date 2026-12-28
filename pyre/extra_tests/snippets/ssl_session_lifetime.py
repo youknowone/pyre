@@ -4,10 +4,17 @@
 # must keep its Python context alive after the original connection is gone.
 import ctypes
 import gc
+import mmap
 import os
 import socket
 import ssl
+import sys
 import weakref
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 CERT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -246,6 +253,36 @@ client.write(b"abcd")
 bios[2].write(bios[1].read())
 assert server.read(4, rows[1]) == 4
 assert bytes(rows) == b"\0\0\0\0abcd"
+# A read touches the plaintext it returns, however much it asks for.
+client.write(b"abcd")
+bios[2].write(bios[1].read())
+if resource is not None:
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    assert server.read(1 << 30) == b"abcd"
+    grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+    assert grown < (1 << 29 if sys.platform == "darwin" else 1 << 19)
+else:
+    assert server.read(1 << 20) == b"abcd"
+for arguments, expected in (
+    ((), (TypeError, "_ssl._SSLSocket.read requires 1 to 2 arguments")),
+    ((1, bytearray(1), 1), (TypeError, "_ssl._SSLSocket.read requires 1 to 2 arguments")),
+    (("a",), (TypeError, "'str' object cannot be interpreted as an integer")),
+    ((1 << 70,), (OverflowError, "Python int too large to convert to C ssize_t")),
+    ((1, None), (TypeError, "read() argument 2 must be read-write bytes-like object, not None")),
+    ((1, b"a"), (TypeError, "read() argument 2 must be read-write bytes-like object, not bytes")),
+):
+    assert raised(lambda: server.read(*arguments)) == expected
+assert raised(server.write, "a") == (
+    TypeError, "a bytes-like object is required, not 'str'")
+# The size of the buffer stands in for a size that is not positive, and must fit
+# in a C int.
+with mmap.mmap(-1, 1 << 31) as large:
+    assert raised(lambda: server.read(0, large)) == (
+        OverflowError, "maximum length can't fit in a C 'int'")
+# After the transport ends without a close_notify, a read of no bytes raises too.
+bios[2].write_eof()
+for arguments in ((1,), (0,), (1, bytearray())):
+    assert raised(lambda: server.read(*arguments))[0] is ssl.SSLEOFError
 
 # The socket argument is a real socket. A collected socket and a closed one
 # are both gone.

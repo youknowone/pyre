@@ -2218,6 +2218,9 @@ mod ssl_socket_methods {
         crate::module::_socket::interp_socket::socket_wait_for_data(transport, fd, write)
     }
 
+    /// [3.15-spec] v3.15.2 Modules/_ssl.c `got_eof_error`: once a peer ended the
+    /// transport without a close_notify, every read and write raises, also one
+    /// of no bytes. `_SSLSocket._read_no_buf` answers `b""` to the latter.
     fn reject_if_got_eof(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
         if socket.got_eof_error.get() {
             return Err(tls_error(
@@ -2275,9 +2278,12 @@ mod ssl_socket_methods {
         let base = roots.pin_roots(&[PY_NULL, w_buffer]);
         let mut buffer =
             unsafe { pyre_interpreter::builtins::WritableBuffer::acquire(roots.get(base + 1)) }
-                .map_err(|_| {
-                    pyre_interpreter::PyError::type_error(
-                        "read() argument 2 must be a writable buffer",
+                .map_err(|error| {
+                    pyre_interpreter::builtins::WritableBuffer::acquire_rejected(
+                        "read",
+                        roots.get(base + 1),
+                        2,
+                        error,
                     )
                 })?;
         let mut result = _read_buf_mem(socket, length, &mut buffer);
@@ -2303,6 +2309,11 @@ mod ssl_socket_methods {
         // buffer's own length.
         let capacity = buffer.len();
         let size = if length <= 0 || length as usize > capacity {
+            if i32::try_from(capacity).is_err() {
+                return Err(pyre_interpreter::PyError::overflow_error(
+                    "maximum length can't fit in a C 'int'",
+                ));
+            }
             capacity
         } else {
             length as usize
@@ -2865,7 +2876,7 @@ mod ssl_socket_methods {
             let base = roots.pin_roots(&[PY_NULL, data]);
             let buffer = pyre_interpreter::baseobjspace::simple_buffer_bytes(roots.get(base + 1))?
                 .ok_or_else(|| {
-                    pyre_interpreter::PyError::type_error("a bytes-like object is required")
+                    pyre_interpreter::builtins::bytes_like_required(roots.get(base + 1))
                 })?;
             let mut result = _write_with_length(self, buffer.as_bytes());
             if let Err(error) = &result {
@@ -2880,25 +2891,24 @@ mod ssl_socket_methods {
 
         fn read(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             // `args` is the gateway's native copy; a collection in
-            // `ensure_connection` or `int_w` does not forward it.
+            // `ensure_connection` or `index_ssize_w` does not forward it.
             // `_SSLSocket.read(self, length, buffer_into=None)` — `length` is
             // required.
+            //
+            // [3.15-spec] v3.15.2 Modules/_ssl.c `_SSLSocket.read` has the
+            // buffer in an optional group, so an explicit `None` is a rejected
+            // buffer and not an absent one; `buffer_into is None` upstream.
             let positional = args;
-            if positional.len() > 3 {
+            if !(2..=3).contains(&positional.len()) {
                 return Err(pyre_interpreter::PyError::type_error(
-                    "read() takes at most 2 arguments",
+                    "_ssl._SSLSocket.read requires 1 to 2 arguments",
                 ));
             }
-            let mut w_size = positional.get(1).copied().unwrap_or(PY_NULL);
+            let mut w_size = positional[1];
             let mut w_buffer = positional.get(2).copied().unwrap_or(PY_NULL);
-            if w_size.is_null() {
-                return Err(pyre_interpreter::PyError::type_error(
-                    "read() missing required argument 'length' (pos 1)",
-                ));
-            }
             pyre_object::with_roots!(w_size, w_buffer => ensure_connection(self))?;
             let requested = pyre_object::with_roots!(w_buffer => {
-                pyre_interpreter::baseobjspace::int_w(w_size)
+                pyre_interpreter::builtins::index_ssize_w(w_size)
             })?;
             if requested < 0 && w_buffer.is_null() {
                 return Err(pyre_interpreter::PyError::value_error(
