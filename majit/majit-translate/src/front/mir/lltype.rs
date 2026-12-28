@@ -2480,7 +2480,19 @@ pub(in crate::front::mir) fn opaque_free_function_external(
     } else {
         foreign_opaque_method_result_valuetype(output, llbc, struct_fields)?
     };
-    let can_be_none = foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
+    let can_be_none = match &result_ty {
+        // Each call has its own result; the declaration says whether that is
+        // never None when it is a string (`&str`).
+        ValueType::Unknown => {
+            match foreign_opaque_method_result_valuetype(output, llbc, struct_fields) {
+                Some(declared @ ValueType::Str) => {
+                    foreign_string_result_can_be_none(output, &declared, llbc)
+                }
+                _ => true,
+            }
+        }
+        _ => foreign_string_result_can_be_none(output, &result_ty, llbc),
+    };
     let segments: Vec<String> = fd
         .item_meta
         .name_path_str()
@@ -2786,7 +2798,13 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
                         )
                         .is_some() =>
                 {
-                    root.map(|r| ValueType::Ref(Some(r)))
+                    tyref_record_class_root_with(
+                        output,
+                        llbc,
+                        no_tombstoned_leaves(),
+                        &inputs.gc_struct_ids,
+                    )
+                    .map(|root| ValueType::Ref(Some(root)))
                 }
                 _ => None,
             }
@@ -9184,6 +9202,9 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
         return Some(root);
     }
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    if let Some(root) = shared_struct_borrow_class_root(node, llbc, tombstoned, struct_fields) {
+        return Some(root);
+    }
     let adt = node.as_object()?.get("Adt")?.as_object()?;
     let td = llbc.type_by_id(adt_node_def_id(node)?)?;
     if !matches!(td.kind, TypeDeclKind::Enum(_)) {
@@ -9212,6 +9233,34 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     }
     let suffix = adt_head_instantiation_suffix(adt, llbc, tombstoned)?;
     Some(format!("{}{suffix}", td.item_meta.name_path_str()))
+}
+
+/// Class of a `&T` result whose `T` is a struct: the instance a `&T`
+/// parameter is ([`tyref_input_class_root`]).
+///
+/// The address of lltype raw storage is an integer word (`history.py`
+/// `getkind`), a borrowed `String` is a string, and a transparent wrapper
+/// has the repr of its field, so none of them names an instance here.
+fn shared_struct_borrow_class_root(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<String> {
+    let borrow = node.get("Ref")?.as_array()?;
+    if borrow.get(2)?.as_str() != Some("Shared") {
+        return None;
+    }
+    let pointee = strip_ty_indirections(borrow.get(1)?, llbc)?;
+    let td = llbc.type_by_id(adt_node_def_id(pointee)?)?;
+    if !matches!(td.kind, TypeDeclKind::Struct(_)) || td.is_repr_transparent() {
+        return None;
+    }
+    let root = adt_node_class_root_with(pointee, llbc, tombstoned)?;
+    let named_otherwise = crate::annotator::bookkeeper::is_gcref_type_spelling(&root)
+        || is_str_family_class_root(&root)
+        || struct_fields.is_some_and(|fields| fields.raw_word_owner_contains(&root));
+    (!named_otherwise).then_some(root)
 }
 
 /// Intern class root of a `*mut T` / `*const T` / `NonNull<T>` whose

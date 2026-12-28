@@ -3398,6 +3398,52 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
     );
 }
 
+/// A `&T` result of a struct is the instance a `&T` parameter is. Lltype
+/// raw storage and a string are not instances, and `&mut T` is a cell.
+#[test]
+fn shared_struct_borrow_result_is_the_instance_of_the_struct() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "codecs", "State"],
+                vec![named_copy_field("ready", i64_ty())],
+            ),
+            type_decl_struct(
+                1,
+                &["alloc", "string", "String"],
+                vec![named_copy_field("vec", i64_ty())],
+            ),
+        ],
+        vec![],
+    );
+    let class_root = |id: u64,
+                      mutability: &str,
+                      fields: &crate::front::semantic::StructFieldRegistry| {
+        super::dont_look_inside_return_class_root(
+            &TyRef::Other(
+                serde_json::json!({"Ref": ["Static", named_adt(id, vec![]), mutability]}).into(),
+            ),
+            &llbc,
+            crate::ErrorCarrierSpec::default(),
+            no_tombstoned_leaves(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            Some(fields),
+        )
+    };
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    assert_eq!(
+        class_root(0, "Shared", &fields).as_deref(),
+        Some("codecs::State")
+    );
+    assert_eq!(class_root(0, "Mut", &fields), None);
+    assert_eq!(class_root(1, "Shared", &fields), None);
+    fields.raw_word_owners.insert("codecs::State".to_string());
+    assert_eq!(class_root(0, "Shared", &fields), None);
+}
+
 /// `Ref<'_, RefCell<Payload>>` as the only occurrence of that cell
 /// instantiation still publishes `cell::RefCell<Payload>`
 /// (`classdesc.py` `ClassDesc.getuniqueclassdef`).
@@ -18481,6 +18527,7 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
     name_of["signature"] = mir_json::signature(serde_json::json!([usize_ty]), &name);
     let mut same = opaque(5, &["helper", "same"], serde_json::json!([list, list]));
     same["generics"] = type_params;
+    same["signature"] = mir_json::signature(serde_json::json!([list, list]), &name);
     // `impl Measure for usize`: its path names no owner.
     let mut method = opaque(6, &["helper"], serde_json::json!([usize_ty]));
     method["item_meta"] = mir_json::item_meta(
@@ -18515,10 +18562,10 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
     );
     let [
         (segments, signature, result_ty, _, _, specialization),
-        (visit, visit_signature, visit_result, _, _, visit_specialization),
+        (visit, visit_signature, visit_result, _, visit_can_be_none, visit_specialization),
         (_, _, open_result, ..),
         (_, _, name_result, ..),
-        (_, _, _, _, _, same_specialization),
+        (_, _, same_result, _, same_can_be_none, same_specialization),
     ] = harvested.as_slice()
     else {
         panic!("only the free helpers are harvested: {harvested:?}");
@@ -18531,6 +18578,7 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
     assert_eq!(visit.join("::"), "helper::visit");
     assert_eq!(visit_signature.argnames, ["arg0", "arg1"]);
     assert_eq!(*visit_result, crate::model::ValueType::Unknown);
+    assert!(*visit_can_be_none);
     assert_eq!(*visit_specialization, StubSpecialization::Argtype(vec![1]));
 
     // A raw pointer keeps the spelling of a field that holds it, and a
@@ -18541,6 +18589,60 @@ fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
     );
     assert_eq!(*name_result, crate::model::ValueType::Str);
     assert_eq!(*same_specialization, StubSpecialization::ArgListItemType(0));
+    // A generic function declared to return `&str` never returns None.
+    assert_eq!(*same_result, crate::model::ValueType::Unknown);
+    assert!(!*same_can_be_none);
+}
+
+/// `Default::default` of a struct from a crate that is not extracted
+/// returns the class an aggregate of that struct has.
+#[test]
+fn foreign_struct_default_returns_the_class_of_the_struct() {
+    let mut spec = type_decl_struct(
+        0,
+        &["helper", "lzma", "FilterSpec"],
+        vec![
+            named_copy_field("id", i64_ty()),
+            named_copy_field("mode", i64_ty()),
+        ],
+    );
+    spec["item_meta"]["is_local"] = serde_json::json!(false);
+    spec["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let default = serde_json::json!({
+        "def_id": 0,
+        "item_meta": mir_json::item_meta(
+            window_span(),
+            serde_json::json!([
+                ident("helper"),
+                ident("lzma"),
+                {"Impl": {"Ty": {"skip_binder": named_adt(0, vec![])}}},
+                ident("default"),
+            ]),
+            false,
+        ),
+        "signature": mir_json::signature(serde_json::json!([]), named_adt(0, vec![])),
+        "body": "Opaque",
+    });
+    let llbc = llbc_with_types("fixture", vec![spec], vec![default]);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    let results: Vec<_> = harvested.iter().map(|(_, _, result, ..)| result).collect();
+    assert_eq!(
+        results,
+        [&ValueType::Ref(Some("lzma::FilterSpec".into()))],
+        "{harvested:?}"
+    );
 }
 
 #[test]

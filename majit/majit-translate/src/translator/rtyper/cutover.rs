@@ -8301,6 +8301,7 @@ pub(crate) fn register_foreign_opaque_method_externals(
                 registry.declare_generic_external(
                     spelling.clone(),
                     signature.clone(),
+                    *can_be_none,
                     declared.clone(),
                 );
             }
@@ -8357,7 +8358,7 @@ pub(crate) fn generic_external_entry(
     key: &FunctionPathKey,
     result_ty: &crate::model::ValueType,
 ) -> Option<Rc<FunctionEntry>> {
-    let (signature, specialization) = registry.generic_external(key)?;
+    let (signature, can_be_none, specialization) = registry.generic_external(key)?;
     let result = match result_ty {
         crate::model::ValueType::Ref(Some(root)) => root.clone(),
         other => format!("{other:?}"),
@@ -8372,8 +8373,7 @@ pub(crate) fn generic_external_entry(
     if let Some(entry) = registry.lookup_registered(&instance) {
         return Some(entry);
     }
-    // The declaration does not tell a string result from a nullable one.
-    let return_someval = foreign_opaque_method_return_shell(registry, result_ty, true)?;
+    let return_someval = foreign_opaque_method_return_shell(registry, result_ty, can_be_none)?;
     Some(create_foreign_method_stub(
         registry,
         &instance,

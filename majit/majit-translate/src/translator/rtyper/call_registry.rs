@@ -682,7 +682,7 @@ pub struct CallRegistry {
     /// Generic functions with no body in any artefact, with how their calls
     /// are specialized (`extregistry.py` `EXT_REGISTRY_BY_VALUE`).
     /// `cutover::generic_external_entry` makes the entry of a call.
-    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, StubSpecialization)>>,
+    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, bool, StubSpecialization)>>,
     /// `JitPolicy.look_inside_function`. A function `look_inside_graph` does
     /// not see gets no jitcode, so its body is not annotated either
     /// (`cutover::install_source_graph`). `None` until `find_all_graphs` has
@@ -1582,18 +1582,20 @@ impl CallRegistry {
         &self,
         key: FunctionPathKey,
         signature: Signature,
+        can_be_none: bool,
         specialization: StubSpecialization,
     ) {
-        self.generic_externals
-            .borrow_mut()
-            .entry(key)
-            .or_insert((signature, specialization));
+        self.generic_externals.borrow_mut().entry(key).or_insert((
+            signature,
+            can_be_none,
+            specialization,
+        ));
     }
 
     pub(crate) fn generic_external(
         &self,
         key: &FunctionPathKey,
-    ) -> Option<(Signature, StubSpecialization)> {
+    ) -> Option<(Signature, bool, StubSpecialization)> {
         self.generic_externals.borrow().get(key).cloned()
     }
 
