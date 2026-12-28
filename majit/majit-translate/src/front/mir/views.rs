@@ -6169,10 +6169,11 @@ impl<'a> Lowering<'a> {
                 "core::slice::<Impl>::reverse"
                 | "core::slice::<Impl>::rotate_left"
                 | "core::slice::<Impl>::rotate_right"
-                | "core::slice::<Impl>::contains"
                 | "core::slice::<Impl>::first"
                 | "core::slice::<Impl>::last"
                 | "alloc::slice::<Impl>::to_vec" => !window_recv && !mut_u8_recv,
+                // A shared `&[u8]` window is `ll_slice_contains_c`.
+                "core::slice::<Impl>::contains" => true,
                 // FUN_DECL_IDENT spelling. Non-Repeat first/last stay the
                 // residual `slice_first` diamond (`desugar/call.rs`).
                 "core::slice::[v0]::first" | "core::slice::[v0]::last" => {

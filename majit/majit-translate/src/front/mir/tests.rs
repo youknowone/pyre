@@ -70037,6 +70037,32 @@ fn assert_no_instance_cast(graph: &FunctionGraph, root: &str) {
     assert_eq!(casts, 0, "{}", graph.dump());
 }
 
+/// `string.contains(&b'_')` of a `&[u8]` parameter passes the length word.
+#[test]
+fn byte_window_contains_passes_items_length_and_item() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "string_to_float")
+        .expect("lower string_to_float");
+    let args = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.join("::") == majit_ir::rvec::SLICE_CONTAINS_C => Some(args.len()),
+            _ => None,
+        });
+    assert_eq!(args, Some(3), "{}", graph.dump());
+    assert!(!graph_calls_leaf(&graph, "contains"), "{}", graph.dump());
+}
+
 /// `for cp in rendered.code_points()` in `wtf8_display_string` moves the
 /// iterator into the loop variable; the move is not an instance cast.
 #[test]
