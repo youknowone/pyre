@@ -4223,8 +4223,26 @@ impl Bookkeeper {
         None
     }
 
+    /// Nullable instance of a harvested `_alloc_flavor_ = raw` class
+    /// (`rclass.py` `getgcflavor`). Its `InstanceRepr` is a raw `Ptr`
+    /// whose kind is int (`history.py` `getkind`), the word the front
+    /// end reads for a `_copaque_` handle (`rffi.py` `COpaquePtr`).
+    fn raw_opaque_ptr_annotation(self: &Rc<Self>, pointee: &str) -> Option<SomeValue> {
+        if !self.is_raw_alloc_flavor(pointee) {
+            return None;
+        }
+        let classdef = self.classdef_for_known_struct_root(pointee)?;
+        Some(SomeValue::Instance(super::model::SomeInstance::new(
+            Some(classdef),
+            true,
+            std::collections::BTreeMap::new(),
+        )))
+    }
+
     /// Classdef-less `SomeInstance(can_be_None=True)` for a `*mut T` /
-    /// `*const T` whose pointee has no harvested owner layout.
+    /// `*const T` whose pointee has no harvested owner layout, unless
+    /// that pointee is in the raw set — then the raw class's nullable
+    /// instance (`rclass.py` `getgcflavor`).
     ///
     /// `llannotation.py` `lltype_to_annotation` of
     /// `lltype.Ptr(lltype.OpaqueType(T))` (`rffi.py` `COpaquePtr`) is
@@ -4234,15 +4252,21 @@ impl Bookkeeper {
     /// of the same undeclared spelling is already this classdef-less
     /// instance (`project_struct_field_type` Impossible pointee).
     pub fn undeclared_raw_ptr_nullable_annotation(
-        &self,
+        self: &Rc<Self>,
         class_root: &str,
     ) -> Option<super::model::SomeValue> {
-        let layouts = self.struct_layouts.borrow();
-        raw_ptr_undeclared_opaque_pointee(layouts.as_ref(), class_root)?;
-        let pointee = raw_ptr_adt_pointee(class_root)?;
-        let fields = self.struct_fields.borrow();
-        if struct_root_is_gcarray_ptr_wrapper(pointee, fields.as_deref()) {
-            return None;
+        let pointee = {
+            let layouts = self.struct_layouts.borrow();
+            raw_ptr_undeclared_opaque_pointee(layouts.as_ref(), class_root)?
+        };
+        {
+            let fields = self.struct_fields.borrow();
+            if struct_root_is_gcarray_ptr_wrapper(pointee, fields.as_deref()) {
+                return None;
+            }
+        }
+        if let Some(s) = self.raw_opaque_ptr_annotation(pointee) {
+            return Some(s);
         }
         Some(undeclared_raw_ptr_nullable_instance())
     }
@@ -8574,6 +8598,15 @@ impl Bookkeeper {
                 return crate::translator::rtyper::llannotation::lltype_to_annotation(ll);
             }
             let s_pointee = self.project_struct_field_type(pointee);
+            // The class is raw (`rclass.py` `getgcflavor`), so its repr
+            // is a raw `Ptr` whose kind is int (`history.py` `getkind`),
+            // the word the front end reads. When it is `None`, fall
+            // through to the existing classdef-less arm.
+            if matches!(s_pointee, SomeValue::Impossible)
+                && let Some(s) = self.raw_opaque_ptr_annotation(pointee)
+            {
+                return s;
+            }
             if matches!(
                 s_pointee,
                 SomeValue::Integer(_)
@@ -18878,6 +18911,143 @@ pub(crate) mod tests {
                 assert!(inst.can_be_none, "a stored raw pointer can be null");
             }
             other => panic!("expected classdef-less instance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_struct_field_type_raw_ptr_to_declared_opaque_is_the_raw_class() {
+        // `rffi.py` `COpaquePtr`: a `_copaque_` / `_alloc_flavor_ = raw`
+        // handle is the raw class (`rclass.py` `getgcflavor`). Its
+        // InstanceRepr is a raw `Ptr` whose kind is int (`history.py`
+        // `getkind`).
+        use crate::annotator::model::SomeValue;
+        use crate::model::{ConcreteType, getkind};
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
+        use crate::translator::rtyper::rclass::{Flavor, getgcflavor, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+        use std::collections::HashSet;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        bk.set_raw_alloc_flavor_structs(HashSet::from(["ssl::NativeSession".to_string()]));
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        for spelling in ["*mut ssl::NativeSession", "*mut native::ssl::NativeSession"] {
+            match bk.project_struct_field_type(spelling) {
+                SomeValue::Instance(inst) => {
+                    assert!(inst.can_be_none, "{spelling} can be null");
+                    let classdef = inst
+                        .classdef
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{spelling} has a classdef"));
+                    assert_eq!(
+                        getgcflavor(classdef).expect("flavor"),
+                        Flavor::Raw,
+                        "{spelling} class is raw"
+                    );
+                    let repr = getinstancerepr(&rtyper, Some(classdef), Flavor::Raw)
+                        .expect("InstanceRepr");
+                    assert_eq!(repr.gc_flavor_str(), Some("raw"));
+                    let ll = repr.lowleveltype();
+                    match ll {
+                        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ptr) => {
+                            match &ptr.TO {
+                                PtrTarget::ForwardReference(fwd) => {
+                                    assert_eq!(fwd._gckind, GcKind::Raw, "{spelling} Ptr is raw");
+                                }
+                                other => {
+                                    panic!("{spelling} Ptr.TO is ForwardReference, got {other:?}")
+                                }
+                            }
+                        }
+                        other => panic!("{spelling} lowleveltype is Ptr, got {other:?}"),
+                    }
+                    assert_eq!(
+                        getkind(ll),
+                        ConcreteType::Signed,
+                        "{spelling} getkind is int"
+                    );
+                }
+                other => panic!("expected Instance, got {other:?} for {spelling}"),
+            }
+        }
+    }
+
+    #[test]
+    fn project_struct_field_type_printer_copaque_spelling_is_the_raw_class() {
+        // The printer spelling of a `_copaque_` Opaque (`rffi.py`
+        // `COpaquePtr`) plus the harvest set is the joint
+        // `project_struct_field_type` / `undeclared_raw_ptr_nullable_annotation`
+        // consume. Hand-written strings miss that joint.
+        use crate::annotator::model::SomeValue;
+        use crate::test_support::mir_json;
+        use crate::translator::rtyper::rclass::{Flavor, getgcflavor};
+        use majit_charon_reader::Llbc;
+
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let context_adt = serde_json::json!({
+            "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null}
+        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["fixture", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+                }]
+            }),
+        );
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+        let harvested = crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(
+            std::slice::from_ref(&llbc),
+        );
+        let ptr = serde_json::json!({"RawPtr": [context_adt, "Mut"]});
+        let spelling = crate::front::mir::charon_type_value_to_ast_string(&ptr, &llbc, 0);
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        bk.set_raw_alloc_flavor_structs(harvested);
+        for got in [
+            bk.project_struct_field_type(&spelling),
+            bk.undeclared_raw_ptr_nullable_annotation(&spelling)
+                .unwrap_or_else(|| panic!("{spelling} undeclared_raw_ptr_nullable_annotation")),
+        ] {
+            match got {
+                SomeValue::Instance(inst) => {
+                    assert!(inst.can_be_none, "{spelling} can be null");
+                    let classdef = inst
+                        .classdef
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{spelling} has a classdef"));
+                    assert_eq!(
+                        getgcflavor(classdef).expect("flavor"),
+                        Flavor::Raw,
+                        "{spelling} class is raw"
+                    );
+                }
+                other => panic!("expected Instance, got {other:?} for {spelling}"),
+            }
         }
     }
 

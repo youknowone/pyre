@@ -5923,6 +5923,34 @@ pub(in crate::front::mir) fn raw_ptr_nongc_adt_is_int_bank(
     })
 }
 
+/// Whether a `RawPtr` peels to a harvested Opaque TypeDecl
+/// (`rffi.py` `COpaquePtr`). A flavor-raw Struct is not this arm:
+/// [`flavor_raw_pointer_class_root`] paints it `Ref(Some(root))`.
+fn raw_ptr_flavor_raw_pointee_is_opaque(
+    ty: &TyRef,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc)) else {
+        return false;
+    };
+    let Some(pointee) = node
+        .as_object()
+        .and_then(|obj| obj.get("RawPtr"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|args| args.first())
+        .and_then(|pointee| strip_ty_wrappers(pointee, llbc))
+    else {
+        return false;
+    };
+    if !flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
+        return false;
+    }
+    adt_node_def_id(pointee)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| matches!(td.kind, TypeDeclKind::Opaque))
+}
+
 pub(in crate::front::mir) fn tyref_to_value_type_with(
     ty: &TyRef,
     llbc: &Llbc,
@@ -6345,6 +6373,18 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     if tyref_is_raw_byte_ptr(ty, llbc) {
         return ValueType::Int;
     }
+    // `rffi.py` `COpaquePtr` / `history.py` `getkind` of a raw `Ptr` is
+    // `'int'`. A `RawPtr` of a harvested Opaque TypeDecl is that Ptr.
+    // Classify before [`flavor_raw_pointer_class_root`] so the result
+    // stays Int; `&T` / `&mut T` and a flavor-raw Struct still take the
+    // class-root Ref paint below. `struct_fields` is None so a GcArray
+    // item pointer is not claimed here ([`ty_is_gcarray_item_pointer`]
+    // below).
+    if raw_ptr_nongc_adt_is_int_bank(ty, llbc, raw_alloc_flavor_structs, None)
+        && raw_ptr_flavor_raw_pointee_is_opaque(ty, llbc, raw_alloc_flavor_structs)
+    {
+        return ValueType::Int;
+    }
     // Flavor-raw class root (`rclass.py getgcflavor`) before the
     // storage-raw word, the same order [`ty_is_raw_address`] uses.
     if let Some(root) =
@@ -6485,6 +6525,11 @@ pub(in crate::front::mir) struct LlbcDerived {
     /// any query. Paint and registration read that set. An artefact that
     /// is never seeded computes its own harvest on first read.
     exception_class_hints: std::sync::OnceLock<Vec<crate::front::llbc_hints::ExceptionClassHint>>,
+    /// `_copaque_` intern keys visible while lowering this artefact.
+    /// The production frontend seeds the program-wide union of every
+    /// artefact before any query. An artefact that is never seeded
+    /// computes its own harvest on first read.
+    copaque_identities: std::sync::OnceLock<Vec<String>>,
     /// Class root of the unique `PyFrame` pointee `FrameAnchor::new` takes.
     pub(in crate::front::mir) frame_class_root: std::sync::OnceLock<Option<String>>,
     /// FunDecl paths whose artefact-local `oopspec_*` marker consts spell
@@ -8475,6 +8520,33 @@ pub(crate) fn seed_program_exception_class_hints(
 ) {
     if llbc_derived(llbc).exception_class_hints.set(hints).is_err() {
         panic!("exception class hints queried before the program-wide seed");
+    }
+}
+
+/// `_copaque_` intern keys visible to this artefact.
+///
+/// The production frontend seeds the program-wide union of every
+/// artefact before any query. An unseeded artefact, including a
+/// single-artefact unit test, computes its own harvest on first read.
+pub(crate) fn llbc_copaque_identities(llbc: &Llbc) -> &Vec<String> {
+    llbc_derived(llbc).copaque_identities.get_or_init(|| {
+        crate::front::llbc_hints::harvest_copaque_identities_from_llbcs(std::slice::from_ref(llbc))
+    })
+}
+
+/// Install `identities` as this artefact's program-wide `_copaque_` set.
+///
+/// Call once, after load and after any `type_decls_mut` that drops
+/// `Llbc::derived`, and before a query that reads
+/// [`llbc_copaque_identities`]. A second call panics: the lock was
+/// already filled, so a query ran before the seed.
+pub(crate) fn seed_program_copaque_identities(llbc: &Llbc, identities: Vec<String>) {
+    if llbc_derived(llbc)
+        .copaque_identities
+        .set(identities)
+        .is_err()
+    {
+        panic!("copaque identities queried before the program-wide seed");
     }
 }
 
@@ -25508,6 +25580,9 @@ fn intern_adt_type_decl_identity(
     if !type_args.is_empty() {
         return None;
     }
+    if let Some(key) = marked_copaque_ast_name(llbc, &name) {
+        return Some(key);
+    }
     if let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc))
         && let Some(root) = adt_node_class_root_identity(node, llbc, tombstoned)
     {
@@ -26704,9 +26779,19 @@ impl<'a> From<&'a std::collections::HashSet<String>> for AdtHead<'a> {
     }
 }
 
+/// Intern key when `name_path` is a `_copaque_` TypeDecl (`rffi.py`
+/// `COpaquePtr`). The leaf is not the identity (`Context` is shared by
+/// several types); the harvest stores [`alloc_flavor_class_intern_key`].
+fn marked_copaque_ast_name(llbc: &Llbc, name_path: &str) -> Option<String> {
+    let stripped = majit_ir::descr::strip_generic_args(name_path);
+    let key = crate::front::llbc_hints::alloc_flavor_class_intern_key(stripped.as_ref());
+    llbc_copaque_identities(llbc).contains(&key).then_some(key)
+}
+
 /// CAST head of one ADT declaration path.
 ///
-/// A marked exception class is its intern key. A withdrawn duplicate leaf
+/// A marked exception class is its intern key. A `_copaque_` TypeDecl
+/// (`rffi.py` `COpaquePtr`) is its intern key. A withdrawn duplicate leaf
 /// is the crate-stripped path [`tombstoned_owner_spelling`] paints. A std
 /// cell TypeDecl (`core::cell` / `std::cell` / crate-stripped `cell`,
 /// leaf `Ref` / `RefMut` / `RefCell`) keeps that module path so a
@@ -26723,6 +26808,9 @@ fn adt_ast_head(llbc: &Llbc, name_path: &str, head: AdtHead<'_>) -> String {
     let AdtHead::Leaf(tombstoned) = head else {
         return name_path.to_string();
     };
+    if let Some(key) = marked_copaque_ast_name(llbc, name_path) {
+        return key;
+    }
     if crate::front::std_identity::is_std_cell_wrapper_path(name_path) {
         return super::class_identity_spelling(name_path, tombstoned);
     }

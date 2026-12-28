@@ -189,9 +189,9 @@ use crate::front::mir::tests::{
     empty_llbc, fixture_item_meta, fixture_llbc, fixture_span, fixture_ty, gctype_impl_row,
     gctype_trait_decl, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct, interior_i64,
     interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
-    llbc_with_trait_impls, llbc_with_types, llbc_with_types_impls, llbc_with_types_traits,
-    mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl, option_adt_node,
-    option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
+    llbc_with_trait_impls, llbc_with_types, llbc_with_types_funs_globals, llbc_with_types_impls,
+    llbc_with_types_traits, mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl,
+    option_adt_node, option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
     range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
     struct_field_json, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
     type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
@@ -5270,6 +5270,213 @@ fn flavor_raw_struct_borrow_is_int_banked_with_class_root() {
         crate::model::ConcreteType::GcRef,
         "empty flavor set cannot int-bank at the legacy layer"
     );
+}
+
+/// `rffi.py` `COpaquePtr`: `*mut T` of a `_copaque_` Opaque TypeDecl is
+/// `history.py` `getkind` `'int'`. An external returning it is harvested
+/// with `Int`; an undeclared Opaque pointee is still declined. `&T` /
+/// `&mut T` keep the flavor-raw class-root Ref paint; `get_type_flag`
+/// int-banks every spelling so a `&mut *p` reborrow stays in the int bank.
+#[test]
+fn copaque_foreign_raw_ptr_projects_to_int_and_harvests() {
+    let context_adt = serde_json::json!({
+        "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    let other_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    let mut_ptr = |adt: &serde_json::Value| serde_json::json!({"RawPtr": [adt, "Mut"]});
+    let shared_ref = serde_json::json!({"Ref": ["Erased", context_adt.clone(), "Shared"]});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", context_adt.clone(), "Mut"]});
+    let context_new = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(&["some_crate", "ssl", "context_new"]),
+        "signature": mir_json::signature(serde_json::json!([]), &mut_ptr(&context_adt)),
+        "body": "Opaque",
+    });
+    let other_new = serde_json::json!({
+        "def_id": 1,
+        "item_meta": foreign_meta(&["some_crate", "ssl", "other_new"]),
+        "signature": mir_json::signature(serde_json::json!([]), &mut_ptr(&other_adt)),
+        "body": "Opaque",
+    });
+    let marker = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "_copaque_Context"]),
+        "global_kind": "NamedConst",
+        "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+    });
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![
+            opaque_type(0, &["some_crate", "ssl", "Context"]),
+            opaque_type(1, &["some_crate", "ssl", "OtherHandle"]),
+            opaque_type(2, &["some_crate", "other", "Context"]),
+        ],
+        vec![context_new, other_new],
+        vec![marker],
+    );
+    let harvested =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+    let identity =
+        crate::front::llbc_hints::alloc_flavor_class_intern_key("some_crate::ssl::Context");
+    let sibling =
+        crate::front::llbc_hints::alloc_flavor_class_intern_key("some_crate::other::Context");
+    assert_eq!(
+        harvested,
+        std::collections::HashSet::from([identity.clone()])
+    );
+    assert_ne!(identity, sibling);
+    assert_eq!(
+        crate::front::llbc_hints::harvest_copaque_identities_from_llbcs(std::slice::from_ref(
+            &llbc
+        )),
+        vec![identity.clone()]
+    );
+    let sibling_adt = serde_json::json!({
+        "Adt": {"id": 2, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    assert_eq!(
+        charon_type_value_to_ast_string(&mut_ptr(&context_adt), &llbc, 0),
+        format!("*mut {identity}"),
+        "marked Opaque prints the intern key"
+    );
+    assert_eq!(
+        charon_type_value_to_ast_string(&mut_ptr(&other_adt), &llbc, 0),
+        "*mut OtherHandle",
+        "unmarked Opaque keeps its leaf"
+    );
+    assert_eq!(
+        charon_type_value_to_ast_string(&mut_ptr(&sibling_adt), &llbc, 0),
+        "*mut Context",
+        "unmarked Opaque that shares the leaf Context keeps the leaf"
+    );
+
+    let context_fd = llbc.fn_by_id(0).expect("context_new");
+    let other_fd = llbc.fn_by_id(1).expect("other_new");
+    assert_eq!(
+        tyref_to_value_type(&context_fd.signature.output, &llbc),
+        ValueType::Int,
+        "*mut Context of a _copaque_ Opaque is Int"
+    );
+    assert!(
+        matches!(
+            tyref_to_value_type(&other_fd.signature.output, &llbc),
+            ValueType::Ref(_)
+        ),
+        "undeclared Opaque *mut OtherHandle stays Ref, got {:?}",
+        tyref_to_value_type(&other_fd.signature.output, &llbc)
+    );
+    let shared_ty = TyRef::Other(shared_ref.into());
+    let mut_ty = TyRef::Other(mut_ref.into());
+    assert!(
+        matches!(
+            tyref_to_value_type(&shared_ty, &llbc),
+            ValueType::Ref(Some(ref root)) if root.contains("Context")
+        ),
+        "&Context of a _copaque_ Opaque is Ref(Some(root)), got {:?}",
+        tyref_to_value_type(&shared_ty, &llbc)
+    );
+    assert!(
+        matches!(
+            tyref_to_value_type(&mut_ty, &llbc),
+            ValueType::Ref(Some(ref root)) if root.contains("Context")
+        ),
+        "&mut Context of a _copaque_ Opaque is Ref(Some(root)), got {:?}",
+        tyref_to_value_type(&mut_ty, &llbc)
+    );
+
+    let harvested_rows = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    let context_row = harvested_rows
+        .iter()
+        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("context_new"));
+    assert!(
+        context_row.is_some(),
+        "external returning *mut Context is harvested: {harvested_rows:?}"
+    );
+    assert_eq!(
+        context_row.map(|(_, _, result_ty, _)| result_ty),
+        Some(&ValueType::Int)
+    );
+    assert!(
+        harvested_rows
+            .iter()
+            .all(|(segments, _, _, _)| segments.last().map(String::as_str) != Some("other_new")),
+        "undeclared Opaque *mut OtherHandle is declined: {harvested_rows:?}"
+    );
+
+    let word = crate::layout::target_word_size();
+    let unsigned = (
+        majit_ir::descr::ArrayFlag::Unsigned,
+        majit_ir::value::Type::Int,
+        word,
+    );
+    for spelling in [
+        "*mut some_crate::ssl::Context",
+        &format!("*mut {identity}"),
+        "&some_crate::ssl::Context",
+        "&mut some_crate::ssl::Context",
+    ] {
+        assert_eq!(
+            crate::codewriter::call::get_type_flag(spelling, &harvested),
+            unsigned,
+            "{spelling}"
+        );
+    }
+}
+
+/// A harvested field of `*mut some_crate::ssl::Context` spells the intern
+/// key when the TypeDecl is `_copaque_` (`rffi.py` `COpaquePtr`).
+#[test]
+fn copaque_struct_field_row_spells_intern_key() {
+    let context_adt = serde_json::json!({
+        "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    let marker = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "_copaque_Context"]),
+        "global_kind": "NamedConst",
+        "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+    });
+    let holder = type_decl_struct(
+        1,
+        &["fixture", "W_SSLContext"],
+        vec![named_copy_field(
+            "backend",
+            serde_json::json!({"RawPtr": [context_adt, "Mut"]}),
+        )],
+    );
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![opaque_type(0, &["some_crate", "ssl", "Context"]), holder],
+        vec![],
+        vec![marker],
+    );
+    let harvested =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+    let identity =
+        crate::front::llbc_hints::alloc_flavor_class_intern_key("some_crate::ssl::Context");
+    let (_, _, fields, _, _, _, _, _) = super::derive_program_metadata(
+        &llbc,
+        &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
+        super::no_immutable_fields(),
+        &harvested,
+        &[],
+    );
+    let rows = fields
+        .fields
+        .get("W_SSLContext")
+        .or_else(|| fields.fields.get("fixture::W_SSLContext"))
+        .expect("holder field rows");
+    let backend = rows
+        .iter()
+        .find(|row| row.name == "backend")
+        .unwrap_or_else(|| panic!("backend row in {rows:?}"));
+    assert_eq!(backend.ty, format!("*mut {identity}"));
 }
 
 /// A flavor-raw tagged enum stays a front `Ref` (`rclass.py InstanceRepr`
