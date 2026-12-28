@@ -2905,7 +2905,7 @@ fn gcarray_identity_annotation(root: &str) -> Option<SomeValue> {
 
 /// `SomePtr(GcArray(ITEM))` for a scalar `_arrayfld` block
 /// (`lltype.py` `GcArray`, `llannotation.py` `lltype_to_annotation`).
-fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
+pub(crate) fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
     use crate::translator::rtyper::lltypesystem::lltype::{Array, Ptr, PtrTarget};
     let item = flexible_gcarray_primitive_item(items_ty)?;
     Some(
@@ -17892,7 +17892,7 @@ pub(crate) mod tests {
         let leaf = "TypedItemsBlock";
         let wrapper_rows = vec![
             ("capacity".to_string(), "usize".to_string()),
-            ("items".to_string(), "[u64;0]".to_string()),
+            ("items".to_string(), "[i64;0]".to_string()),
         ];
         reg.fields
             .insert(identity.to_string(), wrapper_rows.clone());
