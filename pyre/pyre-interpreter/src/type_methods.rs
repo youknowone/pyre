@@ -3020,7 +3020,10 @@ fn parse_spec_int(chars: &[char], i: &mut usize) -> Result<usize, crate::PyError
 }
 
 fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
-    let cps: Vec<CodePoint> = spec.code_points().collect();
+    let mut cps = Vec::new();
+    for cp in spec.code_points() {
+        cps.push(cp);
+    }
     // The structural scan below tests for ASCII delimiters only, so it runs on
     // the lossy `char` view; a code point with no `char` matches none of them
     // either way.  `cps` keeps the true code points for the fill and for the
@@ -3303,7 +3306,10 @@ fn format_complex_component(
 /// the engine width by the number of inserted separators keeps Python's width
 /// measured against the final grouped result.
 fn float_engine_spec_with_width(p: &ParsedSpec, width: Option<usize>) -> Wtf8Buf {
-    let cps: Vec<CodePoint> = p.engine_spec.code_points().collect();
+    let mut cps = Vec::new();
+    for cp in p.engine_spec.code_points() {
+        cps.push(cp);
+    }
     let mut out = Wtf8Buf::new();
     for cp in &cps[..p.width_start] {
         out.push(*cp);
@@ -3323,10 +3329,13 @@ fn fractional_digit_count(s: &str) -> usize {
     let Some(dot) = s.find('.') else {
         return 0;
     };
-    s[dot + 1..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .count()
+    let bytes = s.as_bytes();
+    let start = dot + 1;
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    end - start
 }
 
 /// `_parse_number`: whether the digit run of `s` starting at `i` is followed
@@ -4768,20 +4777,20 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
             .map_err(|e| format_spec_err(e, spec, "float", false))?;
-        let rendered: &str = &rendered;
         let bytes = rendered.as_bytes();
         let to_number = usize::from(!bytes.is_empty() && matches!(bytes[0], b'-' | b'+' | b' '));
-        let (has_dec, to_remainder) = parse_number(rendered, to_number);
+        let (has_dec, to_remainder) = parse_number(&rendered, to_number);
         let to_dec = to_remainder - usize::from(has_dec);
         let sign = &rendered[..to_number];
         let int_digits = &rendered[to_number..to_dec];
         let remainder = &rendered[to_remainder..];
+        let align = p.align.unwrap_or('>');
         let grouped = if !loc_thousands.is_empty() && !int_digits.is_empty() {
             // `_calc_num_width:696-704`: everything that is not padding or an
             // integer digit is `extra_length`, and a `0=` spec owes the rest of
             // the width in separated zeros.
             let extra_length = to_number + usize::from(has_dec) + remainder.chars().count();
-            let n_min_width = if p.fill == '0' && p.align == Some('=') {
+            let n_min_width = if p.fill == '0' && align == '=' {
                 p.width as i32 - extra_length as i32
             } else {
                 0
@@ -4803,7 +4812,7 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             body.push_str(&loc_dec);
         }
         body.push_str(remainder);
-        return pad_to_width(body, p.fill, p.align.unwrap_or('>'), p.width);
+        return pad_to_width(body, p.fill, align, p.width);
     }
     if p.fill.to_char().is_none() {
         // A fill with no `char` cannot come back out of the `String`-typed
@@ -4840,7 +4849,8 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             rendered, separator, digits,
         )));
     }
-    let parsed = rustpython_common::format::FormatSpec::parse(&p.engine_spec)
+    let engine_spec = p.engine_spec;
+    let parsed = rustpython_common::format::FormatSpec::parse(&engine_spec)
         .map_err(|e| format_spec_err(e, spec, "float", false))?;
     let s = parsed
         .format_float(v)
