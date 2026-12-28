@@ -17083,8 +17083,13 @@ fn special_type_attr_delete(
 pub fn __majit_wrap_type_descr_set_name(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, crate::PyError> {
-    let mut w_type = args[1];
-    let mut w_value = args[2];
+    type_descr_set_name_w(args[1], args[2])
+}
+
+pub(crate) fn type_descr_set_name_w(
+    mut w_type: PyObjectRef,
+    mut w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     pyre_object::with_roots!(w_type, w_value => {
         check_set_special_type_attr!(w_type, w_value, "__name__")
     })?;
@@ -17109,7 +17114,7 @@ pub fn __majit_wrap_type_descr_set_name(
     // single 0x00 byte in WTF-8.
     pyre_object::with_roots!(w_type, w_value => crate::builtins::check_surrogate(w_value))?;
     let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_value) };
-    if wtf8.as_bytes().contains(&0) {
+    if pyre_object::rutf8::ll_contains(wtf8, 0) {
         return Err(crate::error::oefmt_noargs(
             crate::PyErrorKind::ValueError,
             "type name must not contain null characters",
