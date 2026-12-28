@@ -1274,16 +1274,7 @@ impl W_BufferedRandom {
     }
 
     fn __repr__(&self) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let slot = self.pin_self();
-        if !crate::display::c_repr_enter(Self::from_slot(slot).self_obj())? {
-            return Err(crate::PyError::runtime_error(
-                "reentrant call inside BufferedRandom.__repr__",
-            ));
-        }
-        let result =
-            super::interp_bufferedio::buffered_repr_inner(Self::from_slot(slot).self_obj());
-        crate::display::c_repr_leave(Self::from_slot(slot).self_obj(), result)
+        super::interp_bufferedio::buffered_repr_inner(self.self_obj())
     }
 }
 

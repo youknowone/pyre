@@ -2474,9 +2474,10 @@ impl W_TextIOWrapper {
         let slot = self.pin_self();
         Self::from_slot(slot).check_init()?;
         if !crate::display::c_repr_enter(Self::from_slot(slot).self_obj())? {
-            return Err(crate::PyError::runtime_error(
-                "reentrant call inside TextIOWrapper.__repr__",
-            ));
+            let typename = crate::type_methods::arg_type_name(Self::from_slot(slot).self_obj());
+            return Err(crate::PyError::runtime_error(format!(
+                "reentrant call inside {typename}.__repr__"
+            )));
         }
         let result = textio_repr_inner(Self::from_slot(slot).self_obj());
         crate::display::c_repr_leave(Self::from_slot(slot).self_obj(), result)
@@ -2489,21 +2490,28 @@ fn textio_repr_inner(self_obj: PyObjectRef) -> Result<rustpython_wtf8::Wtf8Buf, 
     let mut self_obj = W_TextIOWrapper::from_slot(slot).self_obj();
     let typename = crate::type_methods::arg_type_name(self_obj);
     let mut fields = rustpython_wtf8::Wtf8Buf::new();
-    if W_TextIOWrapper::from_slot(slot).state != STATE_DETACHED {
-        let buffer_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(W_TextIOWrapper::from_slot(slot).w_buffer);
-        if let Ok(mut name) = pyre_object::with_roots!(self_obj => crate::baseobjspace::getattr_str(
-            pyre_object::gc_roots::shadow_stack_get(buffer_slot),
-            "name",
-        )) {
-            fields.push_str(" name=");
-            fields.push_wtf8(&unsafe {
-                pyre_object::with_roots!(self_obj, name => crate::display::py_repr_wtf8(name))?
-            });
+    // ValueError: the underlying stream was detached.
+    let w_name = match pyre_object::with_roots!(self_obj => crate::baseobjspace::findattr(self_obj, "name"))
+    {
+        Ok(w_name) => w_name,
+        Err(mut err) => {
+            let w_value_error = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                pyre_object::interp_exceptions::ExcKind::ValueError,
+            );
+            if !pyre_object::with_roots!(self_obj => err.match_(PY_NULL, w_value_error)) {
+                return Err(err);
+            }
+            None
         }
+    };
+    if let Some(mut name) = w_name {
+        fields.push_str(" name=");
+        fields.push_wtf8(&unsafe {
+            pyre_object::with_roots!(self_obj, name => crate::display::py_repr_wtf8(name))?
+        });
     }
-    if let Ok(mut mode) =
-        pyre_object::with_roots!(self_obj => crate::baseobjspace::getattr_str(self_obj, "mode"))
+    if let Some(mut mode) =
+        pyre_object::with_roots!(self_obj => crate::baseobjspace::findattr(self_obj, "mode"))?
     {
         fields.push_str(" mode=");
         fields.push_wtf8(&unsafe {
