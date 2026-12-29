@@ -1,5 +1,5 @@
-# A set of objects with the default __hash__ and __eq__ finds an element that
-# is already in it when the insertion or the test is compiled.
+# CPython-suite gap: test_set adds identity-hashed objects a few times each, never in a compiled loop.
+# parity-tests reason: a compiled `add`, `in`, `discard` or set comprehension must find an object with the default __hash__ that is already in the set.
 
 
 class A:
@@ -44,3 +44,5 @@ for items in (one, three, classes):
             contains({A()}, items),
             discard(items),
         )
+print("OK")
+
