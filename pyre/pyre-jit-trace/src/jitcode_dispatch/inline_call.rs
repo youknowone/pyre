@@ -1570,6 +1570,95 @@ fn is_load_fast_unbound_check_goto(
     dst == src
 }
 
+/// `pyopcode.py RAISE_VARARGS`'s own operand dispatch, as flatten emits it:
+/// `inline_call_r_i` of `exception_is_valid_obj_as_class_w`, then
+/// `goto_if_not*` on that Int. The walk takes one arm and records a guard,
+/// and both arms raise, so this is not app-level control flow.
+fn is_raise_class_test_goto(
+    body_code: &[u8],
+    descr_refs: &[DescrRef],
+    last_non_live: Option<&crate::jitcode_runtime::DecodedOp>,
+    goto: &crate::jitcode_runtime::DecodedOp,
+) -> bool {
+    let Some(prev) = last_non_live else {
+        return false;
+    };
+    if !prev.opname.starts_with("inline_call_r_i") {
+        return false;
+    }
+    if !goto.opname.starts_with("goto_if_not") {
+        return false;
+    }
+    let Some(&dst) = body_code.get(prev.next_pc.wrapping_sub(1)) else {
+        return false;
+    };
+    let Some(&src) = body_code.get(goto.pc + 1) else {
+        return false;
+    };
+    if dst != src {
+        return false;
+    }
+    inline_call_callee_is_exception_class_test(body_code, descr_refs, prev)
+}
+
+/// The JitCode `walk_descent_body` follows for an `inline_call_*`: descr
+/// operand → JitCode descr → jitcode, compared by `fnaddr` when the jitcode
+/// carries one, otherwise by the name's last path segment.
+fn inline_call_callee_is_exception_class_test(
+    body_code: &[u8],
+    descr_refs: &[DescrRef],
+    call: &crate::jitcode_runtime::DecodedOp,
+) -> bool {
+    let descr_index = body_code.get(call.pc + 1).copied().unwrap_or(0) as usize
+        | ((body_code.get(call.pc + 2).copied().unwrap_or(0) as usize) << 8);
+    let Some(descr) = body_descr_at(descr_refs, descr_index) else {
+        return false;
+    };
+    let Some(index) = descr.as_jitcode_descr().map(|jc| jc.jitcode_index()) else {
+        return false;
+    };
+    if let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) {
+        return jitcode_is_exception_class_test(jc.fnaddr, &jc.name);
+    }
+    if let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(index as i32) {
+        return jitcode_is_exception_class_test(pjc.jitcode.fnaddr, pjc.jitcode.name());
+    }
+    false
+}
+
+fn jitcode_is_exception_class_test(fnaddr: i64, name: &str) -> bool {
+    let target =
+        pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w as *const () as usize;
+    if fnaddr != 0 {
+        fnaddr as usize == target
+    } else {
+        name.rsplit("::").next() == Some("exception_is_valid_obj_as_class_w")
+    }
+}
+
+/// Per-fn pools stamp `make_jitcode_descr(slot)` (`sub_descr_pool_for_payload`),
+/// so `as_jitcode_descr().jitcode_index()` is the slot. The callee JitCode
+/// lives on `RuntimeBhDescr::JitCode`; rewrite those slots to the callee's
+/// all-jitcodes index so a body scan can follow `inline_call_*` the way
+/// `walk_descent_body` does through descr_refs.
+fn descr_refs_with_inline_call_callees(
+    descr_refs: &[DescrRef],
+    perfn_descrs: &[majit_metainterp::jitcode::RuntimeBhDescr],
+) -> Vec<DescrRef> {
+    descr_refs
+        .iter()
+        .enumerate()
+        .map(|(i, descr)| {
+            perfn_descrs
+                .get(i)
+                .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_jitcode_owned)
+                .and_then(|jc| jc.try_index())
+                .map(crate::descr::make_jitcode_descr)
+                .unwrap_or_else(|| descr.clone())
+        })
+        .collect()
+}
+
 /// Whether running a straight-line callee body before deciding to keep it can
 /// have no app-visible effect: no branch, no live-heap write, and no residual
 /// outside `pure_helpers`.  Portal-frame vable traffic and constant/int boxing
@@ -1780,6 +1869,10 @@ pub(crate) fn index_inline_sample_safe(
 /// The bounded builtin-dispatch route only admits a straight-line app-level
 /// override. A control-flow-bearing method stays on the original residual
 /// dispatch path, where the interpreter owns its frame and branch semantics.
+///
+/// `pyopcode.py RAISE_VARARGS`'s class test is that opcode's own operand
+/// dispatch, not app-level control flow: the walk takes one arm and records a
+/// guard, and both arms raise.
 pub(crate) fn exception_string_override_straight_line(
     body_code: &[u8],
     descr_refs: &[DescrRef],
@@ -1792,6 +1885,7 @@ pub(crate) fn exception_string_override_straight_line(
         is_dispatch_loop_next_instr_switch(&ops, idx, dispatch_switch_pc)
             || !(d.opname.starts_with("goto_if_not") || d.opname.starts_with("switch"))
             || is_load_fast_unbound_check_goto(body_code, previous_non_live_op(&ops, idx), d)
+            || is_raise_class_test_goto(body_code, descr_refs, previous_non_live_op(&ops, idx), d)
     })
 }
 
@@ -8032,18 +8126,20 @@ pub(crate) fn sub_jitcode_body_facts_for_code(
     // Pin and re-read (`gctransform/shadowstack.py` `push_roots`).
     let pin = majit_metainterp::GreenRefPin::pin_one(code as usize);
     let body = crate::state::sub_jitcode_body_for_code(pin.get() as *const ())?;
-    let (descr_refs, _, _) = crate::state::sub_jitcode_descr_pool_for_code(pin.get() as *const ())?;
+    let (descr_refs, perfn_descrs, _) =
+        crate::state::sub_jitcode_descr_pool_for_code(pin.get() as *const ())?;
     // Resolved after the two lookups above so that a code object without an
     // installed body never caches a verdict computed from an absent one.
     let pjc = crate::state::pyjitcode_for_code(pin.get() as *const ())?;
     Some(*pjc.inline_body_facts.get_or_init(|| {
+        let inline_call_descr_refs = descr_refs_with_inline_call_callees(descr_refs, perfn_descrs);
         crate::pyjitcode::InlineBodyFacts {
             contains_raise: callee_body_contains_raise(body.code, descr_refs),
             has_abort_permanent: decoded_ops_on_fresh_frame(body.code, descr_refs)
                 .is_some_and(|ops| ops.iter().any(|op| op.opname == "abort_permanent")),
             exc_override_straight_line: exception_string_override_straight_line(
                 body.code,
-                descr_refs,
+                &inline_call_descr_refs,
                 pjc.metadata.dispatch_switch_pc,
             ),
             exc_override_sample_safe: exception_string_override_sample_safe(
@@ -21125,10 +21221,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
     if nparams != 1 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21297,10 +21390,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
     if nparams != 1 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21515,15 +21605,9 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     if nparams != 1 {
         return Ok(None);
     }
-    // A branch still needs the bounded property-entry control-flow port.  A
-    // nested call does not: the ordinary sub-walk handles it, including the
-    // exception-constructor call in a raising getter.
     // Decided once per callee on its jitcode payload; `None` means no body or
     // descr pool, which this route declines on either way.
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
     // Every guard and the slot pin below can minor-collect.
@@ -21658,10 +21742,7 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21829,10 +21910,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22670,10 +22748,7 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -23035,9 +23110,6 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
     let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
         return Ok(None);
     };
-    if !body_facts.exc_override_straight_line {
-        return Ok(None);
-    }
     let Some(_) = crate::state::sub_jitcode_descr_pool_for_code(w_code) else {
         return Ok(None);
     };
