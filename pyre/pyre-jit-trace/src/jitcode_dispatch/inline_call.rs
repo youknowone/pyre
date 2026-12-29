@@ -1627,10 +1627,11 @@ fn inline_call_callee_is_exception_class_test(
 }
 
 fn jitcode_is_exception_class_test(fnaddr: i64, name: &str) -> bool {
-    let target =
-        pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w as *const () as usize;
+    let target = pyre_interpreter::jit_trace_fnaddr_by_path(
+        "pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w",
+    );
     if fnaddr != 0 {
-        fnaddr as usize == target
+        Some(fnaddr) == target
     } else {
         name.rsplit("::").next() == Some("exception_is_valid_obj_as_class_w")
     }
@@ -20083,6 +20084,57 @@ fn try_walker_inline_type_call_python_new<Sym: WalkSym>(
     Ok(inlined)
 }
 
+/// The metaclass whose version tag pins "calling `w_type` runs `type.__call__`".
+///
+/// `Ok(None)` when the metaclass is `type` itself, `Err(reason)` when the
+/// call may run something else or the answer cannot be pinned.
+///
+/// # Safety
+/// `w_type` must be a live type object.
+pub(super) unsafe fn default_type_call_metaclass(
+    w_type: pyre_object::PyObjectRef,
+) -> Result<Option<pyre_object::PyObjectRef>, &'static str> {
+    let w_metatype = pyre_interpreter::typedef::w_type();
+    // What follows is `type.__call__`.  A metaclass that overrides `__call__`
+    // runs instead of it and may return anything at all, so it stays residual.
+    //
+    // The question is which `__call__` the metatype resolves to, not whether it
+    // is `type` itself: `ABCMeta` supplies `__instancecheck__`,
+    // `__subclasscheck__` and `register` and leaves `__call__` alone, so every
+    // class that registers with a `numbers` / `collections.abc` ABC — which is
+    // every `Fraction`, `Decimal` and `deque` construction — resolves to the
+    // same `type.__call__` a plain class does.  Comparing the metatype's
+    // identity refused all of them.
+    // Metaclass is `space.type(C)` (`BaseUserClassMapdict.getclass`),
+    // not header `w_class` (`layout_header_class` / `gettypefor(typeptr)`).
+    let w_metaclass =
+        unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(w_type) };
+    Ok(if std::ptr::eq(w_metaclass, w_metatype) {
+        None
+    } else {
+        let meta_call =
+            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metaclass, "__call__") };
+        let type_call =
+            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metatype, "__call__") };
+        if meta_call != type_call {
+            return Err("metaclass overrides __call__");
+        }
+        // The answer is a lookup, so a metaclass `__call__` parked in a cell
+        // could be rebound in place after this comparison without moving the
+        // tag that is about to pin it.
+        if unsafe { type_attr_is_cell_backed(w_metaclass, "__call__") } {
+            return Err("metaclass __call__ is in a mutable cell");
+        }
+        // The answer above is a dict lookup, so it needs the same pin the
+        // `__new__` / `__init__` answers get.  A metaclass whose dict changes
+        // are untracked cannot supply one.
+        if unsafe { pyre_object::typeobject::w_type_get_version_tag(w_metaclass) } == 0 {
+            return Err("metaclass has no version tag");
+        }
+        Some(w_metaclass)
+    })
+}
+
 /// Instantiate a user-defined class inside the trace instead of leaving `P()`
 /// an opaque `bh_call_fn` residual that re-enters `type_descr_call_impl`,
 /// `object.__new__` and an interpreted `__init__` frame every iteration.
@@ -20180,43 +20232,9 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
             "type(name, bases, dict) is descr__new__"
         });
     }
-    // What follows is `type.__call__`.  A metaclass that overrides `__call__`
-    // runs instead of it and may return anything at all, so it stays residual.
-    //
-    // The question is which `__call__` the metatype resolves to, not whether it
-    // is `type` itself: `ABCMeta` supplies `__instancecheck__`,
-    // `__subclasscheck__` and `register` and leaves `__call__` alone, so every
-    // class that registers with a `numbers` / `collections.abc` ABC — which is
-    // every `Fraction`, `Decimal` and `deque` construction — resolves to the
-    // same `type.__call__` a plain class does.  Comparing the metatype's
-    // identity refused all of them.
-    // Metaclass is `space.type(C)` (`BaseUserClassMapdict.getclass`),
-    // not header `w_class` (`layout_header_class` / `gettypefor(typeptr)`).
-    let w_metaclass =
-        unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(w_type) };
-    let metaclass_to_pin = if std::ptr::eq(w_metaclass, w_metatype) {
-        None
-    } else {
-        let meta_call =
-            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metaclass, "__call__") };
-        let type_call =
-            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metatype, "__call__") };
-        if meta_call != type_call {
-            return type_call_decline("metaclass overrides __call__");
-        }
-        // The answer is a lookup, so a metaclass `__call__` parked in a cell
-        // could be rebound in place after this comparison without moving the
-        // tag that is about to pin it.
-        if unsafe { type_attr_is_cell_backed(w_metaclass, "__call__") } {
-            return type_call_decline("metaclass __call__ is in a mutable cell");
-        }
-        // The answer above is a dict lookup, so it needs the same pin the
-        // `__new__` / `__init__` answers get.  A metaclass whose dict changes
-        // are untracked cannot supply one.
-        if unsafe { pyre_object::typeobject::w_type_get_version_tag(w_metaclass) } == 0 {
-            return type_call_decline("metaclass has no version tag");
-        }
-        Some(w_metaclass)
+    let metaclass_to_pin = match unsafe { default_type_call_metaclass(w_type) } {
+        Ok(metaclass) => metaclass,
+        Err(reason) => return type_call_decline(reason),
     };
     // A version tag of 0 is a type whose dict changes are not tracked, so the
     // `__new__` / `__init__` / `__del__` lookups below cannot be pinned.
@@ -22748,7 +22766,13 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
+    // A guard that fails inside `__get__` resumes after this `LOAD_ATTR` with
+    // the bound callable as the result: no resume level performs the call that
+    // follows `space.get`. A branch makes that failure ordinary, so the body
+    // must be straight-line until such a level exists.
+    if !sub_jitcode_body_facts_for_code(w_code)
+        .is_some_and(|facts| facts.exc_override_straight_line)
+    {
         return Ok(None);
     }
 

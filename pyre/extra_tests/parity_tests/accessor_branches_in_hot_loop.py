@@ -170,4 +170,67 @@ assert write_data(subject) == (N - 1) // 3 and subject.writes == N - 1
 subject = Subject()
 assert write_prop(subject) == (N - 1) // 4 and subject.writes == N - 1
 
+
+class Fallback:
+    """An AttributeError from the getter reaches `__getattr__`."""
+
+    n = 0
+
+    @property
+    def sometimes(self):
+        if self.n % 3 == 0:
+            raise AttributeError("sometimes")
+        return self.n
+
+    @property
+    def always(self):
+        raise AttributeError("always")
+
+    @property
+    def through_super(self):
+        return super().through_super
+
+    def __getattr__(self, name):
+        return name
+
+
+def fallback_loop(subject, n):
+    for i in range(1, n):
+        subject.n = i
+        assert subject.sometimes == ("sometimes" if i % 3 == 0 else i)
+        assert subject.always == "always"
+        assert subject.through_super == "through_super"
+
+
+fallback_loop(Fallback(), N)
+
+
+def first(name):
+    return "first", name
+
+
+def second(name):
+    return "second", name
+
+
+class PicksHook:
+    def __get__(self, obj, owner):
+        if obj.n % 3 == 0:
+            return first
+        return second
+
+
+class Hooked:
+    n = 0
+    __getattr__ = PicksHook()
+
+
+def hooked_loop(subject, n):
+    for i in range(1, n):
+        subject.n = i
+        assert subject.missing == ("second" if i % 3 else "first", "missing")
+
+
+hooked_loop(Hooked(), N)
+
 print("OK")

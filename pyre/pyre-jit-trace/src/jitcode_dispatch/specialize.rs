@@ -15746,6 +15746,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
 
     let is_canonical = pyre_object::interp_exceptions::is_canonical_exc_class(concrete_callable);
     let mut subclass_lookups = None;
+    let mut metaclass_to_pin = None;
     let subclass_version_tag = if is_canonical {
         None
     } else if heap_exc_class_mixes_layouts(concrete_callable) {
@@ -15769,6 +15770,23 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         if version_tag == 0 {
             return Ok(None);
         }
+        // `objspace.py allocate_instance` registers a finalizer for such an
+        // instance, and the emitted allocation does not.
+        if unsafe { pyre_object::typeobject::w_type_get_hasuserdel(concrete_callable) } {
+            return Ok(None);
+        }
+        // A metaclass `__call__` runs instead of `type.__call__`.
+        let Ok(metaclass) =
+            (unsafe { super::inline_call::default_type_call_metaclass(concrete_callable) })
+        else {
+            return Ok(None);
+        };
+        metaclass_to_pin = metaclass.map(|w_metaclass| {
+            (
+                residual_call::owner_root_if_gc(w_metaclass as usize),
+                w_metaclass,
+            )
+        });
         // Both answers are baked under `version_tag`, and an in-place
         // `write_cell` store moves no tag: a `__new__` rebound inside its cell
         // would run user Python where this proof admitted only `descr_new`.
@@ -16023,6 +16041,12 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         // subclass tags (`typeobject.py`), so mutating this class or a
         // base revokes the loop before the folded constructor is reused.
         walker_pin_type_version_tag(ctx, op.pc, class_const)?;
+    }
+    if let Some((pin, w_metaclass)) = metaclass_to_pin {
+        let metaclass_const = ctx
+            .trace_ctx
+            .const_ref(pinned_obj(&pin, w_metaclass) as i64);
+        walker_pin_type_version_tag(ctx, op.pc, metaclass_const)?;
     }
 
     if fills_os_error_slots && exact_os_error {
