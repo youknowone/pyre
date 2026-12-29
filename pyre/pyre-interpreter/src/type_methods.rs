@@ -4696,15 +4696,18 @@ fn format_surrogate_str(body: &Wtf8, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyEr
     let mut i = 0;
     let mut fill = CodePoint::from_char(' ');
     let mut align = '<';
+    let mut got_fill_char = false;
     if n >= 2 && matches!(chars[1], '<' | '>' | '=' | '^') {
         fill = cps[0];
         align = chars[1];
+        got_fill_char = true;
         i = 2;
     } else if n >= 1 && matches!(chars[0], '<' | '>' | '=' | '^') {
         align = chars[0];
         i = 1;
     }
-    if i < n && chars[i] == '0' {
+    // With an explicit fill, a leading `0` is a digit of the width.
+    if !got_fill_char && i < n && chars[i] == '0' {
         fill = CodePoint::from_char('0');
         i += 1;
     }
