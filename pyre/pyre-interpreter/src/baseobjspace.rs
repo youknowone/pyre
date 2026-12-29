@@ -21292,9 +21292,13 @@ pub fn fixedview(
     fixedview_impl(w_obj, expected_length, true)
 }
 
-/// [3.15-spec] `PySequence_Tuple` and `_PyDict_FromKeys` iterate without a
-/// length hint; `ObjSpace._unpackiterable_unknown_length` always asks for
-/// one. Neither carries a `@jit.*` hint upstream that reads it.
+/// [3.15-spec] `ObjSpace.fixedview` without the length hint.
+/// `PySequence_Tuple` (`tuple(it)`, `f(*it)`) iterates without asking for
+/// one; `ObjSpace._unpackiterable_unknown_length` always asks. A raising
+/// `__length_hint__` is observable;
+/// `parity_tests/iterable_consumers_length_hint_order.py` records the
+/// order measured on v3.15.0. No `@jit.*` hint upstream reads the hint
+/// value.
 pub fn fixedview_no_hint(
     w_obj: PyObjectRef,
     expected_length: isize,
@@ -21459,6 +21463,25 @@ pub fn listview(
     w_obj: PyObjectRef,
     expected_length: isize,
 ) -> Result<Vec<PyObjectRef>, crate::PyError> {
+    listview_impl(w_obj, expected_length, true)
+}
+
+/// [3.15-spec] `StdObjSpace.listview` without the length hint.
+/// `_PyDict_FromKeys` iterates without asking for one; `descr_fromkeys`
+/// reads `space.listview(w_keys)`, which asks. Same measurement as
+/// [`fixedview_no_hint`].
+pub fn listview_no_hint(
+    w_obj: PyObjectRef,
+    expected_length: isize,
+) -> Result<Vec<PyObjectRef>, crate::PyError> {
+    listview_impl(w_obj, expected_length, false)
+}
+
+fn listview_impl(
+    w_obj: PyObjectRef,
+    expected_length: isize,
+    ask_hint: bool,
+) -> Result<Vec<PyObjectRef>, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
@@ -21470,9 +21493,10 @@ pub fn listview(
                 Ok(t)
             }
         }
-        None => unpackiterable(
+        None => unpackiterable_impl(
             pyre_object::gc_roots::shadow_stack_get(slot),
             expected_length,
+            ask_hint,
         ),
     }
 }

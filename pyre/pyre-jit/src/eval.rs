@@ -11133,6 +11133,17 @@ fn portal_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyErro
     Some(pyre_interpreter::pyerror_from_rpyexc_value(live))
 }
 
+/// `compile.py PropagateExceptionDescr.handle_fail`: the grabbed exception,
+/// or the prebuilt `memory_error` when there is none.
+fn propagate_exception_error(guard_exc: i64) -> pyre_interpreter::error::PyError {
+    let exc = if guard_exc != 0 {
+        guard_exc
+    } else {
+        pyre_object::interp_exceptions::memory_error_singleton() as i64
+    };
+    portal_error_from_exc_ref(exc).expect("the exception word is nonzero")
+}
+
 /// `execute_assembler` for a compiled `generatorentry` cell.
 ///
 /// Guard exits tick `must_compile` then `_trace_and_compile_from_bridge`
@@ -12473,10 +12484,7 @@ fn run_compiled_unpack_iterable(
         return Ok(Some(Ok(word as pyre_object::PyObjectRef)));
     }
     if !has_storage {
-        // compile.py PropagateExceptionDescr.handle_fail: raise the
-        // grabbed exception, or MemoryError when there is none.
-        let err = portal_error_from_exc_ref(guard_exc)
-            .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error(""));
+        let err = propagate_exception_error(guard_exc);
         return Ok(Some(Err(err)));
     }
     let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(guard_exc);
@@ -13911,12 +13919,9 @@ fn run_compiled_update_set(
             ));
         }
         if !has_storage {
-            // compile.py PropagateExceptionDescr.handle_fail: raise the
-            // grabbed exception, or MemoryError when there is none.
             break Some(Box::new(
                 pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(
-                    portal_error_from_exc_ref(guard_exc)
-                        .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error("")),
+                    propagate_exception_error(guard_exc),
                 ),
             ));
         }
