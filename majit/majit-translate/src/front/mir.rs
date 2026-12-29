@@ -8532,7 +8532,11 @@ pub(in crate::front::mir) fn annotation_struct_field_type(
                 ambiguous_leaves,
                 struct_fields,
             );
-            field_row_struct_identity(ty, llbc, &layout).unwrap_or(layout)
+            field_row_struct_identity(ty, llbc, &layout)
+                .or_else(|| {
+                    opaque_raw_flavor_pointee_identity(ty, llbc, raw_alloc_flavor_structs, &layout)
+                })
+                .unwrap_or(layout)
         }
     }
 }

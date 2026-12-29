@@ -13362,6 +13362,7 @@ fn field_row_struct_identity_qualifies_raw_ptr_pointee() {
                 &["host", "mod_b", "Code"],
                 vec![named_copy_field("n", u64_ty)],
             ),
+            type_decl_struct(3, &["core", "sync", "atomic", "Atomic"], vec![]),
         ],
         vec![],
     );
@@ -13390,6 +13391,28 @@ fn field_row_struct_identity_qualifies_raw_ptr_pointee() {
     assert_eq!(mut_layout, "*mut Layout");
     assert_eq!(
         super::field_row_struct_identity(&mut_ty, &llbc, &mut_layout).as_deref(),
+        Some("*mut mod_a::Layout")
+    );
+
+    // `AtomicPtr<Layout>` stores the same word as `*mut Layout`.
+    let atomic_ty = TyRef::Other(
+        serde_json::json!({
+            "Adt": {
+                "id": 3,
+                "generics": {
+                    "regions": [],
+                    "types": [{"RawPtr": [adt_node(0), "Mut"]}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+        .into(),
+    );
+    let atomic_layout = super::tyref_to_field_layout_string(&atomic_ty, &llbc, &gc, &raw, None);
+    assert_eq!(atomic_layout, "*mut Layout");
+    assert_eq!(
+        super::field_row_struct_identity(&atomic_ty, &llbc, &atomic_layout).as_deref(),
         Some("*mut mod_a::Layout")
     );
 
@@ -36223,6 +36246,69 @@ fn elidable_declaration_keeps_a_functiondesc_without_a_lowered_body() {
         token.as_deref(),
         Some("ref"),
         "a residual *mut registered-GC-struct return is the ref token; the class root is on the graph"
+    );
+}
+
+/// `W_ModuleDictObject.mutate_mstrategy` on the real declarations: the
+/// `QuasiImmut` it points to is defined in a crate that is not an LLBC
+/// input, so its TypeDecl is `Opaque`. Its `_alloc_flavor_` marker still
+/// makes the field a pointer to that raw class (`rclass.py` `getgcflavor`),
+/// the type its null constant has.
+#[test]
+fn mutate_word_of_an_opaque_raw_flavor_class_is_that_class() {
+    use crate::annotator::model::SomeValue;
+    use majit_charon_reader::ullbc::TypeDeclKind;
+
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let raw =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
+    let tomb = std::collections::HashSet::new();
+    let owner = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path()
+                .ends_with("::dictmultiobject::W_ModuleDictObject")
+        })
+        .expect("W_ModuleDictObject is declared");
+    let TypeDeclKind::Struct(fields) = &owner.kind else {
+        panic!("W_ModuleDictObject is a struct");
+    };
+    let row = |name: &str, raw: &std::collections::HashSet<String>| {
+        let field = fields
+            .iter()
+            .find(|field| field.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("field {name}"));
+        super::super::annotation_struct_field_type(&field.ty, llbc, &gc, raw, &tomb, None)
+    };
+    let word = row("mutate_mstrategy", &raw);
+    assert_eq!(word, "*mut quasiimmut::QuasiImmut");
+    assert_eq!(
+        row("mutate_mstrategy_lock", &raw),
+        "*mut quasiimmut::QuasiImmutLock"
+    );
+    // Without the marker the opaque pointee keeps the layout spelling.
+    assert_eq!(
+        row("mutate_mstrategy", &Default::default()),
+        "*mut QuasiImmut"
+    );
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_raw_alloc_flavor_structs(raw);
+    let SomeValue::Instance(inst) = bk.project_struct_field_type(&word) else {
+        panic!("the mutate word is an instance");
+    };
+    assert!(inst.can_be_none);
+    let classdef = inst.classdef.expect("the raw class");
+    assert_eq!(classdef.borrow().name, "quasiimmut::QuasiImmut");
+    assert_eq!(
+        crate::translator::rtyper::rclass::getgcflavor(&classdef).expect("flavor"),
+        crate::translator::rtyper::rclass::Flavor::Raw
     );
 }
 

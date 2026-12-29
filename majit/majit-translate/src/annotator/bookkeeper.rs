@@ -8657,6 +8657,18 @@ impl Bookkeeper {
                 if let Some(s_ptr) = self.raw_pointer_annotation(t) {
                     return s_ptr;
                 }
+                // `rclass.py` `getgcflavor` reads `_alloc_flavor_` off the
+                // class: a class that declares it is one whether or not its
+                // fields are known here.
+                if self.is_raw_alloc_flavor(pointee)
+                    && let Ok(classdef) = self.getuniqueclassdef_for_struct_root(pointee)
+                {
+                    return SomeValue::Instance(super::model::SomeInstance::new(
+                        Some(classdef),
+                        true,
+                        std::collections::BTreeMap::new(),
+                    ));
+                }
                 crate::codewriter::annotation_state::record_classdef_less_mint(
                     "project_struct_field_type.raw_ptr_scalar",
                     t,

@@ -27141,6 +27141,41 @@ pub(in crate::front::mir) fn charon_adt_to_ast_string<'a>(
     format!("??adt_id_{key}")
 }
 
+/// `T` of a raw pointer field `*const T` / `*mut T`. An `AtomicPtr<T>`
+/// field is spelled as the `*mut T` it stores.
+fn raw_ptr_field_pointee(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let stored = tyref_atomic_arg(ty, llbc).map(|arg| TyRef::Other(arg.clone().into()));
+    let ty = stored.as_ref().unwrap_or(ty);
+    let peeled = type_node_peel_aliases_subst(tyref_node(ty, llbc)?, llbc)?;
+    let node = peeled.as_ref();
+    let pointee = node.as_object()?.get("RawPtr")?.as_array()?.first()?;
+    Some(TyRef::Other(pointee.clone().into()))
+}
+
+/// FieldRow.ty of a raw pointer to a class that declares
+/// `_alloc_flavor_ = 'raw'` and whose TypeDecl is `Opaque` here, because
+/// the defining crate is not an LLBC input. `rclass.py` `getgcflavor`
+/// reads the flavor off the class, so the pointee is that class
+/// (`adt_node_class_root_identity`) although it has no field rows. Any
+/// other opaque pointee keeps the spelling of the layout.
+pub(in crate::front::mir) fn opaque_raw_flavor_pointee_identity(
+    ty: &TyRef,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    layout: &str,
+) -> Option<String> {
+    let (prefix, _) = raw_ptr_field_layout_parts(layout)?;
+    let pointee_ty = raw_ptr_field_pointee(ty, llbc)?;
+    let node = type_node_peel_aliases_subst(tyref_node(&pointee_ty, llbc)?, llbc)?;
+    let td = llbc.type_by_id(adt_node_def_id(node.as_ref())?)?;
+    if !matches!(td.kind, TypeDeclKind::Opaque) {
+        return None;
+    }
+    let identity = adt_node_class_root_identity(node.as_ref(), llbc, no_tombstoned_leaves())?;
+    crate::front::llbc_hints::alloc_flavor_raw_contains(raw_alloc_flavor_structs, &identity)
+        .then(|| format!("{prefix}{identity}"))
+}
+
 /// FieldRow.ty of a named by-value ADT: the crate-stripped TypeDecl
 /// path `resolve_adt_field` stamps on FieldWrite.owner_root
 /// (`class_identity_spelling`). `charon_adt_to_ast_string` is the ADT
@@ -27174,10 +27209,7 @@ pub(in crate::front::mir) fn field_row_struct_identity(
         return None;
     }
     if let Some((prefix, pointee_layout)) = raw_ptr_field_layout_parts(layout) {
-        let peeled = type_node_peel_aliases_subst(tyref_node(ty, llbc)?, llbc)?;
-        let node = peeled.as_ref();
-        let pointee = node.as_object()?.get("RawPtr")?.as_array()?.first()?;
-        let pointee_ty = TyRef::Other(pointee.clone().into());
+        let pointee_ty = raw_ptr_field_pointee(ty, llbc)?;
         let qualified = field_row_struct_identity(&pointee_ty, llbc, pointee_layout.trim())?;
         return Some(format!("{prefix}{qualified}"));
     }
