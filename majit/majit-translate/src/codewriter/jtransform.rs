@@ -5048,8 +5048,10 @@ impl<'a> Transformer<'a> {
     /// `heaptracker.get_vtable_for_gcstruct(cpu, STRUCT)`, one per STRUCT. A
     /// Rust struct can be the instance layout of several classes, so the
     /// class is the constant the constructor stores, and
-    /// `rewrite_op_setfield` drops that store. Without one agreed constant
-    /// the vtable stays 0 and comes from the size descr.
+    /// `rewrite_op_setfield` drops that store. The store `new_instance` makes
+    /// on `rclass.OBJECT` names the class of the STRUCT and is not counted.
+    /// Without one agreed constant the vtable stays 0 and comes from the size
+    /// descr.
     fn stamp_stored_typeptr(
         &self,
         graph: &FunctionGraph,
@@ -5071,14 +5073,14 @@ impl<'a> Transformer<'a> {
             let mut stored = original_ops.iter().filter_map(|op| match &op.kind {
                 OpKind::FieldWrite {
                     base, field, value, ..
-                } if resolve_alias(base, &self.aliases) == object
+                } if !field.owner_typeptr_hint
+                    && resolve_alias(base, &self.aliases) == object
                     && crate::codewriter::heaptracker::is_typeptr_field(cc, field) =>
                 {
-                    Some(
-                        value
-                            .as_variable()
-                            .and_then(|var| crate::model::const_ref_addr(graph, var, 8)),
-                    )
+                    Some(value.as_variable().and_then(|var| {
+                        let class = resolve_alias(var, &self.aliases);
+                        crate::model::const_ref_addr(graph, &class, 8)
+                    }))
                 }
                 _ => None,
             });
@@ -58994,14 +58996,40 @@ pub(crate) mod tests {
                 true,
             )
             .unwrap();
+        let copy_of = |graph: &mut FunctionGraph, operand: crate::flowspace::model::Variable| {
+            let copy = OpKind::UnaryOp {
+                op: "same_as".into(),
+                operand,
+                result_ty: ValueType::Ref(None),
+            };
+            graph.push_op_var(bb, copy, true).unwrap()
+        };
+        // `rclass.py` `InstanceRepr.new_instance`: the class of the STRUCT.
+        let object = copy_of(&mut graph, obj.clone());
+        let struct_class = graph.push_op_var(bb, OpKind::ConstInt(7), true).unwrap();
+        let mut typeptr_field =
+            crate::model::FieldDescriptor::new("typeptr", Some("object".into()));
+        typeptr_field.owner_typeptr_hint = true;
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base: object,
+                field: typeptr_field,
+                value: LinkArg::Value(struct_class),
+                ty: ValueType::Int,
+            },
+            false,
+        );
         for &typeptr in typeptrs {
-            let value = graph
+            let address = graph
                 .push_op_var(bb, OpKind::ConstRefAddr(typeptr), true)
                 .unwrap();
+            let value = copy_of(&mut graph, address);
+            let header = copy_of(&mut graph, obj.clone());
             graph.push_op_var(
                 bb,
                 OpKind::FieldWrite {
-                    base: obj.clone(),
+                    base: header,
                     field: crate::model::FieldDescriptor::new("ob_type", Some("PyObject".into())),
                     value: LinkArg::Value(value),
                     ty: ValueType::Ref(None),
@@ -59015,9 +59043,10 @@ pub(crate) mod tests {
         assert!(
             !ops().any(|op| matches!(
                 &op.kind,
-                OpKind::FieldWrite { field, .. } if field.name == "ob_type"
+                OpKind::FieldWrite { field, .. }
+                    if field.name == "ob_type" || field.name == "typeptr"
             )),
-            "the typeptr store is dropped"
+            "the typeptr stores are dropped"
         );
         ops()
             .find_map(|op| match op.kind {
