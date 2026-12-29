@@ -945,4 +945,144 @@ for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
             assert outcome(client.read, 1)[0] is (
                 ssl.SSLZeroReturnError if closed else ssl.SSLWantReadError), case
 
+# A CA, a certificate of it with serial 16, one with a critical extension that
+# nobody knows, and two CRLs of version 1: an empty one and one with serial 16.
+CA = """\
+-----BEGIN CERTIFICATE-----
+MIIBTDCB86ADAgECAgEBMAoGCCqGSM49BAMCMA0xCzAJBgNVBAMMAmNhMCAXDTI2
+MTIyOTEyMjgwMVoYDzIxMjYxMjA1MTIyODAxWjANMQswCQYDVQQDDAJjYTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABOW12e1FwjMfOzAuWFPhnZYT/xr4qSAGf2JB
+P7LFnMmorNSWvbIx9fpBUgRXfQtei0ZJtwbCGHES0xL/wymJXI2jQjBAMA8GA1Ud
+EwEB/wQFMAMBAf8wHQYDVR0OBBYEFFxJ3gSC6mfCSY+ya2kfeQUVB9vfMA4GA1Ud
+DwEB/wQEAwIBBjAKBggqhkjOPQQDAgNIADBFAiEAmEnk+EEB1LLBkwtZkRO7/Avb
+gXRqUagh5Fwu5jF+AZ0CIDZ7xKLaj580Tzv7TyMYaFuB2nZqLtkcHc4YBftAqtrk
+-----END CERTIFICATE-----
+"""
+LEAF = """\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgN/EeniiILhyxtVqr
+/sOnhSGJVseMxTMqIH/IbMHfgG+hRANCAAS5Oa6p0KRMKVx67Ka4Vxln66VcNWNJ
+kj0HGOz0hERFUo5XqmFM3MeJYho5KEnE3rmC0zNEhmTEbIfxkQWjiF5u
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIBSjCB8aADAgECAgEQMAoGCCqGSM49BAMCMA0xCzAJBgNVBAMMAmNhMCAXDTI2
+MTIyOTEyMjgwMVoYDzIxMjYxMjA1MTIyODAxWjAUMRIwEAYDVQQDDAlsb2NhbGhv
+c3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS5Oa6p0KRMKVx67Ka4Vxln66Vc
+NWNJkj0HGOz0hERFUo5XqmFM3MeJYho5KEnE3rmC0zNEhmTEbIfxkQWjiF5uozkw
+NzAUBgNVHREEDTALgglsb2NhbGhvc3QwHwYDVR0jBBgwFoAUXEneBILqZ8JJj7Jr
+aR95BRUH298wCgYIKoZIzj0EAwIDSAAwRQIhAJRcxkXzrdLZDyUZoaUi0oldGcau
+QAIV0yz5gwDmXfsjAiAyIJ2qarVwfstPt2TyrMoOH+S1sZXaRdhn27SA45Pbyw==
+-----END CERTIFICATE-----
+"""
+UNKNOWN_CRITICAL = """\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgXQB59wxz/OsLcYLR
+RXDkiQoxvCXtdMK+G2TaL6lTLnihRANCAATp3O+Y9Ggz+4IilpD07Xs9PxX7iIdw
+I8eoDHpAk5lQoyA+Dq6JIH9nsGuKE5gP1v6DCVKK55yryPx4p+nz9sXJ
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIBWTCCAQCgAwIBAgIBETAKBggqhkjOPQQDAjANMQswCQYDVQQDDAJjYTAgFw0y
+NjEyMjkxMjI4MDFaGA8yMTI2MTIwNTEyMjgwMVowFDESMBAGA1UEAwwJbG9jYWxo
+b3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6dzvmPRoM/uCIpaQ9O17PT8V
++4iHcCPHqAx6QJOZUKMgPg6uiSB/Z7BrihOYD9b+gwlSiuecq8j8eKfp8/bFyaNI
+MEYwFAYDVR0RBA0wC4IJbG9jYWxob3N0MB8GA1UdIwQYMBaAFFxJ3gSC6mfCSY+y
+a2kfeQUVB9vfMA0GBCoDBAUBAf8EAgUAMAoGCCqGSM49BAMCA0cAMEQCIHI29jrg
+IoBPpqE0wFKc9fV9aYWD+4TpEAwFkyyr8HQlAiAPL+84wGBw0btlrXc88hwpLURj
+uYS33KHkAdpS2qbDjg==
+-----END CERTIFICATE-----
+"""
+NONE_REVOKED = """\
+-----BEGIN X509 CRL-----
+MIGTMDswCgYIKoZIzj0EAwIwDTELMAkGA1UEAwwCY2EXDTI2MTIyOTEyMjgwMVoY
+DzIxMjUwNzIzMTIyODAxWjAKBggqhkjOPQQDAgNIADBFAiEAqPk/sGpLvrsniEtT
+VbDty582NWpr0K56R5Aedk2kK0YCID8Z/XEcTAsOvcm3H1Zf11+Bn+J1xMhro+un
+tzeOkk9p
+-----END X509 CRL-----
+"""
+REVOKED = """\
+-----BEGIN X509 CRL-----
+MIGoMFEwCgYIKoZIzj0EAwIwDTELMAkGA1UEAwwCY2EXDTI2MTIyOTEyMjgwMVoY
+DzIxMjUwNzIzMTIyODAxWjAUMBICARAXDTI2MDEwMTAwMDAwMFowCgYIKoZIzj0E
+AwIDRwAwRAIgdN9g9wkthJ7YBzMJvTDZsKU82MkbFW65O3uao7cwRa8CIClASxB4
+NmOWVuJxvWWZJ0eNqI56Lka0ub5FL8nMFfMY
+-----END X509 CRL-----
+"""
+LEAF_FLAG = ssl.VERIFY_CRL_CHECK_LEAF
+CHAIN_FLAG = ssl.VERIFY_CRL_CHECK_CHAIN
+for pem, crl, flags, code, alert in (
+    (LEAF, None, 0, None, None),
+    (LEAF, NONE_REVOKED, 0, None, None),
+    (LEAF, REVOKED, 0, None, None),
+    (LEAF, None, LEAF_FLAG, 3, "TLSV1_ALERT_UNKNOWN_CA"),
+    (LEAF, NONE_REVOKED, LEAF_FLAG, None, None),
+    (LEAF, NONE_REVOKED, CHAIN_FLAG, None, None),
+    (LEAF, REVOKED, LEAF_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED"),
+    (LEAF, REVOKED, CHAIN_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED"),
+    (UNKNOWN_CRITICAL, None, 0, 34, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
+    (UNKNOWN_CRITICAL, REVOKED, CHAIN_FLAG, 34, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
+):
+    with tempfile.TemporaryDirectory() as directory:
+        chain, crls = (os.path.join(directory, name) for name in ("chain", "crls"))
+        with open(chain, "w") as file:
+            file.write(pem)
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(chain)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.load_verify_locations(cadata=CA)
+        context.verify_flags = flags
+        if crl is not None:
+            with open(crls, "w") as file:
+                file.write(crl)
+            context.load_verify_locations(crls)
+    client, server, to_client, from_client, to_server, from_server = bio_pair(
+        context, server_context)
+    case = crl, flags, code
+    if code is None:
+        assert exchange(client, server, to_client, from_client,
+                        to_server, from_server) == {}, case
+        assert len(client.get_verified_chain()) == 2, case
+        continue
+    assert outcome(client.do_handshake) == (ssl.SSLWantReadError, None)
+    to_server.write(from_client.read())
+    assert outcome(server.do_handshake) == (ssl.SSLWantReadError, None)
+    to_client.write(from_server.read())
+    try:
+        client.do_handshake()
+    except ssl.SSLCertVerificationError as error:
+        assert error.verify_code == code, (case, error)
+    else:
+        raise AssertionError(case)
+    to_server.write(from_client.read())
+    assert outcome(server.do_handshake) == (ssl.SSLError, alert), case
+
+# The ciphers that both sides have are known from the hello of the client on.
+client_context, server_context = client_side(), server_side()
+client_context.maximum_version = ssl.TLSVersion.TLSv1_2
+client_context.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384")
+server_context.set_ciphers("ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256")
+client, server, to_client, from_client, to_server, from_server = bio_pair(
+    client_context, server_context)
+assert outcome(client.do_handshake) == (ssl.SSLWantReadError, None)
+assert client.shared_ciphers() is None and server.shared_ciphers() is None
+to_server.write(from_client.read())
+assert outcome(server.do_handshake) == (ssl.SSLWantReadError, None)
+assert client.shared_ciphers() is None
+assert [(name, bits) for name, _, bits in server.shared_ciphers()] == [
+    ("ECDHE-RSA-AES256-GCM-SHA384", 256), ("ECDHE-RSA-AES128-GCM-SHA256", 128)]
+
+for curve, expected in (
+    (1, (TypeError, "expected str, bytes or os.PathLike object, not int")),
+    (None, (TypeError, "expected str, bytes or os.PathLike object, not NoneType")),
+    ("a\0b", (ValueError, "embedded null byte")),
+    ("nope", (ValueError, "unknown elliptic curve name 'nope'")),
+    (b"nope", (ValueError, "unknown elliptic curve name b'nope'")),
+):
+    try:
+        server_side().set_ecdh_curve(curve)
+    except (TypeError, ValueError) as error:
+        assert (type(error), str(error)) == expected, curve
+    else:
+        raise AssertionError(curve)
+
 print("OK")

@@ -50,6 +50,7 @@ pub struct W_SSLSession {
 /// A TLS record's header: the content type, the two protocol version bytes,
 /// and the two that hold the body's length.
 const TLS_RECORD_HEADER_LEN: usize = 5;
+const SSL3_RT_MAX_PLAIN_LENGTH: usize = 16384;
 
 /// Where the connection stands inside the TLS record it is reading.
 ///
@@ -393,6 +394,14 @@ fn password_bytes(mut obj: PyObjectRef) -> Result<Option<Vec<u8>>, pyre_interpre
         ));
     }
     Ok(Some(bytes))
+}
+
+fn cipher_to_tuple(name: &str, protocol: &str, bits: i32) -> PyObjectRef {
+    let mut fields = pyre_object::gc_roots::RootedItems::new();
+    fields.push(w_str_new_managed(name));
+    fields.push(w_str_new_managed(protocol));
+    fields.push(w_int_new(i64::from(bits)));
+    w_tuple_new(fields.take())
 }
 
 fn dict_from_pairs(items: &[(&str, PyObjectRef)]) -> PyObjectRef {
@@ -1493,21 +1502,14 @@ mod context_methods {
         }
 
         fn set_ecdh_curve(&self, curve: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
-            let w_curve = curve;
-            let curve = if unsafe { is_str(curve) } {
-                pyre_interpreter::baseobjspace::str_utf8_w(curve)?.to_string()
-            } else if unsafe { bytesobject::is_bytes_like(curve) } {
-                String::from_utf8(unsafe { bytesobject::bytes_like_data(curve) }.to_vec())
-                    .map_err(|_| pyre_interpreter::PyError::value_error("invalid curve name"))?
-            } else {
-                return Err(pyre_interpreter::PyError::type_error(
-                    "curve_name must be a string",
-                ));
-            };
-            if unsafe { pyre_native::ssl::context_set_ecdh_curve(self.backend, &curve) }.is_ok() {
+            let roots = pyre_object::gc_roots::push_roots();
+            let slot = roots.pin_roots(&[curve]);
+            let name = pyre_interpreter::gateway::fsencode_bytes_w(curve)?;
+            let name = String::from_utf8_lossy(&name);
+            if unsafe { pyre_native::ssl::context_set_ecdh_curve(self.backend, &name) }.is_ok() {
                 return Ok(());
             }
-            let repr = unsafe { pyre_interpreter::display::py_repr_wtf8(w_curve) }?;
+            let repr = unsafe { pyre_interpreter::display::py_repr_wtf8(roots.get(slot)) }?;
             Err(pyre_interpreter::PyError::value_error(format!(
                 "unknown elliptic curve name {repr}"
             )))
@@ -2493,6 +2495,8 @@ mod ssl_socket_methods {
         if size == 0 {
             return Ok(0);
         }
+        // `SSL_read` returns the data of one record at most.
+        let size = size.min(SSL3_RT_MAX_PLAIN_LENGTH);
         let mut data = tls_result(pyre_native::ssl::read_buffer(size))?;
         read_plaintext(socket, size, &mut data)?;
         let target = unsafe { buffer.refresh_mut_slice() }?;
@@ -3123,16 +3127,23 @@ mod ssl_socket_methods {
             if !self.server_side || self.backend.get().is_null() {
                 return w_none();
             }
-            let Some((name, version, bits)) =
-                (unsafe { pyre_native::ssl::connection_cipher(self.backend.get()) })
-            else {
+            let context = W_SSLContext::from_obj(self.context.get())
+                .expect("the socket keeps an SSLContext")
+                .backend;
+            let Some(shared) = (unsafe {
+                pyre_native::ssl::connection_shared_ciphers(self.backend.get(), context)
+            }) else {
                 return w_none();
             };
-            let mut fields = pyre_object::gc_roots::RootedItems::new();
-            fields.push(w_str_new_managed(&name));
-            fields.push(w_str_new_managed(version));
-            fields.push(w_int_new(bits as i64));
-            w_list_new(vec![w_tuple_new(fields.take())])
+            let mut ciphers = pyre_object::gc_roots::RootedItems::new();
+            for index in shared {
+                ciphers.push(cipher_to_tuple(
+                    pyre_native::ssl::cipher_name(index),
+                    pyre_native::ssl::cipher_protocol(index),
+                    pyre_native::ssl::cipher_bits(index),
+                ));
+            }
+            w_list_new(ciphers.take())
         }
 
         fn cipher(&self) -> PyObjectRef {
@@ -3144,11 +3155,7 @@ mod ssl_socket_methods {
             else {
                 return w_none();
             };
-            let mut fields = pyre_object::gc_roots::RootedItems::new();
-            fields.push(w_str_new_managed(&name));
-            fields.push(w_str_new_managed(version));
-            fields.push(w_int_new(bits as i64));
-            w_tuple_new(fields.take())
+            cipher_to_tuple(&name, version, bits)
         }
 
         /// `_ssl__SSLSocket_group_impl`. `SSL_get0_group_name` needs OpenSSL 3.2;
