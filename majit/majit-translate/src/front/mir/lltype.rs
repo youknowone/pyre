@@ -2539,6 +2539,25 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     match projected {
         // Scalar literal results are produced directly by the residual.
         vt @ (ValueType::Int | ValueType::Unsigned | ValueType::Float | ValueType::Bool) => {
+            // Opaque `*mut T` projects Int (`tyref_to_value_type_with`) so
+            // call-site kind stays int. The harvest shell still needs the
+            // raw class (`rffi.py` `COpaquePtr` field is SomeInstance).
+            if matches!(vt, ValueType::Int)
+                && raw_ptr_flavor_raw_pointee_is_opaque(
+                    output,
+                    llbc,
+                    &inputs.raw_alloc_flavor_structs,
+                )
+            {
+                if let Some(root) = flavor_raw_pointer_class_root(
+                    output,
+                    llbc,
+                    no_tombstoned_leaves(),
+                    &inputs.raw_alloc_flavor_structs,
+                ) {
+                    return Some(ValueType::Ref(Some(root)));
+                }
+            }
             Some(vt)
         }
         ValueType::Str => Some(ValueType::Str),

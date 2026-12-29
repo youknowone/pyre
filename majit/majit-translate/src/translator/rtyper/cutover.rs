@@ -8408,6 +8408,11 @@ fn foreign_opaque_method_return_shell(
                 ),
             );
         }
+        // A flavor-raw class is the nullable field annotation
+        // (`rffi.py` `COpaquePtr` / `project_struct_field_type`).
+        if bk.is_raw_alloc_flavor(root) {
+            return Some(bk.project_struct_field_type(&format!("*mut {root}")));
+        }
         let host = bk.intern_class_by_qualname(root);
         if let Ok(classdef) = bk.getuniqueclassdef(&host) {
             return Some(crate::annotator::model::SomeValue::Instance(
@@ -29621,6 +29626,47 @@ mod tests {
         assert!(
             !s.inner.no_nul,
             "Str residual is SomeString(no_nul=False) (SomeString.__init__ default)"
+        );
+    }
+
+    #[test]
+    fn foreign_opaque_raw_ptr_shell_unions_with_field_and_kind_is_int() {
+        // Harvest shell of opaque `*mut T` (`rffi.py` `COpaquePtr`) is
+        // the nullable field annotation. Call-site kind stays int
+        // (`tyref_to_value_type_with` / `history.py` `getkind`).
+        use crate::annotator::model::{SomeValue, union};
+        use crate::model::{ConcreteType, getkind};
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+        use std::collections::HashSet;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let root = "ssl::MemoryBio";
+        ann.bookkeeper
+            .set_raw_alloc_flavor_structs(HashSet::from([root.to_string()]));
+        let result_ty = crate::model::ValueType::Ref(Some(root.to_string()));
+        let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+            .expect("raw opaque Ref has a field-shaped shell");
+        let field = registry
+            .bookkeeper()
+            .project_struct_field_type(&format!("*mut {root}"));
+        union(&shell, &field).expect("setattr of backend: shell ∪ field");
+        let SomeValue::Instance(inst) = &shell else {
+            panic!("raw opaque shell is SomeInstance, got {shell:?}");
+        };
+        assert!(inst.can_be_none, "a stored raw pointer can be null");
+        let classdef = inst
+            .classdef
+            .as_ref()
+            .expect("raw opaque shell has a classdef");
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        let repr = getinstancerepr(&rtyper, Some(classdef), Flavor::Raw).expect("InstanceRepr");
+        assert_eq!(
+            getkind(repr.lowleveltype()),
+            ConcreteType::Signed,
+            "raw InstanceRepr getkind is int"
         );
     }
 

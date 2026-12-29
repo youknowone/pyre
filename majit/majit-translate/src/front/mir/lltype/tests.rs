@@ -5400,7 +5400,8 @@ fn copaque_foreign_raw_ptr_projects_to_int_and_harvests() {
     );
     assert_eq!(
         context_row.map(|(_, _, result_ty, _)| result_ty),
-        Some(&ValueType::Int)
+        Some(&ValueType::Ref(Some(identity.clone()))),
+        "harvest shell of *mut Context is Ref(Some(intern key))"
     );
     assert!(
         harvested_rows
