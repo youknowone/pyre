@@ -2015,9 +2015,8 @@ pub(crate) fn helper_resume_reaches_blocker(
 /// Remaining body `BlackholeInterpreter.run` (`blackhole.py`
 /// `_run_forever`) dispatches from `pc` along CFG successors, including
 /// both `goto_if*` arms. `bhimpl_catch_exception` is a no-op fallthrough;
-/// `handle_exception_in_frame` seeds a handler only from a raising
-/// instruction that this remaining body still runs
-/// (`catch_predecessor_is_reachable`).
+/// `handle_exception_in_frame` seeds a handler with a blocker only from
+/// a raising instruction that this remaining body still runs.
 pub(crate) fn helper_resume_must_execute_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
@@ -2084,14 +2083,12 @@ pub(crate) fn helper_resume_carrier_section_reaches_blocker(
 
 #[derive(Clone, Copy)]
 enum HelperResumeScan {
-    /// Both `goto_if*` arms. Exception edges from every raising
-    /// predecessor (`handle_exception_in_frame`), including ops before
-    /// the resume pc.
+    /// Both `goto_if*` arms. A state from before the resume pc joins the
+    /// ones past it.
     Cfg,
     /// CFG successors from the resume pc (`blackhole.py` `_run_forever`).
-    /// `bhimpl_catch_exception` always falls through. Exception edges
-    /// only from raising ops this remaining body still runs
-    /// (`catch_predecessor_is_reachable`).
+    /// `bhimpl_catch_exception` always falls through. A state from before
+    /// the resume pc does not join the ones past it.
     MustExecute,
     /// Same successors as `MustExecute`.
     SuccessRemaining,
@@ -4414,63 +4411,76 @@ fn summarize_body_blockers_from(
                         $work.push_back(target);
                     }
                     Some(existing) => {
-                        let mut widened = false;
-                        if state.resumed && !existing.resumed {
-                            existing.resumed = true;
-                            widened = true;
-                        }
-                        if state.effect && !existing.effect {
-                            existing.effect = true;
-                            widened = true;
-                        }
-                        if existing.elidable_miss && !state.elidable_miss {
-                            existing.elidable_miss = false;
-                            widened = true;
-                        }
-                        for i in 0..existing.known_i.len().min(state.known_i.len()) {
-                            if existing.known_i[i].is_some()
-                                && existing.known_i[i] != state.known_i[i]
-                            {
-                                set_descent_fact(&mut existing.known_i, i, None);
-                                widened = true;
+                        // Execution starts at the resume pc, so past it only
+                        // the states that came through it are real. A state
+                        // from before it says nothing there.
+                        let remaining_body = !matches!(scan_mode, HelperResumeScan::Cfg)
+                            && resume_pc != Some(target);
+                        if !(remaining_body && existing.resumed && !state.resumed) {
+                            if remaining_body && state.resumed && !existing.resumed {
+                                *existing = state;
+                                $work.push_back(target);
+                            } else {
+                                let mut widened = false;
+                                if state.resumed && !existing.resumed {
+                                    existing.resumed = true;
+                                    widened = true;
+                                }
+                                if state.effect && !existing.effect {
+                                    existing.effect = true;
+                                    widened = true;
+                                }
+                                if existing.elidable_miss && !state.elidable_miss {
+                                    existing.elidable_miss = false;
+                                    widened = true;
+                                }
+                                for i in 0..existing.known_i.len().min(state.known_i.len()) {
+                                    if existing.known_i[i].is_some()
+                                        && existing.known_i[i] != state.known_i[i]
+                                    {
+                                        set_descent_fact(&mut existing.known_i, i, None);
+                                        widened = true;
+                                    }
+                                }
+                                for i in 0..existing
+                                    .known_array_len_r
+                                    .len()
+                                    .min(state.known_array_len_r.len())
+                                {
+                                    if existing.known_array_len_r[i].is_some()
+                                        && existing.known_array_len_r[i]
+                                            != state.known_array_len_r[i]
+                                    {
+                                        set_descent_fact(&mut existing.known_array_len_r, i, None);
+                                        widened = true;
+                                    }
+                                }
+                                for i in 0..existing.fresh_r.len().min(state.fresh_r.len()) {
+                                    if existing.fresh_r[i] && !state.fresh_r[i] {
+                                        set_descent_fact(&mut existing.fresh_r, i, false);
+                                        widened = true;
+                                    }
+                                }
+                                for i in 0..existing
+                                    .may_symbolic_i
+                                    .len()
+                                    .min(state.may_symbolic_i.len())
+                                {
+                                    if !existing.may_symbolic_i[i] && state.may_symbolic_i[i] {
+                                        set_descent_fact(&mut existing.may_symbolic_i, i, true);
+                                        widened = true;
+                                    }
+                                }
+                                for i in 0..existing.promoted_i.len().min(state.promoted_i.len()) {
+                                    if existing.promoted_i[i] && !state.promoted_i[i] {
+                                        set_descent_fact(&mut existing.promoted_i, i, false);
+                                        widened = true;
+                                    }
+                                }
+                                if widened {
+                                    $work.push_back(target);
+                                }
                             }
-                        }
-                        for i in 0..existing
-                            .known_array_len_r
-                            .len()
-                            .min(state.known_array_len_r.len())
-                        {
-                            if existing.known_array_len_r[i].is_some()
-                                && existing.known_array_len_r[i] != state.known_array_len_r[i]
-                            {
-                                set_descent_fact(&mut existing.known_array_len_r, i, None);
-                                widened = true;
-                            }
-                        }
-                        for i in 0..existing.fresh_r.len().min(state.fresh_r.len()) {
-                            if existing.fresh_r[i] && !state.fresh_r[i] {
-                                set_descent_fact(&mut existing.fresh_r, i, false);
-                                widened = true;
-                            }
-                        }
-                        for i in 0..existing
-                            .may_symbolic_i
-                            .len()
-                            .min(state.may_symbolic_i.len())
-                        {
-                            if !existing.may_symbolic_i[i] && state.may_symbolic_i[i] {
-                                set_descent_fact(&mut existing.may_symbolic_i, i, true);
-                                widened = true;
-                            }
-                        }
-                        for i in 0..existing.promoted_i.len().min(state.promoted_i.len()) {
-                            if existing.promoted_i[i] && !state.promoted_i[i] {
-                                set_descent_fact(&mut existing.promoted_i, i, false);
-                                widened = true;
-                            }
-                        }
-                        if widened {
-                            $work.push_back(target);
                         }
                     }
                 }
@@ -4758,12 +4768,10 @@ fn summarize_body_blockers_from(
         // resume pc is reached; the ops walked on the way report no blocker.
         let before_resume = resume_pc.is_some() && !resumed;
         // `handle_exception_in_frame` (`blackhole.py`) jumps to the
-        // `catch_exception` after a raising instruction. Cfg seeds that
-        // edge from every raising predecessor; remaining-body
-        // (MustExecute / SuccessRemaining) only from ops this scan still
-        // runs (`catch_predecessor_is_reachable`).
-        let seed_exception = (matches!(scan_mode, HelperResumeScan::Cfg) || resumed)
-            && !scan_op_cannot_raise(code, &d, descr_refs)
+        // `catch_exception` after a raising instruction. The edge is
+        // followed before the resume pc too: a resume pc inside a handler
+        // is reached only through it. The ops on the way report no blocker.
+        let seed_exception = !scan_op_cannot_raise(code, &d, descr_refs)
             && !conditional_call_skips(code, &d, &known_i);
         if seed_exception
             && let Some(target) = crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
