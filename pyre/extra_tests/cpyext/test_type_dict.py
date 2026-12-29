@@ -158,4 +158,15 @@ for args, want in (
     else:
         raise AssertionError('__new__%r did not raise' % (args,))
 
+# ── a static method has no receiver ────────────────────────────────────
+
+for kind, module in (m.Subject, None), (m.Static, 'cpyext_type_dict'):
+    label = 'static of %s' % kind.__name__
+    eq('%s entry' % label, type(kind.__dict__['receiver']).__name__, 'staticmethod')
+    eq('%s called' % label, (kind.receiver(), kind().receiver()), ('NULL', 'NULL'))
+    eq('%s __self__' % label, kind.receiver.__self__, None)
+    eq('%s __module__' % label, kind.receiver.__module__, module)
+    eq('%s __qualname__' % label, kind.receiver.__qualname__,
+       '%s.receiver' % kind.__name__)
+
 print('cpyext-type-dict-ok')

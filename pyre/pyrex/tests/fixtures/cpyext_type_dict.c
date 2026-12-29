@@ -13,9 +13,16 @@ static PyObject *declared(PyObject *self, PyObject *unused)
     return PyUnicode_FromString("declared on the type");
 }
 
+static PyObject *receiver(PyObject *self, PyObject *unused)
+{
+    (void)unused;
+    return PyUnicode_FromString(self ? Py_TYPE(self)->tp_name : "NULL");
+}
+
 static PyMethodDef subject_methods[] = {
     {"declared", declared, METH_NOARGS, NULL},
     {"__reduce_cython__", declared, METH_NOARGS, NULL},
+    {"receiver", receiver, METH_NOARGS | METH_STATIC, NULL},
     {NULL, NULL, 0, NULL},
 };
 

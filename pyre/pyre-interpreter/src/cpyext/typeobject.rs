@@ -5805,12 +5805,33 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
         };
         let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = roots.pin_root(descriptor);
-        // A static row is a function bound to the type, wrapped so that
+        // A static row is a function without a receiver, wrapped so that
         // reading it through the class or an instance yields the function
-        // itself rather than binding a receiver a second time.
+        // itself.
         let descriptor = if flags.contains(super::methodobject::MethFlags::METH_STATIC) {
-            let owner = reload();
-            match super::methodobject::new_pycfunction(method, owner, owner) {
+            // [3.15-spec] `convert_method_defs` gives the function no module.
+            // `type_add_method` gives it that of a static type; a heap type
+            // has no `__module__` entry yet at this point. The `static`
+            // cases of `cpyext/test_type_dict.py`, measured on 3.15t, require
+            // that. No JIT hint reads the field.
+            let full_name = type_name_of(tp);
+            let (module, class) = full_name
+                .rsplit_once('.')
+                .unwrap_or(("builtins", &full_name));
+            let qualname_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(pyre_object::w_str_new_managed(&format!("{class}.{name}")));
+            let w_module = match is_heap_type(tp) {
+                true => pyre_object::w_none(),
+                false => pyre_object::w_str_new_managed(module),
+            };
+            let made = super::methodobject::new_pycfunction_in_class(
+                method,
+                PY_NULL,
+                w_module,
+                None,
+                Some(pyre_object::gc_roots::shadow_stack_get(qualname_slot)),
+            );
+            match made {
                 Ok(function) => {
                     let function_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = roots.pin_root(function);
