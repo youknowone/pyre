@@ -59671,6 +59671,15 @@ fn vec_ref_i64_eq_stays_a_call() {
     assert_vec_eq_stays_a_call(&graph, "Vec<&i64>");
 }
 
+/// `Vec<i64>` is `SomeRustVec`; list equality is only `ListRepr` /
+/// `FixedSizeListRepr` (`rlist.py` `ll_listeq`), so `==` stays a call.
+#[test]
+fn vec_i64_eq_stays_a_call() {
+    let llbc = vec_partial_eq_llbc("eq", i64_item_ty(), false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    assert_vec_eq_stays_a_call(&graph, "Vec<i64>");
+}
+
 /// A pair-carried `&[i64]` operand is not a list word; the compare stays
 /// a residual call.
 #[test]
@@ -59701,6 +59710,752 @@ fn vec_eq_pair_operand_stays_a_call() {
         }),
         "a pair-carried operand keeps the residual `eq` call"
     );
+}
+
+fn fieldless_enum_item_ty() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 3, "generics": mir_json::no_generics()}})
+}
+
+fn unstructured_eq_body(
+    span: &serde_json::Value,
+    lhs_ty: &serde_json::Value,
+    bool_ty: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({"Unstructured": {"span": span,
+        "locals": {"arg_count": 2, "locals": [
+            {"index": 0, "name": null, "span": span, "ty": bool_ty},
+            {"index": 1, "name": "lhs", "span": span, "ty": lhs_ty},
+            {"index": 2, "name": "rhs", "span": span, "ty": lhs_ty}
+        ]},
+        "body": [
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+        ]
+    }})
+}
+
+fn vec_fieldless_enum_eq_llbc(derived: bool) -> Llbc {
+    let span = serde_json::json!({"data": {"file_id": 0,
+            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(&span, &name, true);
+    let generics = mir_json::no_generics();
+    let impl_seg = serde_json::json!({"Impl": {"Trait": 0}});
+    let item = fieldless_enum_item_ty();
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [item.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let vec_ref = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Shared"]});
+    let e_ty = fieldless_enum_item_ty();
+    let e_ref = serde_json::json!({"Ref": ["Erased", e_ty.clone(), "Shared"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let vec_value = serde_json::json!({"Value": [0, vec_ty.clone()]});
+    let mut fun_decls = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": meta(vec![ident("fixture"), ident("cmp_vec")]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [vec_ref.clone(), vec_ref.clone()],
+                "output": bool_ty.clone()
+            },
+            "body": {"Unstructured": {"span": span,
+                "locals": {"arg_count": 2, "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
+                    {"index": 1, "name": "lhs", "span": span, "ty": vec_ref.clone()},
+                    {"index": 2, "name": "rhs", "span": span, "ty": vec_ref.clone()},
+                    {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
+                ]},
+                "body": [
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                            "args": [
+                                {"Read": place(1, &vec_ref)},
+                                {"Read": place(2, &vec_ref)}
+                            ]}, "dest": place(3, &bool_ty),
+                        "target": 1, "on_unwind": 2
+                    }}}},
+                    {"statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(0, &bool_ty),
+                            {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
+                        ]}
+                    }], "terminator": {"span": span, "kind": "Return"}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+                ]
+            }}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": meta(vec![
+                ident("alloc"), ident("vec"), ident("partial_eq"), impl_seg, ident("eq")
+            ]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [vec_ref.clone(), vec_ref.clone()],
+                "output": bool_ty.clone()
+            },
+            "body": "Opaque"
+        }),
+    ];
+    let mut trait_decls = vec![serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(vec![ident("core"), ident("cmp"), ident("PartialEq")]),
+        "methods": [{"skip_binder": {"name": "eq"}}, {"skip_binder": {"name": "ne"}}]
+    })];
+    let mut trait_impls = vec![serde_json::json!({
+        "impl_trait": {
+            "id": 0,
+            "generics": {"types": [vec_value.clone(), vec_value]}
+        },
+        "methods": []
+    })];
+    if derived {
+        trait_decls.push(serde_json::json!({
+            "def_id": 1,
+            "item_meta": meta(vec![ident("core"), ident("marker"), ident("StructuralPartialEq")]),
+            "methods": []
+        }));
+        trait_impls.push(serde_json::json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {"types": [e_ty.clone(), e_ty.clone()]}
+            },
+            "methods": []
+        }));
+        trait_impls.push(serde_json::json!({
+            "impl_trait": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [e_ty.clone()],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            },
+            "methods": []
+        }));
+    } else {
+        fun_decls.push(serde_json::json!({
+            "def_id": 2,
+            "item_meta": meta(vec![ident("fixture"), ident("Kind"), ident("eq")]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [e_ref.clone(), e_ref.clone()],
+                "output": bool_ty.clone()
+            },
+            "body": unstructured_eq_body(&span, &e_ref, &bool_ty)
+        }));
+        trait_impls.push(serde_json::json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {"types": [e_ty.clone(), e_ty.clone()]}
+            },
+            "methods": [{
+                "kind": {"TraitMethod": [0, 0]},
+                "skip_binder": {"id": 2}
+            }]
+        }));
+    }
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("alloc"), ident("vec"), ident("Vec")]),
+                    "kind": "Opaque"
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![ident("alloc"), ident("string"), ident("String")]),
+                    "kind": "Opaque"
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": meta(vec![ident("fixture"), ident("Item")]),
+                    "kind": {"Struct": [{
+                        "name": "x",
+                        "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                        "attr_info": null
+                    }]}
+                },
+                fieldless_enum_decl(3, &["fixture", "Kind"])
+            ],
+            "fun_decls": fun_decls,
+            "global_decls": [],
+            "trait_decls": trait_decls,
+            "trait_impls": trait_impls
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("vec-enum-eq fixture parses")
+}
+
+fn option_fieldless_enum_eq_llbc(derived: bool) -> Llbc {
+    let span = serde_json::json!({"data": {"file_id": 0,
+            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(&span, &name, true);
+    let generics = mir_json::no_generics();
+    let impl_seg = serde_json::json!({"Impl": {"Trait": 0}});
+    let e_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
+    let e_ref = serde_json::json!({"Ref": ["Erased", e_ty.clone(), "Shared"]});
+    let option_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [e_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Shared"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let option_value = serde_json::json!({"Value": [0, option_ty.clone()]});
+    let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let mut fun_decls = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": meta(vec![ident("fixture"), ident("cmp_option_kind")]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [option_ref.clone(), option_ref.clone()],
+                "output": bool_ty.clone()
+            },
+            "body": {"Unstructured": {"span": span,
+                "locals": {"arg_count": 2, "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
+                    {"index": 1, "name": "lhs", "span": span, "ty": option_ref.clone()},
+                    {"index": 2, "name": "rhs", "span": span, "ty": option_ref.clone()},
+                    {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
+                ]},
+                "body": [
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                            "args": [
+                                {"Read": place(1, &option_ref)},
+                                {"Read": place(2, &option_ref)}
+                            ]}, "dest": place(3, &bool_ty),
+                        "target": 1, "on_unwind": 2
+                    }}}},
+                    {"statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(0, &bool_ty),
+                            {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
+                        ]}
+                    }], "terminator": {"span": span, "kind": "Return"}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+                ]
+            }}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": meta(vec![
+                ident("core"), ident("option"), impl_seg, ident("eq")
+            ]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [option_ref.clone(), option_ref.clone()],
+                "output": bool_ty.clone()
+            },
+            "body": "Opaque"
+        }),
+    ];
+    let mut trait_decls = vec![serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(vec![ident("core"), ident("cmp"), ident("PartialEq")]),
+        "methods": [{"skip_binder": {"name": "eq"}}, {"skip_binder": {"name": "ne"}}]
+    })];
+    let mut trait_impls = vec![serde_json::json!({
+        "impl_trait": {
+            "id": 0,
+            "generics": {"types": [option_value.clone(), option_value]}
+        },
+        "methods": []
+    })];
+    if derived {
+        trait_decls.push(serde_json::json!({
+            "def_id": 1,
+            "item_meta": meta(vec![ident("core"), ident("marker"), ident("StructuralPartialEq")]),
+            "methods": []
+        }));
+        trait_impls.push(serde_json::json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {"types": [e_ty.clone(), e_ty.clone()]}
+            },
+            "methods": []
+        }));
+        trait_impls.push(serde_json::json!({
+            "impl_trait": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [e_ty.clone()],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            },
+            "methods": []
+        }));
+    } else {
+        fun_decls.push(serde_json::json!({
+            "def_id": 2,
+            "item_meta": meta(vec![ident("fixture"), ident("Kind"), ident("eq")]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [e_ref.clone(), e_ref.clone()],
+                "output": bool_ty.clone()
+            },
+            "body": unstructured_eq_body(&span, &e_ref, &bool_ty)
+        }));
+        trait_impls.push(serde_json::json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {"types": [e_ty.clone(), e_ty.clone()]}
+            },
+            "methods": [{
+                "kind": {"TraitMethod": [0, 0]},
+                "skip_binder": {"id": 2}
+            }]
+        }));
+    }
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("core"), ident("option"), ident("Option")]),
+                    "kind": {"Enum": [
+                        {
+                            "name": "None",
+                            "fields": [],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+                        },
+                        {
+                            "name": "Some",
+                            "fields": [{
+                                "name": null,
+                                "is_positional": true,
+                                "ty": e_ty.clone(),
+                                "attr_info": null
+                            }],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+                        }
+                    ]}
+                },
+                fieldless_enum_decl(1, &["fixture", "Kind"])
+            ],
+            "fun_decls": fun_decls,
+            "global_decls": [],
+            "trait_decls": trait_decls,
+            "trait_impls": trait_impls
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("option-enum-eq fixture parses")
+}
+
+/// `Vec<E>` of a fieldless enum with a handwritten `PartialEq` stays a
+/// residual `eq` call.
+#[test]
+fn vec_handwritten_fieldless_enum_eq_stays_a_call() {
+    let llbc = vec_fieldless_enum_eq_llbc(false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    assert_vec_eq_stays_a_call(&graph, "Vec of handwritten fieldless enum");
+}
+
+/// `Vec<E>` of a fieldless enum whose `PartialEq` is the derived one
+/// (`StructuralPartialEq`) is list word equality.
+#[test]
+fn vec_derived_fieldless_enum_eq_lowers_to_binop() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = vec_fieldless_enum_eq_llbc(true);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_vec").expect("lower cmp_vec");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("eq")
+            ))
+            .count(),
+        0,
+        "no residual `eq` call survives the list fold"
+    );
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
+            .count(),
+        1,
+        "derived fieldless enum item lowers to one list `BinOp(eq)`"
+    );
+}
+
+/// `Option<E>` payload with a handwritten `eq` is that FunDecl, not the
+/// discriminant word.
+#[test]
+fn option_handwritten_fieldless_enum_payload_is_a_call() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = option_fieldless_enum_eq_llbc(false);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_option_kind")
+        .expect("lower cmp_option_kind");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } =>
+                    segments.last().map(String::as_str) == Some("eq")
+                        && segments.iter().any(|s| s == "option" || s == "Option"),
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } => name == "eq",
+                _ => false,
+            })
+            .count(),
+        0,
+        "no residual `Option::eq` call survives the tagged fold"
+    );
+    let payload_reads: Vec<_> = ops()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => op.result.clone(),
+            _ => None,
+        })
+        .collect();
+    assert!(payload_reads.len() >= 2, "both-Some reads both payloads");
+    assert!(
+        ops().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("eq") => {
+                let vars: Vec<_> = args.iter().filter_map(LinkArg::as_variable).collect();
+                vars.len() >= 2
+                    && payload_reads.contains(vars[0])
+                    && payload_reads.contains(vars[1])
+                    && vars[0] != vars[1]
+            }
+            _ => false,
+        }),
+        "handwritten payload eq is a FunDecl call of the two payload reads"
+    );
+}
+
+/// `Option<E>` payload with derived `PartialEq` compares as the word.
+#[test]
+fn option_derived_fieldless_enum_payload_is_binop() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = option_fieldless_enum_eq_llbc(true);
+    let graph = crate::test_support::lower_function(&llbc, "cmp_option_kind")
+        .expect("lower cmp_option_kind");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => segments.last().map(String::as_str) == Some("eq"),
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } => name == "eq",
+                _ => false,
+            })
+            .count(),
+        0,
+        "no residual `eq` call survives the tagged fold"
+    );
+    let payload_reads: Vec<_> = ops()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => op.result.clone(),
+            _ => None,
+        })
+        .collect();
+    assert!(payload_reads.len() >= 2, "both-Some reads both payloads");
+    assert!(
+        ops().any(|op| match &op.kind {
+            OpKind::BinOp { op, lhs, rhs, .. } if op == "eq" => {
+                payload_reads.iter().any(|a| a == lhs)
+                    && payload_reads.iter().any(|b| b == rhs)
+                    && lhs != rhs
+            }
+            _ => false,
+        }),
+        "derived payload compares the two payload reads with BinOp(eq)"
+    );
+}
+
+pub(in crate::front::mir) fn assert_field_read_reached_only_from_true_edge(
+    graph: &FunctionGraph,
+    field: &str,
+) {
+    use crate::model::ExitCase;
+
+    let field_block = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::FieldRead { field: f, .. } if f.name == field))
+        })
+        .unwrap_or_else(|| panic!("graph reads field {field}"));
+    let incoming: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.exits.iter().map(move |link| (block, link)))
+        .filter(|(_, link)| link.target == field_block.id)
+        .collect();
+    assert_eq!(
+        incoming.len(),
+        1,
+        "field {field} block is reached by one edge"
+    );
+    let (pred, link) = incoming[0];
+    assert!(
+        matches!(link.exitcase, Some(ExitCase::Bool(true))),
+        "field {field} is on the true edge of the previous field compare"
+    );
+    assert!(
+        pred.exits.iter().any(|other| {
+            other.target != field_block.id && matches!(other.exitcase, Some(ExitCase::Bool(false)))
+        }),
+        "the previous field compare also has a false edge"
+    );
+}
+
+fn result_three_field_err_fixture() -> Llbc {
+    let span = serde_json::json!({"data": {"file_id": 0,
+            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+    let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(&span, &name, true);
+    let generics = mir_json::no_generics();
+    let str_ty = serde_json::json!({
+        "Adt": {"builtin": "Str", "generics": generics}
+    });
+    let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let option_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "generics": {
+                "regions": [],
+                "types": [u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
+    let result_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [str_ref.clone(), err_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let result_ref = serde_json::json!({"Ref": ["Erased", result_ty, "Shared"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("core"), ident("result"), ident("Result")]),
+                    "kind": {"Enum": [
+                        {
+                            "name": "Ok",
+                            "fields": [{"name": null, "ty": {"TypeVar": {"Bound": [0, 0]}}}],
+                            "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+                        },
+                        {
+                            "name": "Err",
+                            "fields": [{"name": null, "ty": {"TypeVar": {"Bound": [0, 1]}}}],
+                            "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+                        }
+                    ]}
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![ident("fixture"), ident("ErrPayload")]),
+                    "kind": {"Struct": [
+                        {"name": "a", "ty": {"Scalar": {"Integer": {"Unsigned": "U8"}}}},
+                        {"name": "b", "ty": option_ty},
+                        {"name": "c", "ty": {"Scalar": {"Integer": {"Unsigned": "U16"}}}}
+                    ]}
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": meta(vec![ident("core"), ident("option"), ident("Option")]),
+                    "kind": {"Enum": [
+                        {
+                            "name": "None",
+                            "fields": [],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+                        },
+                        {
+                            "name": "Some",
+                            "fields": [{
+                                "name": null,
+                                "is_positional": true,
+                                "ty": u32_ty,
+                                "attr_info": null
+                            }],
+                            "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+                        }
+                    ]}
+                }
+            ],
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(vec![ident("fixture"), ident("cmp_result_str")]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [result_ref.clone(), result_ref.clone()],
+                        "output": bool_ty.clone()
+                    },
+                    "body": {"Unstructured": {"span": span,
+                        "locals": {"arg_count": 2, "locals": [
+                            {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
+                            {"index": 1, "name": "lhs", "span": span, "ty": result_ref.clone()},
+                            {"index": 2, "name": "rhs", "span": span, "ty": result_ref.clone()},
+                            {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
+                        ]},
+                        "body": [
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                "call": {
+                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                                    "args": [
+                                        {"Read": place(1, &result_ref)},
+                                        {"Read": place(2, &result_ref)}
+                                    ]}, "dest": place(3, &bool_ty),
+                                "target": 1, "on_unwind": 2
+                            }}}},
+                            {"statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &bool_ty),
+                                    {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
+                                ]}
+                            }], "terminator": {"span": span, "kind": "Return"}},
+                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+                        ]
+                    }}
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(vec![ident("core"), ident("result"), ident("Result"), ident("eq")]),
+                    "signature": {
+                        "is_unsafe": false,
+                        "inputs": [result_ref.clone(), result_ref.clone()],
+                        "output": bool_ty
+                    },
+                    "body": "Opaque"
+                }
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![ident("core"), ident("marker"), ident("StructuralPartialEq")]),
+                "methods": []
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [{"Adt": {"id": 1, "generics": mir_json::no_generics()}}],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                },
+                "methods": [],
+                "src": "Normal"
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("three-field err fixture parses")
+}
+
+/// Three-field derived Err: middle field is a nested Tagged `Option`.
+/// `rtuple.py` `ll_eq` short-circuits; every variable is defined or
+/// threaded (`assert_graph_operands_defined`).
+#[test]
+fn result_derived_three_field_err_short_circuits_and_is_well_formed() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = result_three_field_err_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "cmp_result_str")
+        .expect("lower three-field Err Result::eq");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        fun_decl_id: None,
+                        ..
+                    },
+                    ..
+                }
+            ))
+            .count(),
+        0,
+        "derived Err payload must not emit an unresolved FunctionPath"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "a")),
+        "derived Err reads field a"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "b")),
+        "derived Err reads field b"
+    );
+    assert!(
+        ops().any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "c")),
+        "derived Err reads field c"
+    );
+    assert_field_read_reached_only_from_true_edge(&graph, "b");
+    assert_graph_operands_defined(&graph);
 }
 
 fn tagged_option_u32_eq_llbc(leaf: &str) -> Llbc {
@@ -59853,9 +60608,23 @@ fn assert_tagged_option_u32_cmp(graph: &FunctionGraph, leaf: &str) {
         ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne")),
         "tagged Option PartialEq compares discriminants with BinOp(ne)"
     );
+    let payload_reads: Vec<_> = ops()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => op.result.clone(),
+            _ => None,
+        })
+        .collect();
+    assert!(payload_reads.len() >= 2, "both-Some reads both payloads");
     assert!(
-        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == leaf)),
-        "both-Some compares the u32 payloads with BinOp({leaf})"
+        ops().any(|op| match &op.kind {
+            OpKind::BinOp { op, lhs, rhs, .. } if op == leaf => {
+                payload_reads.iter().any(|a| a == lhs)
+                    && payload_reads.iter().any(|b| b == rhs)
+                    && lhs != rhs
+            }
+            _ => false,
+        }),
+        "both-Some compares the two payload reads with BinOp({leaf})"
     );
     assert!(
         ops().any(|op| matches!(&op.kind, OpKind::ConstBool(true))),

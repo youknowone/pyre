@@ -114,7 +114,8 @@ enum PayloadEqPlan {
         ne: Option<(u64, Vec<String>)>,
     },
     /// `#[derive(PartialEq)]` body is not in the LLBC; the TypeDecl
-    /// fields AND-chain in declaration order. Presence of a
+    /// fields short-circuit in declaration order (`rtuple.py`
+    /// `gen_eq_function` `ll_eq`). Presence of a
     /// `StructuralPartialEq` impl is the derive marker.
     Structural {
         owner: String,
@@ -3422,7 +3423,11 @@ impl<'a> Lowering<'a> {
 
     /// After peeling one shared reference: a `Vec` header, or a slice
     /// this lowering already carries as one list word (`rlist.py`
-    /// `ll_listeq`).
+    /// `ll_listeq`). A `Vec` whose item is one machine word is
+    /// `SomeRustVec` (`Bookkeeper::project_rust_vec` /
+    /// `tyref_rust_vec_item_kind`); `pairtype.rs` has list equality
+    /// only for `FixedSizeListRepr` / `ListRepr`, so that operand
+    /// stays a call.
     fn list_eq_ne_operand(&self, ty: Option<&TyRef>, op: Option<&Operand>) -> bool {
         if op.is_some_and(|op| self.operand_is_list_view(op)) {
             return true;
@@ -3430,12 +3435,20 @@ impl<'a> Lowering<'a> {
         let Some(ty) = ty else {
             return false;
         };
-        if tyref_is_vec_value(ty, self.llbc) || tyref_is_u8_list(ty, self.llbc) {
+        if self.list_eq_ne_list_repr_operand(ty) {
             return true;
         }
         let peeled = self.tyref_peel_ref_to_pointee(ty);
-        let ty = peeled.as_ref().unwrap_or(ty);
-        tyref_is_vec_value(ty, self.llbc) || tyref_is_u8_list(ty, self.llbc)
+        peeled
+            .as_ref()
+            .is_some_and(|ty| self.list_eq_ne_list_repr_operand(ty))
+    }
+
+    fn list_eq_ne_list_repr_operand(&self, ty: &TyRef) -> bool {
+        if tyref_is_u8_list(ty, self.llbc) {
+            return true;
+        }
+        tyref_is_vec_value(ty, self.llbc) && tyref_rust_vec_item_kind(ty, self.llbc).is_none()
     }
 
     /// Item `TyRef` of a `Vec<T>` / `[T]` operand, or `None` when the
@@ -3510,10 +3523,12 @@ impl<'a> Lowering<'a> {
         if self.list_eq_ne_item_is_string(&item) {
             return true;
         }
-        if self.scalar_cmp_bank(&item).is_some() {
-            return true;
-        }
+        // A fieldless enum's word is Int / Unsigned (`scalar_cmp_bank`),
+        // but a handwritten `PartialEq` is not that word compare.
         if self.tyref_is_fieldless_enum(&item) {
+            return self.fieldless_enum_word_eq_ok(&item);
+        }
+        if self.scalar_cmp_bank(&item).is_some() {
             return true;
         }
         tyref_is_raw_pointer(&item, self.llbc) || output_type_is_objectptr(&item, self.llbc)
@@ -3715,10 +3730,14 @@ impl<'a> Lowering<'a> {
         if self.tyref_compares_as_string(ty) || tyref_strips_to_str(ty, self.llbc) {
             return Some(PayloadEqPlan::String);
         }
-        if self.scalar_cmp_bank(ty).is_some()
-            || self.tyref_is_fieldless_enum(ty)
-            || self.tyref_is_borrowed_fieldless_enum(ty)
-        {
+        // A fieldless enum's word is Int / Unsigned (`scalar_cmp_bank`).
+        // Consult `fieldless_enum_word_eq_ok` first: a handwritten
+        // `PartialEq` falls through to `classify_fun_decl_payload_eq`.
+        if self.tyref_is_fieldless_enum(ty) || self.tyref_is_borrowed_fieldless_enum(ty) {
+            if self.fieldless_enum_word_eq_ok(ty) {
+                return Some(PayloadEqPlan::Scalar);
+            }
+        } else if self.scalar_cmp_bank(ty).is_some() {
             return Some(PayloadEqPlan::Scalar);
         }
         if let Some(plan) = self.classify_fun_decl_payload_eq(ty) {
@@ -3890,6 +3909,27 @@ impl<'a> Lowering<'a> {
         unique_trait_impl_for_adt(self.llbc, trait_id, adt_id).is_some()
     }
 
+    /// A fieldless enum compares as its discriminant word when no
+    /// `PartialEq` impl is known, or when that impl is the derived one
+    /// (`StructuralPartialEq`). A handwritten `PartialEq` in the LLBC
+    /// (`unique_trait_decl_id` + `unique_trait_impl_for_adt`, as
+    /// `classify_fun_decl_payload_eq`) is not the word compare.
+    fn fieldless_enum_word_eq_ok(&self, ty: &TyRef) -> bool {
+        let Some(adt_id) = self
+            .tyref_adt_def_id(ty)
+            .or_else(|| self.tyref_ref_adt_def_id(ty))
+        else {
+            return true;
+        };
+        let Some(trait_id) = unique_trait_decl_id(self.llbc, "core::cmp::PartialEq") else {
+            return true;
+        };
+        if unique_trait_impl_for_adt(self.llbc, trait_id, adt_id).is_none() {
+            return true;
+        }
+        self.tyref_has_structural_partial_eq(adt_id)
+    }
+
     /// Payload `PartialEq` of one Result variant. `&str` is string
     /// `BinOp` (`rstr.py` `AbstractStringRepr.rtype_eq` / `rtype_ne` →
     /// `ll_streq`). A scalar or fieldless enum is the same integer
@@ -4059,6 +4099,8 @@ impl<'a> Lowering<'a> {
         owner: &str,
         fields: &[StructuralFieldPlan],
     ) -> (Variable, BlockId, Vec<Variable>) {
+        // `rtuple.py` `gen_eq_function` `ll_eq`: false at the first
+        // unequal item. One field emits no branch.
         let mut live = thread.to_vec();
         if !live.contains(&lhs) {
             live.push(lhs.clone());
@@ -4066,18 +4108,33 @@ impl<'a> Lowering<'a> {
         if !live.contains(&rhs) {
             live.push(rhs.clone());
         }
-        let mut sources = live.clone();
         let mut block = block;
-        let mut acc: Option<Variable> = None;
-        for field in fields {
-            let lhs_now = crate::front::option_variant::map_source(&sources, &live, &lhs)
-                .expect("structural eq lhs still live");
-            let rhs_now = crate::front::option_variant::map_source(&sources, &live, &rhs)
-                .expect("structural eq rhs still live");
+        let mut lhs_now = lhs.clone();
+        let mut rhs_now = rhs.clone();
+
+        if fields.is_empty() {
+            let val = push_block_op(&mut self.graph, block, OpKind::ConstBool(leaf != "ne"));
+            return (val, block, thread.to_vec());
+        }
+
+        let join_state = if fields.len() > 1 {
+            let (join, join_inputs) = self.graph.create_block_with_arg_vars(thread.len() + 1);
+            let (false_bb, false_inputs) = self.graph.create_block_with_arg_vars(thread.len());
+            let false_const = push_block_op(&mut self.graph, false_bb, OpKind::ConstBool(false));
+            let mut false_goto = false_inputs;
+            false_goto.push(false_const);
+            self.graph.set_goto(false_bb, join, false_goto);
+            Some((join, join_inputs, false_bb))
+        } else {
+            None
+        };
+
+        let last = fields.len() - 1;
+        for (i, field) in fields.iter().enumerate() {
             let fa = emit_named_field_read(
                 &mut self.graph,
                 block,
-                lhs_now,
+                lhs_now.clone(),
                 owner,
                 &field.name,
                 field.ty.clone(),
@@ -4085,44 +4142,69 @@ impl<'a> Lowering<'a> {
             let fb = emit_named_field_read(
                 &mut self.graph,
                 block,
-                rhs_now,
+                rhs_now.clone(),
                 owner,
                 &field.name,
                 field.ty.clone(),
             );
+            let live_before = live.clone();
             let (cmp, next_block, next_live) =
                 self.emit_payload_eq_plan(block, &live, "eq", fa, fb, &field.plan);
-            if let Some(prev) = acc.as_ref() {
-                acc = crate::front::option_variant::map_source(&live, &next_live, prev).or(acc);
-            }
-            sources = live;
             block = next_block;
             live = next_live;
-            acc = Some(match acc {
-                None => cmp,
-                Some(prev) => push_block_op(
-                    &mut self.graph,
-                    block,
-                    OpKind::BinOp {
-                        op: "and".to_string(),
-                        lhs: prev,
-                        rhs: cmp,
-                        result_ty: ValueType::Int,
-                    },
-                ),
-            });
+            lhs_now = crate::front::option_variant::map_source(&live_before, &live, &lhs_now)
+                .expect("structural eq lhs still live");
+            rhs_now = crate::front::option_variant::map_source(&live_before, &live, &rhs_now)
+                .expect("structural eq rhs still live");
+
+            if i == last {
+                if let Some((join, join_inputs, _)) = &join_state {
+                    let mut goto_args = if live.len() >= thread.len() {
+                        live[..thread.len()].to_vec()
+                    } else {
+                        thread.to_vec()
+                    };
+                    goto_args.push(cmp);
+                    self.graph.set_goto(block, *join, goto_args);
+                    let join_thread = join_inputs[..thread.len()].to_vec();
+                    let join_val = join_inputs[thread.len()].clone();
+                    let val = if leaf == "ne" {
+                        emit_eq_false(&mut self.graph, *join, join_val)
+                    } else {
+                        join_val
+                    };
+                    return (val, *join, join_thread);
+                }
+                let val = if leaf == "ne" {
+                    emit_eq_false(&mut self.graph, block, cmp)
+                } else {
+                    cmp
+                };
+                let exit_thread = if live.len() >= thread.len() {
+                    live[..thread.len()].to_vec()
+                } else {
+                    thread.to_vec()
+                };
+                return (val, block, exit_thread);
+            }
+
+            let false_bb = join_state.as_ref().expect("multi-field join").2;
+            let (cont, cont_inputs) = self.graph.create_block_with_arg_vars(live.len());
+            let mapped_thread = if live.len() >= thread.len() {
+                live[..thread.len()].to_vec()
+            } else {
+                thread.to_vec()
+            };
+            self.graph
+                .set_branch(block, cmp, cont, live.clone(), false_bb, mapped_thread);
+            lhs_now = crate::front::option_variant::map_source(&live, &cont_inputs, &lhs_now)
+                .expect("structural eq lhs threaded into next field");
+            rhs_now = crate::front::option_variant::map_source(&live, &cont_inputs, &rhs_now)
+                .expect("structural eq rhs threaded into next field");
+            block = cont;
+            live = cont_inputs;
         }
-        let mut val =
-            acc.unwrap_or_else(|| push_block_op(&mut self.graph, block, OpKind::ConstBool(true)));
-        if leaf == "ne" {
-            val = emit_eq_false(&mut self.graph, block, val);
-        }
-        let exit_thread = if live.len() >= thread.len() {
-            live[..thread.len()].to_vec()
-        } else {
-            thread.to_vec()
-        };
-        (val, block, exit_thread)
+        unreachable!("fields is non-empty")
     }
 
     #[expect(
