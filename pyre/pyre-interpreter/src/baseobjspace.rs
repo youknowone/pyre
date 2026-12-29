@@ -15828,7 +15828,14 @@ pub(crate) unsafe fn compute_mro(w_type: PyObjectRef) -> Vec<PyObjectRef> {
         if let Some(base) = w_tuple_getitem(bases, i as i64)
             && is_type_like_w(base)
         {
-            lists.push(compute_mro(base));
+            // `get_mro` copies the `mro_w` a base has, which the `mro()` of its
+            // metaclass may have chosen.
+            let mro = w_type_get_mro(base);
+            lists.push(if mro.is_null() {
+                compute_mro(base)
+            } else {
+                (*mro).to_vec()
+            });
         }
     }
     let mut bases_list = Vec::with_capacity(n);
