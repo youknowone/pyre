@@ -645,6 +645,19 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "unpack_units",
         "formatiterator.py UnpackFormatIterator.operate",
     ),
+    // `kwargsdict.py KwargsDictStrategy._setitem_correct_indirection` is
+    // `@jit.look_inside_iff(lambda self, w_dict, w_key, w_value:
+    // jit.isconstant(self.length(w_dict)) and jit.isconstant(w_key))`, and
+    // `rlib/jit.py` `look_inside_iff` applies `unroll_safe` to the wrapped
+    // function. Its key scan is bounded by the constant length the predicate
+    // tests.
+    //
+    // Evidence: the synth corpus on dynasm/cranelift/wasm keeps
+    // `fbw_rolled_back_with_effects=0`.
+    (
+        "_orig_setitem_kwargs_dict",
+        "kwargsdict.py KwargsDictStrategy._setitem_correct_indirection",
+    ),
     // `mapdict.py` `_set_mapdict_increase_storage1` is
     // `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`,
     // and `rlib/jit.py` `look_inside_iff` applies `unroll_safe` to the

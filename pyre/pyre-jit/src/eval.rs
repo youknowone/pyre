@@ -881,6 +881,11 @@ unsafe fn dict_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit
     // (`dictmultiobject.py set_strategy`); `module_dict_object_custom_trace`
     // greys `mstrategy` the same way.
     f(std::ptr::addr_of_mut!(dict.dstrategy) as *mut majit_ir::GcRef);
+    // A trace may store `dstrategy` before `dstorage`. A null storage is a
+    // null edge, whatever the strategy (`GCBase.trace`).
+    if dict.dstorage.is_null() {
+        return;
+    }
     let strategy = unsafe { pyre_object::dictmultiobject::w_dict_get_strategy(w_dict) };
     // Keep the storage box alive by forwarding its owning `dstorage` field
     // slot. The box's own custom_trace (`object_dict_storage_custom_trace`)
@@ -900,10 +905,8 @@ unsafe fn dict_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit
         // reentrantly from inside a minor (`dynasm_gc_owns_object`), and a
         // young-nonmoving dicttable then misses `VISITED_RMY`. `grey_child`
         // no-ops an unmanaged `malloc_raw` fallback.
-        if !dict.dstorage.is_null() {
-            let dstorage_slot = std::ptr::addr_of_mut!(dict.dstorage);
-            f(dstorage_slot as *mut majit_ir::GcRef);
-        }
+        let dstorage_slot = std::ptr::addr_of_mut!(dict.dstorage);
+        f(dstorage_slot as *mut majit_ir::GcRef);
     }
     // Strategy-side dispatch — `W_DictObject.dstorage` is GCREF
     // (`llmemory.GCREF`) and erases the storage layout, so each strategy
@@ -24812,6 +24815,13 @@ mod tests {
             assert_eq!(visited, vec![0x1000, 0x2000]);
             assert_eq!((*dict).ob_header.w_class as usize, 0x2000);
             assert_eq!((*dict).dstorage as usize, 0x3000);
+            // The strategy store lands first: the null storage is a null edge.
+            std::ptr::addr_of_mut!((*dict).dstrategy)
+                .write(pyre_object::dictmultiobject::unicode_dict_strategy_ref());
+            std::ptr::addr_of_mut!((*dict).dstorage).write(std::ptr::null_mut());
+            let mut visits = 0;
+            dict_object_custom_trace(raw as usize, &mut |_| visits += 1);
+            assert_eq!(visits, 2);
             std::alloc::dealloc(raw, layout);
         }
     }

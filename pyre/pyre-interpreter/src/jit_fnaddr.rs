@@ -9196,6 +9196,15 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "argument::setitem_kwargs_dict",
         crate::argument::setitem_kwargs_dict,
     );
+    // `kwargsdict.py _setitem_correct_indirection` look_inside_iff trampoline.
+    // Orig adapter is auto-published; the trampoline is not
+    // (`emit_helper_call_target_fn` `register_fnaddr=false`).
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::argument::setitem_kwargs_dict_trampoline",
+        "argument::setitem_kwargs_dict_trampoline",
+        crate::argument::__majit_call_target_setitem_kwargs_dict_trampoline,
+    );
     pa3!(
         &mut entries,
         "pyre_interpreter::argument::setitem_kwargs_dict_general",
@@ -13846,6 +13855,11 @@ mod tests {
             (
                 "pyre_interpreter::argument::setitem_kwargs_dict",
                 crate::argument::setitem_kwargs_dict as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::argument::setitem_kwargs_dict_trampoline",
+                crate::argument::__majit_call_target_setitem_kwargs_dict_trampoline as *const ()
+                    as usize as i64,
             ),
             (
                 "pyre_interpreter::argument::setitem_kwargs_dict_general",

@@ -5444,7 +5444,7 @@ unsafe fn float_ll_newlist(length: i64) -> *mut FloatItemsBlock {
 /// `new_array_clear` of the Signed ARRAY recovered from the result type.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
-unsafe fn int_ll_newlist_clear(count: i64) -> *mut TypedItemsBlock {
+pub(crate) unsafe fn int_ll_newlist_clear(count: i64) -> *mut TypedItemsBlock {
     let dest = int_ll_newlist(count);
     if count > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
         return dest;

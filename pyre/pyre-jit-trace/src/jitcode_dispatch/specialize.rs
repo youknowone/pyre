@@ -8492,8 +8492,10 @@ fn decline_frame_locals_setitem<Sym: WalkSym>(
 /// Admission for [`try_walker_orthodox_dict_setitem`]: exact builtin dict
 /// whose strategy and key class match `AbstractTypedStrategy.setitem`'s
 /// `is_correct_type` arm (`IntDictStrategy` + plain int, or
-/// `UnicodeDictStrategy` + exact str). Returns `(strategy_ref, key type
-/// addr, key w_class)` for the pins the walk records first.
+/// `UnicodeDictStrategy` + exact str). An `EmptyDictStrategy` dict is
+/// admitted with either key class, `EmptyDictStrategy.setitem` switching
+/// to the strategy of the key before it stores. Returns `(strategy_ref,
+/// key type addr, key w_class)` for the pins the walk records first.
 fn exact_typed_dict_setitem_pins(
     dict: pyre_object::PyObjectRef,
     key: pyre_object::PyObjectRef,
@@ -8506,27 +8508,30 @@ fn exact_typed_dict_setitem_pins(
             return None;
         }
         let kind = pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind();
-        match kind {
-            pyre_object::dictmultiobject::StrategyKind::Int
-                if pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) =>
-            {
-                Some((
-                    pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
-                    &pyre_object::pyobject::INT_TYPE as *const _ as i64,
-                    pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
-                ))
+        let int_key = pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key);
+        let str_key = pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE);
+        let strategy = match kind {
+            pyre_object::dictmultiobject::StrategyKind::Int if int_key => {
+                pyre_object::dictmultiobject::int_dict_strategy_ref()
             }
-            pyre_object::dictmultiobject::StrategyKind::Unicode
-                if pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE) =>
-            {
-                Some((
-                    pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64,
-                    &pyre_object::pyobject::STR_TYPE as *const _ as i64,
-                    pyre_object::get_instantiate(&pyre_object::pyobject::STR_TYPE),
-                ))
+            pyre_object::dictmultiobject::StrategyKind::Unicode if str_key => {
+                pyre_object::dictmultiobject::unicode_dict_strategy_ref()
             }
-            _ => None,
-        }
+            pyre_object::dictmultiobject::StrategyKind::Empty if int_key || str_key => {
+                pyre_object::dictmultiobject::empty_dict_strategy_ref()
+            }
+            _ => return None,
+        };
+        let key_type = if int_key {
+            &pyre_object::pyobject::INT_TYPE
+        } else {
+            &pyre_object::pyobject::STR_TYPE
+        };
+        Some((
+            strategy as *const _ as i64,
+            key_type as *const _ as i64,
+            pyre_object::get_instantiate(key_type),
+        ))
     }
 }
 
