@@ -22857,10 +22857,12 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     // A guard that fails inside `__get__` resumes after this `LOAD_ATTR` with
     // the bound callable as the result: no resume level performs the call that
     // follows `space.get`. A branch makes that failure ordinary, so the body
-    // must be straight-line until such a level exists.
-    if !sub_jitcode_body_facts_for_code(w_code)
-        .is_some_and(|facts| facts.exc_override_straight_line)
-    {
+    // must be straight-line until such a level exists. The class test of a
+    // `raise` counts as straight-line because both arms raise; a handler in
+    // the body can catch that raise and return, so the two together decline.
+    if !sub_jitcode_body_facts_for_code(w_code).is_some_and(|facts| {
+        facts.exc_override_straight_line && !(facts.contains_raise && facts.has_exception_table)
+    }) {
         return Ok(None);
     }
 

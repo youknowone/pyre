@@ -233,4 +233,29 @@ def hooked_loop(subject, n):
 
 hooked_loop(Hooked(), N)
 
+
+class CatchesHook:
+    def __get__(self, obj, owner):
+        try:
+            raise obj.operand
+        except:
+            pass
+        return first
+
+
+class Caught:
+    operand = ValueError
+    __getattr__ = CatchesHook()
+
+
+def caught_loop(subject, operands, n):
+    for i in range(n):
+        subject.operand = operands[i % len(operands)]
+        assert subject.missing == ("first", "missing")
+
+
+caught_loop(Caught(), [ValueError], N)
+caught_loop(Caught(), [ValueError, ValueError("instance")], N)
+caught_loop(Caught(), [ValueError("instance"), KeyError], N)
+
 print("OK")
