@@ -11,9 +11,9 @@
 //! `_mapdict_setweakref`, etc.
 
 use crate::PyError;
-use pyre_object::PyObjectRef;
 use pyre_object::quasiimmut::{null_mutate_lock, null_mutate_word};
 use pyre_object::unicodeobject::{UnicodeValueStorage, utf8_payload_wtf8};
+use pyre_object::{PyObjectRef, PyType};
 
 use parking_lot::Mutex;
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
@@ -24,9 +24,9 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 pub use pyre_object::mapdict::{
     AbstractAttribute, CachedAttributeHolder, MapClass, MapRef, PlainAttribute, Terminator,
-    TerminatorKind, UnboxType, UnboxedPlainAttribute, holder_attr_qmut_installed,
-    holder_current_attr_qmut, holder_current_typ_qmut, holder_force_attr_qmut,
-    holder_force_typ_qmut, holder_typ_qmut_installed, map_terminator, map_terminator_w_cls,
+    TerminatorKind, UnboxedPlainAttribute, holder_attr_qmut_installed, holder_current_attr_qmut,
+    holder_current_typ_qmut, holder_force_attr_qmut, holder_force_typ_qmut,
+    holder_typ_qmut_installed, map_terminator, map_terminator_w_cls,
     plain_attribute_current_ever_mutated_qmut, plain_attribute_ever_mutated_qmut_installed,
     plain_attribute_force_ever_mutated_qmut, terminator_allow_unboxing_qmut_installed,
     terminator_current_allow_unboxing_qmut, terminator_force_allow_unboxing_qmut,
@@ -1082,7 +1082,7 @@ pub unsafe fn new_unboxed_plain_attribute(
     attrkind: u16,
     back: MapRef,
     order: usize,
-    typ: UnboxType,
+    typ: *const PyType,
 ) -> MapRef {
     let back_node = unsafe { &*back };
     // _compute_storageindex_listindex (mapdict.py): walk up looking for
@@ -3157,7 +3157,15 @@ pub unsafe fn property_set_fast_path(
 pub unsafe fn store_attr_unboxed_fast_path(
     w_obj: PyObjectRef,
     name: &str,
-) -> Option<(PyObjectRef, u64, MapRef, usize, usize, UnboxType, MapRef)> {
+) -> Option<(
+    PyObjectRef,
+    u64,
+    MapRef,
+    usize,
+    usize,
+    *const PyType,
+    MapRef,
+)> {
     if name == "__class__" {
         return None;
     }
@@ -3308,15 +3316,15 @@ pub struct StoreAttrAdd {
     /// `new_map.storageindex`, which is also `map.storage_needed()`: the
     /// transition appends exactly one slot, and the value lands in it.
     pub storageindex: usize,
-    /// `Some` for a fresh-slot unboxed transition: the new slot holds a
-    /// one-element longlong list. Only `Int` today; a float pick stays on
+    /// Non-null for a fresh-slot unboxed transition: the new slot holds a
+    /// one-element longlong list. Only `INT_TYPE` today; a float pick stays on
     /// the residual.
-    pub unbox_type: Option<UnboxType>,
+    pub unbox_type: *const PyType,
     /// The value returned by `pick_unbox_type`. This is distinct from
-    /// `unbox_type`, which is `None` when a cached boxed transition serves an
-    /// unboxable value. `picked_unbox.is_some()` means the pick read the
+    /// `unbox_type`, which is null when a cached boxed transition serves an
+    /// unboxable value. A non-null `picked_unbox` means the pick read the
     /// terminator's `allow_unboxing` flag as true.
-    pub picked_unbox: Option<UnboxType>,
+    pub picked_unbox: *const PyType,
     _roots: pyre_object::gc_roots::RootScope,
 }
 
@@ -3352,8 +3360,8 @@ impl StoreAttrAdd {
 /// terminator that routes the write elsewhere, the `_reorder_and_add` case
 /// (mapdict.py), the `LIMIT_MAP_ATTRIBUTES` devolve, and a storage
 /// block the collector does not own (whose replacement the interpreter would
-/// have to free).  A fresh-slot unboxed int add resolves with `unbox_type =
-/// Some(Int)` and grows storage by one exactly like the boxed add.
+/// have to free).  A fresh-slot unboxed int add resolves with a non-null
+/// `unbox_type` (`&INT_TYPE`) and grows storage by one exactly like the boxed add.
 ///
 /// Resolving interns the transition through `_find_branch_to_move_into`, which
 /// `add_attr` would do anyway on this very store; it is idempotent and the
@@ -3421,7 +3429,7 @@ pub unsafe fn store_attr_add_fast_path(
     // The int unboxed shape is emittable — the trace builds the same int
     // GcArray `erase_unboxed` allocates; a float pick stays on the residual.
     let unbox = unsafe { pick_unbox_type(map, w_value) };
-    if unbox == Some(UnboxType::Float) {
+    if std::ptr::eq(unbox, &pyre_object::FLOAT_TYPE) {
         return None;
     }
     // The emitted transition copies the live slots into the wider block with
@@ -3440,7 +3448,7 @@ pub unsafe fn store_attr_add_fast_path(
     // mapdict.py — `number_to_readd != 0` is `_reorder_and_add`, which
     // pops and re-adds intermediate attributes.
     let (number_to_readd, holder) =
-        unsafe { find_branch_to_move_into(map, attrname, attrkind, unbox) };
+        unsafe { find_branch_to_move_into_pair(map, attrname, attrkind, unbox) };
     if number_to_readd != 0 {
         return None;
     }
@@ -3478,12 +3486,12 @@ pub unsafe fn store_attr_add_fast_path(
         if !u.firstunwrapped || u.listindex != 0 {
             return None;
         }
-        debug_assert_eq!(Some(u.typ), unbox);
-        Some(u.typ)
+        debug_assert!(std::ptr::eq(u.typ, unbox));
+        u.typ
     } else {
         // A cached boxed transition serves an unboxable value too; the write
         // stays boxed.
-        None
+        std::ptr::null()
     };
     // mapdict.py — a DICT add that reaches the attribute limit devolves
     // the instance's `__dict__` into a text-strategy dict.
@@ -3561,31 +3569,29 @@ pub unsafe fn store_attr_add_commit(
         });
         // mapdict.py with `storage_needed() > _mapdict_storage_length()`,
         // which `store_attr_add_fast_path` proved by construction.
-        match resolved.unbox_type {
-            None => {
-                let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
-                let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                let mut inst = unsafe { mapdict_carrier(w_obj) };
-                inst._set_mapdict_increase_storage1(resolved.new_map(), w_value)
-            }
+        if resolved.unbox_type.is_null() {
+            let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            let mut inst = unsafe { mapdict_carrier(w_obj) };
+            inst._set_mapdict_increase_storage1(resolved.new_map(), w_value)
+        } else {
             // `switch_map_and_write_increase_storage1`'s `firstunwrapped` arm: a
             // fresh one-element longlong list occupies the new slot.
             // `erase_unboxed` returns a block nothing references yet
             // (`alloc_typed_items_block`); PyPy keeps that `unboxed` local as a
             // livevar across `_set_mapdict_increase_storage1`. The instance is a
             // nursery `w_instance_new`, so it is re-read after the allocating call.
-            Some(typ) => {
-                let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                let val = unsafe { unbox_value(typ, w_value) };
-                let unboxed = erase_unboxed(&[val]);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
-                    return false;
-                }
-                let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-                let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
-                let mut inst = unsafe { mapdict_carrier(w_obj) };
-                inst._set_mapdict_increase_storage1(resolved.new_map(), unboxed)
+            let typ = resolved.unbox_type;
+            let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            let val = unsafe { unbox_value(typ, w_value) };
+            let unboxed = erase_unboxed(&[val]);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
+                return false;
             }
+            let unboxed = pyre_object::gc_roots::pin_root(unboxed);
+            let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let mut inst = unsafe { mapdict_carrier(w_obj) };
+            inst._set_mapdict_increase_storage1(resolved.new_map(), unboxed)
         }
     })
 }
@@ -5004,20 +5010,24 @@ unsafe fn unboxed_setitem(slot: PyObjectRef, listindex: usize, val: i64) {
 ///
 /// # Safety
 /// `w_value` must be of the type named by `typ`.
-unsafe fn unbox_value(typ: UnboxType, w_value: PyObjectRef) -> i64 {
-    match typ {
-        UnboxType::Int => unsafe { pyre_object::w_int_get_value(w_value) },
+unsafe fn unbox_value(typ: *const PyType, w_value: PyObjectRef) -> i64 {
+    if std::ptr::eq(typ, &pyre_object::INT_TYPE) {
+        unsafe { pyre_object::w_int_get_value(w_value) }
+    } else {
+        debug_assert!(std::ptr::eq(typ, &pyre_object::FLOAT_TYPE));
         // float2longlong (mapdict.py:577).
-        UnboxType::Float => unsafe { pyre_object::w_float_get_value(w_value) }.to_bits() as i64,
+        unsafe { pyre_object::w_float_get_value(w_value) }.to_bits() as i64
     }
 }
 
 /// mapdict.py `UnboxedPlainAttribute._box`.
-fn box_value(typ: UnboxType, val: i64) -> PyObjectRef {
-    match typ {
-        UnboxType::Int => pyre_object::w_int_new(val),
+fn box_value(typ: *const PyType, val: i64) -> PyObjectRef {
+    if std::ptr::eq(typ, &pyre_object::INT_TYPE) {
+        pyre_object::w_int_new(val)
+    } else {
+        debug_assert!(std::ptr::eq(typ, &pyre_object::FLOAT_TYPE));
         // longlong2float then `space.newfloat` (mapdict.py `_box`).
-        UnboxType::Float => pyre_object::newfloat(f64::from_bits(val as u64)),
+        pyre_object::newfloat(f64::from_bits(val as u64))
     }
 }
 
@@ -5168,10 +5178,12 @@ unsafe fn convert_to_boxed_and_write<O: MapdictObject>(
 ///
 /// # Safety
 /// `w_value` must point to a live object.
-unsafe fn value_has_unbox_type(typ: UnboxType, w_value: PyObjectRef) -> bool {
-    match typ {
-        UnboxType::Int => unsafe { is_unboxable_int(w_value) },
-        UnboxType::Float => unsafe { is_unboxable_float(w_value) },
+unsafe fn value_has_unbox_type(typ: *const PyType, w_value: PyObjectRef) -> bool {
+    if std::ptr::eq(typ, &pyre_object::INT_TYPE) {
+        unsafe { is_unboxable_int(w_value) }
+    } else {
+        debug_assert!(std::ptr::eq(typ, &pyre_object::FLOAT_TYPE));
+        unsafe { is_unboxable_float(w_value) }
     }
 }
 
@@ -5914,12 +5926,13 @@ unsafe fn new_cached_attribute_holder(
     name: *mut UnicodeValueStorage,
     attrkind: u16,
     back: MapRef,
-    unbox_type: Option<UnboxType>,
+    unbox_type: *const PyType,
     order: usize,
 ) -> *const CachedAttributeHolder {
-    let attr = match unbox_type {
-        None => unsafe { new_plain_attribute(name, attrkind, back, order) },
-        Some(typ) => unsafe { new_unboxed_plain_attribute(name, attrkind, back, order, typ) },
+    let attr = if unbox_type.is_null() {
+        unsafe { new_plain_attribute(name, attrkind, back, order) }
+    } else {
+        unsafe { new_unboxed_plain_attribute(name, attrkind, back, order, unbox_type) }
     };
     // mapdict.py `CachedAttributeHolder.__init__` constructs `PlainAttribute`
     // / `UnboxedPlainAttribute` first; a failed malloc raises MemoryError.
@@ -5950,11 +5963,11 @@ unsafe fn new_cached_attribute_holder(
 /// `holder` must point to a live `CachedAttributeHolder`.
 unsafe fn holder_pick_attr(
     holder: *const CachedAttributeHolder,
-    unbox_type: Option<UnboxType>,
+    unbox_type: *const PyType,
 ) -> MapRef {
     let h = unsafe { &*holder };
     let typ = h.typ.get();
-    if typ.is_none() || typ == unbox_type {
+    if typ.is_null() || std::ptr::eq(typ, unbox_type) {
         return h.attr.get();
     }
     // The cached attribute was unboxed but the new value has a different type;
@@ -5964,7 +5977,7 @@ unsafe fn holder_pick_attr(
     let h = unsafe {
         &*(pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder)
     };
-    h.set_typ(None);
+    h.set_typ(std::ptr::null());
     // `set_typ` may sweep a quasi-immut field and park. Reload the holder
     // before reading `order` / `attr` (`mapdict.py CachedAttributeHolder.pick_attr`).
     let h = unsafe {
@@ -6023,7 +6036,7 @@ unsafe fn get_new_attr(
     self_node: MapRef,
     name: &Wtf8,
     attrkind: u16,
-    unbox_type: Option<UnboxType>,
+    unbox_type: *const PyType,
 ) -> *const CachedAttributeHolder {
     let key = (name.to_owned(), attrkind);
     // PyPy mutates this ordinary per-node dict while holding the GIL
@@ -6071,17 +6084,15 @@ unsafe fn get_new_attr(
     holder
 }
 
-/// mapdict.py `AbstractAttribute._find_branch_to_move_into`
-/// (`@jit.elidable`).
+/// mapdict.py `AbstractAttribute._find_branch_to_move_into`.
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
-#[majit_macros::elidable]
-unsafe fn find_branch_to_move_into(
+unsafe fn find_branch_to_move_into_pair(
     self_node: MapRef,
     name: &Wtf8,
     attrkind: u16,
-    unbox_type: Option<UnboxType>,
+    unbox_type: *const PyType,
 ) -> (usize, *const CachedAttributeHolder) {
     let mut current = self_node;
     let mut current_order = usize::MAX; // sys.maxint
@@ -6116,6 +6127,55 @@ unsafe fn find_branch_to_move_into(
     }
 }
 
+/// Holder half of [`find_branch_to_move_into_pair`]. The other half is derived
+/// from the holder. Upstream returns the pair as one tuple object; the
+/// residual-call ABI carries one register.
+///
+/// # Safety
+/// `self_node` and its chain must point to live map nodes.
+#[majit_macros::elidable]
+unsafe fn find_branch_to_move_into_holder(
+    self_node: MapRef,
+    name: &Wtf8,
+    attrkind: u16,
+    unbox_type: *const PyType,
+) -> *const CachedAttributeHolder {
+    let (number_to_readd, holder) =
+        unsafe { find_branch_to_move_into_pair(self_node, name, attrkind, unbox_type) };
+    if !holder.is_null() {
+        debug_assert_eq!(number_to_readd, unsafe {
+            find_branch_to_move_into_number_to_readd(self_node, holder)
+        });
+    }
+    let _ = number_to_readd;
+    holder
+}
+
+/// `number_to_readd` half of [`find_branch_to_move_into_pair`]: the number of
+/// attributes between `self_node` and the node that keeps `holder` in its
+/// `cache_attrs`, which is the `back` of the holder's attribute. Upstream
+/// returns the pair as one tuple object; the residual-call ABI carries one
+/// register, so this half is recomputed from the holder without a second
+/// lookup.
+///
+/// # Safety
+/// `holder` must be live and come from [`find_branch_to_move_into_holder`]
+/// called with the same `self_node`.
+#[majit_macros::elidable]
+unsafe fn find_branch_to_move_into_number_to_readd(
+    self_node: MapRef,
+    holder: *const CachedAttributeHolder,
+) -> usize {
+    let target = unsafe { (*(*holder).attr.get()).as_plain() }.back;
+    let mut current = self_node;
+    let mut number_to_readd = 0usize;
+    while !std::ptr::eq(current, target) {
+        number_to_readd += 1;
+        current = unsafe { (*current).as_plain() }.back;
+    }
+    number_to_readd
+}
+
 /// Side-effect-free twin of mapdict.py:170-193
 /// `AbstractAttribute._find_branch_to_move_into` for the tracer's
 /// `opimpl_jit_force_quasi_immutable` predicate.
@@ -6135,7 +6195,7 @@ unsafe fn find_branch_to_move_into_readonly(
     self_node: MapRef,
     name: &Wtf8,
     attrkind: u16,
-    _unbox_type: Option<UnboxType>,
+    _unbox_type: *const PyType,
 ) -> Option<(usize, *const CachedAttributeHolder)> {
     let mut current_order = usize::MAX; // sys.maxint
     let mut number_to_readd = 0usize;
@@ -6156,7 +6216,7 @@ unsafe fn find_branch_to_move_into_readonly(
         };
         if reached_top {
             if !unsafe { (*current).is_plain() } {
-                // `find_branch_to_move_into` would call `get_new_attr` here.
+                // `find_branch_to_move_into_pair` would call `get_new_attr` here.
                 return None;
             }
         } else {
@@ -6240,7 +6300,7 @@ pub unsafe fn setattr_would_force_quasi_immut(
     let (_, holder) =
         unsafe { find_branch_to_move_into_readonly(map, name, attrkind, unbox_type) }?;
     let typ = unsafe { (*holder).typ.get() };
-    if typ.is_some() && typ != unbox_type {
+    if !typ.is_null() && !std::ptr::eq(typ, unbox_type) {
         Some(MapdictQmutTarget::HolderTyp(holder))
     } else {
         None
@@ -6292,16 +6352,16 @@ pub unsafe fn delattr_would_force_quasi_immut(
 /// # Safety
 /// `self_node` and its chain must point to live map nodes; `w_value` to a live
 /// object.
-unsafe fn pick_unbox_type(self_node: MapRef, w_value: PyObjectRef) -> Option<UnboxType> {
+unsafe fn pick_unbox_type(self_node: MapRef, w_value: PyObjectRef) -> *const PyType {
     let term = unsafe { &*map_terminator(self_node) };
     if term.allow_unboxing.get() {
         if ALLOW_UNBOXING_INTS && unsafe { is_unboxable_int(w_value) } {
-            return Some(UnboxType::Int);
+            return &pyre_object::INT_TYPE;
         } else if unsafe { is_unboxable_float(w_value) } {
-            return Some(UnboxType::Float);
+            return &pyre_object::FLOAT_TYPE;
         }
     }
-    None
+    std::ptr::null()
 }
 
 /// Publish `owner` and `with` without normalizing.
@@ -6656,15 +6716,14 @@ unsafe fn reorder_and_add<O: MapdictObject>(
                 pyre_object::gc_roots::shadow_stack_get(value_slot),
             )
         };
-        let (n, holder) = unsafe {
-            find_branch_to_move_into(
+        let holder = unsafe {
+            find_branch_to_move_into_holder(
                 pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
                 name,
                 attrkind,
                 unbox_type,
             )
         };
-        number_to_readd = n;
         extra = unsafe {
             let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
             let e = obj.mapdict_pin_extra();
@@ -6678,11 +6737,12 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         }
         let holder_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(holder as PyObjectRef);
-        extra = unsafe {
-            let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-            let e = obj.mapdict_pin_extra();
-            mapdict_apply_extra(obj, e);
-            e
+        number_to_readd = unsafe {
+            find_branch_to_move_into_number_to_readd(
+                pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
+                pyre_object::gc_roots::shadow_stack_get(holder_slot)
+                    as *const CachedAttributeHolder,
+            )
         };
         let next_attr = unsafe {
             holder_pick_attr(
@@ -6716,8 +6776,7 @@ pub unsafe fn add_attr<O: MapdictObject>(
     let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
     let unbox_type =
         unsafe { pick_unbox_type(self_node, pyre_object::gc_roots::shadow_stack_get(base + 1)) };
-    let (number_to_readd, holder) =
-        unsafe { find_branch_to_move_into(self_node, name, attrkind, unbox_type) };
+    let holder = unsafe { find_branch_to_move_into_holder(self_node, name, attrkind, unbox_type) };
     let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
     // mapdict.py `AbstractAttribute.add_attr` intern via `_get_new_attr`;
     // a failed malloc raises MemoryError.
@@ -6726,7 +6785,12 @@ pub unsafe fn add_attr<O: MapdictObject>(
     }
     let holder_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(holder as PyObjectRef);
-    let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+    let number_to_readd = unsafe {
+        find_branch_to_move_into_number_to_readd(
+            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+            pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder,
+        )
+    };
     let attr = unsafe {
         holder_pick_attr(
             pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder,
@@ -8240,8 +8304,31 @@ mod tests {
                 map_node_cache_attrs(&*term).is_none(),
                 "_find_branch_to_move_into leaves cache_attrs as None"
             );
-            let _ = get_new_attr(term, Wtf8::new("x"), DICT, None);
+            let _ = get_new_attr(term, Wtf8::new("x"), DICT, std::ptr::null());
             assert!(map_node_cache_attrs(&*term).is_some());
+        }
+    }
+
+    #[test]
+    fn number_to_readd_matches_the_branch_lookup() {
+        unsafe {
+            let term = new_dict_terminator(std::ptr::null_mut());
+            // Holder on the terminator with order 0, lower than a's order.
+            let _ = get_new_attr(term, wn("x"), DICT, std::ptr::null());
+            let a = new_plain_attribute(wb("a"), DICT, term, 1);
+            let b = new_plain_attribute(wb("b"), DICT, a, 2);
+            let c = new_plain_attribute(wb("c"), DICT, b, 3);
+
+            let (pair_n, holder) =
+                find_branch_to_move_into_pair(c, wn("new"), DICT, std::ptr::null());
+            assert_eq!(find_branch_to_move_into_number_to_readd(c, holder), pair_n);
+            assert_eq!(pair_n, 0);
+
+            let (pair_n, holder) =
+                find_branch_to_move_into_pair(c, wn("x"), DICT, std::ptr::null());
+            assert_eq!(find_branch_to_move_into_number_to_readd(c, holder), pair_n);
+            assert_eq!(pair_n, 3);
+            assert!(pair_n > 0);
         }
     }
 
@@ -8262,8 +8349,12 @@ mod tests {
                             .map(|index| {
                                 let name = format!("attr_{index}");
                                 unsafe {
-                                    get_new_attr(term, Wtf8::new(name.as_str()), DICT, None)
-                                        as usize
+                                    get_new_attr(
+                                        term,
+                                        Wtf8::new(name.as_str()),
+                                        DICT,
+                                        std::ptr::null(),
+                                    ) as usize
                                 }
                             })
                             .collect::<Vec<_>>()
@@ -9514,7 +9605,7 @@ mod tests {
             assert!((*obj.map).is_unboxed_plain());
             let u = (*obj.map).as_unboxed_plain();
             assert!(u.firstunwrapped);
-            assert_eq!(u.typ, UnboxType::Int);
+            assert!(std::ptr::eq(u.typ, &pyre_object::INT_TYPE));
             // a single storage slot holds the erased longlong list (not a box)
             assert_eq!(storage_len(&obj), 1);
             // reading boxes the longlong back into an int of the same value
