@@ -703,11 +703,6 @@ pyre_interpreter::py_module! {
             pickler::check_buffer_callback(pyre_object::gc_roots::shadow_stack_get(bc_slot), proto)?;
             let fix =
                 pyre_interpreter::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(fix_slot))?;
-            // The dump-time `dispatch_table` (no per-pickler one here) — its
-            // `copyreg` import can collect; pin it before the memo allocation.
-            let dispatch_table = pickler::copyreg_dispatch_table();
-            let _ = pyre_object::gc_roots::pin_root(dispatch_table);
-            let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             let w_memo = pyre_object::listobject::w_list_new_empty();
             // Pass `file` so `pickle_core` streams the frames to it directly.
             pickler::pickle_core(
@@ -720,8 +715,6 @@ pyre_interpreter::py_module! {
                 pyre_object::PY_NULL,
                 pyre_object::gc_roots::shadow_stack_get(bc_slot),
                 w_memo,
-                false,
-                pyre_object::gc_roots::shadow_stack_get(dt_slot),
                 pyre_object::PY_NULL,
             )?;
             Ok(pyre_object::w_none())
@@ -739,7 +732,7 @@ pyre_interpreter::py_module! {
             buffer_callback: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
             // Pin every input before any Python-visible work (`__index__` /
-            // `__bool__` / `copyreg` import / memo alloc can relocate objects).
+            // `__bool__` / memo alloc can relocate objects).
             let _roots = pyre_object::gc_roots::push_roots();
             let _ = pyre_object::gc_roots::pin_root(obj);
             let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
@@ -755,9 +748,6 @@ pyre_interpreter::py_module! {
             pickler::check_buffer_callback(pyre_object::gc_roots::shadow_stack_get(bc_slot), proto)?;
             let fix =
                 pyre_interpreter::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(fix_slot))?;
-            let dispatch_table = pickler::copyreg_dispatch_table();
-            let _ = pyre_object::gc_roots::pin_root(dispatch_table);
-            let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             let w_memo = pyre_object::listobject::w_list_new_empty();
             // No file: `pickle_core` accumulates and returns the pickle bytes.
             pickler::pickle_core(
@@ -770,8 +760,6 @@ pyre_interpreter::py_module! {
                 pyre_object::PY_NULL,
                 pyre_object::gc_roots::shadow_stack_get(bc_slot),
                 w_memo,
-                false,
-                pyre_object::gc_roots::shadow_stack_get(dt_slot),
                 pyre_object::PY_NULL,
             )
         }

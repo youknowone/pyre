@@ -86,7 +86,8 @@ pub struct W_Pickler {
     /// callable the same way. Reusing the resolution is what matches.
     w_write: PyObjectRef,
     proto: i64,
-    bin: bool,
+    /// Writable C int (`Pickler_members bin`); non-zero selects binary opcodes.
+    bin: i64,
     framing: bool,
     /// Apply the `_compat_pickle` py3→py2 name remap at protocol < 3.
     fix_imports: bool,
@@ -129,6 +130,9 @@ struct PickleCtx {
     bin: bool,
     /// Apply the `_compat_pickle` py3→py2 name remap at protocol < 3.
     fix_imports: bool,
+    /// Shadow-stack slot of the pickler, or None for the module functions
+    /// `dump` / `dumps`.
+    pickler_slot: Option<usize>,
     /// Shadow-stack slot of the memo `list`; re-read on every access so a
     /// relocation of the list itself is observed.
     memo_slot: usize,
@@ -147,10 +151,6 @@ struct PickleCtx {
     pers_func: PinnedRef,
     /// `buffer_callback` for proto-5 out-of-band buffers, or `None`/`PY_NULL`.
     buffer_callback: PinnedRef,
-    /// `fast` mode — when set, memoization is skipped (no PUT/GET); a
-    /// shallow cyclic-object guard (`fast_nesting` / `fast_memo`) still fires
-    /// past `FAST_NESTING_LIMIT`.
-    fast: bool,
     /// Nested-container depth, for the fast-mode cyclic guard.
     fast_nesting: i64,
     /// `gc_id` → shadow-stack slots of the containers on the active
@@ -160,10 +160,6 @@ struct PickleCtx {
     /// cycle, so fast mode raises `ValueError` instead of recursing into a
     /// stack overflow.
     fast_memo: HashMap<usize, Vec<usize>>,
-    /// Effective `dispatch_table` (the pickler's, else `copyreg.dispatch_table`)
-    /// consulted by `type` for the reduce of an otherwise-unhandled object;
-    /// `None`/`PY_NULL` when unavailable.
-    dispatch_table: PinnedRef,
     /// `reducer_override` callable (a subclass hook) consulted for every
     /// object, or `PY_NULL` when not defined.
     reducer_override: PinnedRef,
@@ -174,6 +170,47 @@ impl PickleCtx {
     /// The memo `list`, re-read from its pinned slot (it may have moved).
     fn memo_list(&self) -> PyObjectRef {
         pyre_object::gc_roots::shadow_stack_get(self.memo_slot)
+    }
+
+    fn bin(&self) -> bool {
+        match self.pickler_slot {
+            Some(slot) => cur_pickler(slot).bin != 0,
+            None => self.bin,
+        }
+    }
+
+    fn fast(&self) -> bool {
+        match self.pickler_slot {
+            Some(slot) => cur_pickler(slot).fast != 0,
+            None => false,
+        }
+    }
+
+    /// The table is read for each object that needs a reducer; an explicit
+    /// None is honoured, subscripting it raises TypeError.
+    fn dispatch_table(&self) -> PyObjectRef {
+        if let Some(slot) = self.pickler_slot {
+            let w_table = cur_pickler(slot).w_dispatch_table;
+            if !w_table.is_null() {
+                return w_table;
+            }
+        }
+        copyreg_dispatch_table()
+    }
+
+    fn sync_memo(&mut self) {
+        let Some(slot) = self.pickler_slot else {
+            return;
+        };
+        let w_memo = cur_pickler(slot).w_memo;
+        if w_memo == pyre_object::gc_roots::shadow_stack_get(self.memo_slot) {
+            return;
+        }
+        pyre_object::gc_roots::shadow_stack_set(self.memo_slot, w_memo);
+        let (index, str_memo, bytes_memo) = index_memo(self.memo_slot);
+        self.index = index;
+        self.str_memo = str_memo;
+        self.bytes_memo = bytes_memo;
     }
 
     /// The `str_memo` / `bytes_memo` key for an exact `str` or `bytes`:
@@ -200,7 +237,12 @@ impl PickleCtx {
 
     /// `interp_pickle.py W_Pickler.save`'s value-based memo lookup, which
     /// precedes the identity memo.
-    fn value_memo_get(&self, w_obj: PyObjectRef) -> Option<usize> {
+    fn value_memo_get(&mut self, w_obj: PyObjectRef) -> Option<usize> {
+        let _roots = pyre_object::gc_roots::push_roots();
+        let _ = pyre_object::gc_roots::pin_root(w_obj);
+        let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        self.sync_memo();
+        let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         let (is_str, key) = Self::value_memo_key(w_obj)?;
         let memo = if is_str {
             &self.str_memo
@@ -210,10 +252,11 @@ impl PickleCtx {
         memo.get(&key).copied()
     }
 
-    fn memo_get(&self, w_obj: PyObjectRef) -> Option<usize> {
+    fn memo_get(&mut self, w_obj: PyObjectRef) -> Option<usize> {
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
+        self.sync_memo();
         let h =
             pyre_object::gc_hook::gc_id(pyre_object::gc_roots::shadow_stack_get(obj_slot) as usize);
         let list = self.memo_list();
@@ -519,7 +562,7 @@ impl W_Pickler {
                 w_file: pyre_object::w_none(),
                 w_write: pyre_object::w_none(),
                 proto: 0,
-                bin: false,
+                bin: 0,
                 framing: false,
                 fix_imports: true,
                 buffer_callback: pyre_object::w_none(),
@@ -553,27 +596,38 @@ impl W_Pickler {
         let fix_imports_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let _ = pyre_object::gc_roots::pin_root(buffer_callback);
         let buffer_callback_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        // Argument conversion: when `is_true` raises, nothing is cleared
+        // (`_pickle_Pickler___init___impl` receives `fix_imports` already converted).
+        let fix_imports = pyre_interpreter::baseobjspace::is_true(
+            pyre_object::gc_roots::shadow_stack_get(fix_imports_slot),
+        )?;
         if cur_pickler(self_slot).running {
             return Err(PyError::runtime_error("Pickler object is already used"));
         }
         cur_pickler(self_slot).running = true;
         let _running = RunningGuard { self_slot };
-        // [3.15-spec] only a repeated `__init__` clears the previous state, so
-        // hooks assigned before `super().__init__()` stay <->
+        // [3.15-spec] only a repeated `__init__` clears the previous state
+        // (hooks and memo), so values assigned before `super().__init__()` stay <->
         // `interp_pickle.py W_Pickler.__init__` resets them; evidence: v3.15.0
         // `Modules/_pickle.c _pickle_Pickler___init___impl` (`Pickler_clear`
         // when `write` is set).
-        let current = cur_pickler(self_slot);
-        if !unsafe { pyre_object::is_none(current.w_file) } {
+        if !unsafe { pyre_object::is_none(cur_pickler(self_slot).w_write) } {
+            let w_memo = pyre_object::listobject::w_list_new_empty();
+            let current = cur_pickler(self_slot);
             current.w_file = pyre_object::w_none();
             current.w_write = pyre_object::w_none();
             current.buffer_callback = pyre_object::w_none();
             current.w_dispatch_table = pyre_object::PY_NULL;
             current.w_pers_func = pyre_object::PY_NULL;
+            current.w_memo = w_memo;
+            pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
         }
-        // `fix_imports` gates the `_compat_pickle` py3→py2 name remap that the
-        // protocol-< 3 save path would otherwise always apply.
         let proto = normalize_protocol(pyre_object::gc_roots::shadow_stack_get(protocol_slot))?;
+        let current = cur_pickler(self_slot);
+        current.proto = proto;
+        current.bin = (proto >= 1) as i64;
+        current.framing = proto >= 4;
+        current.fix_imports = fix_imports;
         // `file must have a 'write' attribute` (interp_pickle.py). This
         // check precedes the `buffer_callback` one below; `descr__new__`
         // (`interp_pickle.py:1822`) orders them the other way. Measured on
@@ -587,6 +641,10 @@ impl W_Pickler {
         };
         let _ = pyre_object::gc_roots::pin_root(w_write);
         let write_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let current = cur_pickler(self_slot);
+        current.w_file = pyre_object::gc_roots::shadow_stack_get(file_slot);
+        current.w_write = pyre_object::gc_roots::shadow_stack_get(write_slot);
+        pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
         if !unsafe {
             pyre_object::is_none(pyre_object::gc_roots::shadow_stack_get(
                 buffer_callback_slot,
@@ -595,23 +653,10 @@ impl W_Pickler {
         {
             return Err(PyError::value_error("buffer_callback needs protocol >= 5"));
         }
-        let fix_imports = pyre_interpreter::baseobjspace::is_true(
-            pyre_object::gc_roots::shadow_stack_get(fix_imports_slot),
-        )?;
-        let memo = pyre_object::listobject::w_list_new_empty();
         let current = cur_pickler(self_slot);
-        current.w_file = pyre_object::gc_roots::shadow_stack_get(file_slot);
-        current.w_write = pyre_object::gc_roots::shadow_stack_get(write_slot);
-        current.proto = proto;
-        current.bin = proto >= 1;
-        current.framing = proto >= 4;
-        current.fix_imports = fix_imports;
         current.buffer_callback = pyre_object::gc_roots::shadow_stack_get(buffer_callback_slot);
-        current.w_memo = memo;
-        current.fast = 0;
-        pyre_object::gc_hook::try_gc_write_barrier(pyre_object::gc_roots::shadow_stack_get(
-            self_slot,
-        ) as pyre_object::gc_hook::GCREF);
+        pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
+        cur_pickler(self_slot).fast = 0;
         // [3.15-spec] the attribute of a subclass is read once, here <->
         // `interp_pickle.py save` reads it when an object needs a reducer;
         // evidence: v3.15.0 `Modules/_pickle.c _pickle_Pickler___init___impl`.
@@ -651,18 +696,7 @@ impl W_Pickler {
         let _roots = pyre_object::gc_roots::push_roots();
         let _ = pyre_object::gc_roots::pin_root(self_ptr);
         let self_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let (
-            proto,
-            bin,
-            framing,
-            fix_imports,
-            fast,
-            w_dispatch_table,
-            w_file,
-            w_write,
-            buffer_callback,
-            w_memo,
-        ) = {
+        let (proto, framing, fix_imports, w_file, w_write, buffer_callback, w_memo) = {
             let current = cur_pickler(self_slot);
             if current.running {
                 return Err(PyError::runtime_error("Pickler object is already used"));
@@ -672,11 +706,8 @@ impl W_Pickler {
             // an attribute lookup can execute Python and relocate the owner.
             (
                 current.proto,
-                current.bin,
                 current.framing,
                 current.fix_imports,
-                current.fast,
-                current.w_dispatch_table,
                 current.w_file,
                 current.w_write,
                 current.buffer_callback,
@@ -686,11 +717,16 @@ impl W_Pickler {
         // Declared after `_roots`, so Drop runs while `self_slot` is live.
         let _running = RunningGuard { self_slot };
 
-        // CPython/PyPy reject a subclass instance whose `__init__` did not
-        // initialise the output stream as a PicklingError, before attempting
-        // to resolve or call `file.write`.
-        if unsafe { pyre_object::is_none(w_file) } {
-            return Err(pickling_error("Pickler.__init__() was not called"));
+        // A subclass instance whose `__init__` did not initialise the output
+        // stream is a PicklingError, before attempting to resolve or call
+        // `file.write`.
+        if unsafe { pyre_object::is_none(w_write) } {
+            return Err(pickling_error(format!(
+                "Pickler.__init__() was not called by {}.__init__()",
+                pyre_interpreter::baseobjspace::object_functionstr_type_name(
+                    pyre_object::gc_roots::shadow_stack_get(self_slot),
+                )
+            )));
         }
 
         // Pin everything that must survive the `persistent_id` /
@@ -706,8 +742,6 @@ impl W_Pickler {
         let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let _ = pyre_object::gc_roots::pin_root(buffer_callback);
         let cb_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let _ = pyre_object::gc_roots::pin_root(w_dispatch_table);
-        let configured_dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
         // `persistent_id` resolves to a subclass method override or the
         // instance value set through the getter (unset, it is the base method);
@@ -750,17 +784,6 @@ impl W_Pickler {
         .unwrap_or(pyre_object::PY_NULL);
         let _ = pyre_object::gc_roots::pin_root(reducer_override);
         let reducer_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        // The table `__init__` read or the setter stored, else the global
-        // `copyreg.dispatch_table`.  An explicit None is honored as the table:
-        // subscripting it raises TypeError.
-        let configured_dispatch_table = pyre_object::gc_roots::shadow_stack_get(configured_dt_slot);
-        let dispatch_table = if configured_dispatch_table.is_null() {
-            copyreg_dispatch_table()
-        } else {
-            configured_dispatch_table
-        };
-        let _ = pyre_object::gc_roots::pin_root(dispatch_table);
-        let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
         // Re-read every pinned value: the lookups above may have collected.
         // `pickle_core` streams the frames to `w_file`.
@@ -771,29 +794,34 @@ impl W_Pickler {
         let buffer_callback = pyre_object::gc_roots::shadow_stack_get(cb_slot);
         let pers_func = pyre_object::gc_roots::shadow_stack_get(pers_slot);
         let reducer_override = pyre_object::gc_roots::shadow_stack_get(reducer_slot);
-        let dispatch_table = pyre_object::gc_roots::shadow_stack_get(dt_slot);
         pickle_core_impl(
             w_obj,
             w_file,
             w_write,
             proto,
-            bin,
+            false,
             framing,
             fix_imports,
             pers_func,
             buffer_callback,
             w_memo,
-            fast != 0,
-            dispatch_table,
             reducer_override,
+            Some(self_slot),
         )?;
         Ok(())
     }
 
-    /// `Pickler.bin` — whether binary opcodes are in use (protocol >= 1).
+    /// `Pickler.bin` — writable C int; non-zero selects binary opcodes
+    /// (protocol >= 1).
     #[getter]
     fn bin(&self) -> i64 {
-        self.bin as i64
+        self.bin
+    }
+
+    #[setter]
+    fn set_bin(&mut self, w_value: PyObjectRef) -> Result<(), PyError> {
+        self.bin = pyre_interpreter::baseobjspace::int_w(w_value)?;
+        Ok(())
     }
 
     /// `Pickler.fast` — when non-zero, memoization is skipped.
@@ -1086,7 +1114,7 @@ mod memo_proxy {
 
 /// `State.w_dispatch_table` (`copyreg.dispatch_table`), or `PY_NULL` before
 /// `Module.startup` has published the state.
-pub(crate) fn copyreg_dispatch_table() -> PyObjectRef {
+fn copyreg_dispatch_table() -> PyObjectRef {
     match super::pickle_state() {
         Some(state) => unsafe { std::ptr::addr_of!((*state).w_dispatch_table).read() },
         None => pyre_object::PY_NULL,
@@ -1122,94 +1150,20 @@ pub(crate) fn normalize_protocol(w_protocol: PyObjectRef) -> Result<i64, PyError
     }
 }
 
-/// Pickle `w_obj`. When `w_file` is a file object the frames are streamed to
-/// its `write` as they are produced and `PY_NULL` is returned; when `w_file` is
-/// `PY_NULL` (the `dumps` path) the whole pickle is accumulated and returned as
-/// a `bytes`. Shared by `W_Pickler.dump` and the module-level `dump` / `dumps`.
-/// `pers_func` is the `persistent_id` callable or `PY_NULL`. PROTO is written
-/// before framing begins (outside the frame); STOP is written while framing is
-/// active (inside the last frame).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pickle_core(
-    w_obj: PyObjectRef,
-    w_file: PyObjectRef,
-    proto: i64,
-    bin: bool,
-    framing: bool,
-    fix_imports: bool,
-    pers_func: PyObjectRef,
-    buffer_callback: PyObjectRef,
-    w_memo: PyObjectRef,
-    fast: bool,
-    dispatch_table: PyObjectRef,
-    reducer_override: PyObjectRef,
-) -> Result<PyObjectRef, PyError> {
-    pickle_core_impl(
-        w_obj,
-        w_file,
-        pyre_object::PY_NULL,
-        proto,
-        bin,
-        framing,
-        fix_imports,
-        pers_func,
-        buffer_callback,
-        w_memo,
-        fast,
-        dispatch_table,
-        reducer_override,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pickle_core_impl(
-    w_obj: PyObjectRef,
-    w_file: PyObjectRef,
-    w_write: PyObjectRef,
-    proto: i64,
-    bin: bool,
-    framing: bool,
-    fix_imports: bool,
-    pers_func: PyObjectRef,
-    buffer_callback: PyObjectRef,
-    w_memo: PyObjectRef,
-    fast: bool,
-    dispatch_table: PyObjectRef,
-    reducer_override: PyObjectRef,
-) -> Result<PyObjectRef, PyError> {
+fn index_memo(
+    memo_slot: usize,
+) -> (
+    HashMap<usize, Vec<usize>>,
+    HashMap<Vec<u8>, usize>,
+    HashMap<Vec<u8>, usize>,
+) {
     let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_obj);
-    let file_slot = if w_file.is_null() {
-        None
-    } else {
-        let _ = pyre_object::gc_roots::pin_root(w_file);
-        Some(pyre_object::gc_roots::shadow_stack_len() - 1)
-    };
-    let write_slot = if w_write.is_null() {
-        None
-    } else {
-        let _ = pyre_object::gc_roots::pin_root(w_write);
-        Some(pyre_object::gc_roots::shadow_stack_len() - 1)
-    };
-    let pers_func = PinnedRef::new(pers_func, !pers_func.is_null());
-    let buffer_callback = PinnedRef::new(
-        buffer_callback,
-        !buffer_callback.is_null() && !unsafe { pyre_object::is_none(buffer_callback) },
-    );
-    let dispatch_table = PinnedRef::new(
-        dispatch_table,
-        !dispatch_table.is_null() && !unsafe { pyre_object::is_none(dispatch_table) },
-    );
-    let reducer_override = PinnedRef::new(reducer_override, !reducer_override.is_null());
-    // Pin the memo list and index its existing entries (a reused `Pickler`
-    // carries memo state across `dump` calls until `clear_memo`).
-    let w_memo = pyre_object::gc_roots::pin_root(w_memo);
-    let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let mut index: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut str_memo: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut bytes_memo: HashMap<Vec<u8>, usize> = HashMap::new();
-    let n = unsafe { pyre_object::listobject::w_list_len(w_memo) };
+    let n = unsafe {
+        pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(memo_slot))
+    };
     let o_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
     for i in 0..n {
@@ -1243,21 +1197,100 @@ fn pickle_core_impl(
             memo.insert(key, i);
         }
     }
+    (index, str_memo, bytes_memo)
+}
+
+/// Pickle `w_obj`. When `w_file` is a file object the frames are streamed to
+/// its `write` as they are produced and `PY_NULL` is returned; when `w_file` is
+/// `PY_NULL` (the `dumps` path) the whole pickle is accumulated and returned as
+/// a `bytes`. Shared by `W_Pickler.dump` and the module-level `dump` / `dumps`.
+/// `pers_func` is the `persistent_id` callable or `PY_NULL`. PROTO is written
+/// before framing begins (outside the frame); STOP is written while framing is
+/// active (inside the last frame).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pickle_core(
+    w_obj: PyObjectRef,
+    w_file: PyObjectRef,
+    proto: i64,
+    bin: bool,
+    framing: bool,
+    fix_imports: bool,
+    pers_func: PyObjectRef,
+    buffer_callback: PyObjectRef,
+    w_memo: PyObjectRef,
+    reducer_override: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    pickle_core_impl(
+        w_obj,
+        w_file,
+        pyre_object::PY_NULL,
+        proto,
+        bin,
+        framing,
+        fix_imports,
+        pers_func,
+        buffer_callback,
+        w_memo,
+        reducer_override,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pickle_core_impl(
+    w_obj: PyObjectRef,
+    w_file: PyObjectRef,
+    w_write: PyObjectRef,
+    proto: i64,
+    bin: bool,
+    framing: bool,
+    fix_imports: bool,
+    pers_func: PyObjectRef,
+    buffer_callback: PyObjectRef,
+    w_memo: PyObjectRef,
+    reducer_override: PyObjectRef,
+    pickler_slot: Option<usize>,
+) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_obj);
+    let file_slot = if w_file.is_null() {
+        None
+    } else {
+        let _ = pyre_object::gc_roots::pin_root(w_file);
+        Some(pyre_object::gc_roots::shadow_stack_len() - 1)
+    };
+    let write_slot = if w_write.is_null() {
+        None
+    } else {
+        let _ = pyre_object::gc_roots::pin_root(w_write);
+        Some(pyre_object::gc_roots::shadow_stack_len() - 1)
+    };
+    let pers_func = PinnedRef::new(pers_func, !pers_func.is_null());
+    let buffer_callback = PinnedRef::new(
+        buffer_callback,
+        !buffer_callback.is_null() && !unsafe { pyre_object::is_none(buffer_callback) },
+    );
+    let reducer_override = PinnedRef::new(reducer_override, !reducer_override.is_null());
+    // Pin the memo list and index its existing entries (a reused `Pickler`
+    // carries memo state across `dump` calls until `clear_memo`).
+    let _ = pyre_object::gc_roots::pin_root(w_memo);
+    let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let (index, str_memo, bytes_memo) = index_memo(memo_slot);
 
     let mut ctx = PickleCtx {
         proto,
         bin,
         fix_imports,
+        pickler_slot,
         memo_slot,
         index,
         str_memo,
         bytes_memo,
         pers_func,
         buffer_callback,
-        fast,
         fast_nesting: 0,
         fast_memo: HashMap::new(),
-        dispatch_table,
         reducer_override,
     };
     // Destination file and write callable were pinned with `w_obj` so the
@@ -1304,7 +1337,7 @@ const FAST_NESTING_LIMIT: i64 = 50;
 /// bucket key to hand back to `fast_save_leave`, or `None` when nothing was
 /// tracked.
 fn fast_save_enter(ctx: &mut PickleCtx, obj_slot: usize) -> Result<Option<usize>, PyError> {
-    if !ctx.fast {
+    if !ctx.fast() {
         return Ok(None);
     }
     ctx.fast_nesting += 1;
@@ -1338,9 +1371,6 @@ fn fast_save_enter(ctx: &mut PickleCtx, obj_slot: usize) -> Result<Option<usize>
 /// way out. Must run for both an `Ok` and an `Err` member-save result so
 /// `fast_nesting` and `fast_memo` stay balanced.
 fn fast_save_leave(ctx: &mut PickleCtx, token: Option<usize>, obj_slot: usize) {
-    if !ctx.fast {
-        return;
-    }
     if let Some(h) = token
         && let Some(slots) = ctx.fast_memo.get_mut(&h)
     {
@@ -1349,7 +1379,9 @@ fn fast_save_leave(ctx: &mut PickleCtx, token: Option<usize>, obj_slot: usize) {
             ctx.fast_memo.remove(&h);
         }
     }
-    ctx.fast_nesting -= 1;
+    if ctx.fast() {
+        ctx.fast_nesting -= 1;
+    }
 }
 
 /// `interp_pickle.py W_Pickler.save` with the persistent-id hook: every
@@ -1381,7 +1413,7 @@ fn save(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(),
 /// persistent id itself is saved by value (skipping the persistent-id
 /// hook) in binary protocols, or as an ASCII line in protocol 0.
 fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, mut w_pid: PyObjectRef) -> Result<(), PyError> {
-    if ctx.bin {
+    if ctx.bin() {
         save_object(ctx, buf, w_pid)?;
         buf.push(op::BINPERSID);
         return Ok(());
@@ -1431,10 +1463,9 @@ fn save_object(
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
-        if let Some(idx) = ctx
-            .value_memo_get(pyre_object::gc_roots::shadow_stack_get(obj_slot))
-            .or_else(|| ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(obj_slot)))
-        {
+        let idx = ctx.value_memo_get(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+        let idx = idx.or_else(|| ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(obj_slot)));
+        if let Some(idx) = idx {
             write_get(ctx, buf, idx);
             return Ok(());
         }
@@ -1730,7 +1761,7 @@ fn dispatch_table_reduce(
     ctx: &PickleCtx,
     w_obj: PyObjectRef,
 ) -> Result<Option<PyObjectRef>, PyError> {
-    let dt = ctx.dispatch_table.get();
+    let dt = ctx.dispatch_table();
     if dt.is_null() {
         return Ok(None);
     }
@@ -1799,38 +1830,30 @@ fn save_long(ctx: &PickleCtx, buf: &mut Framer, mut w_obj: PyObjectRef) -> Resul
         Some(v) => BigInt::from(v),
         None => unsafe { pyre_interpreter::builtins::obj_to_bigint(w_obj) },
     };
-    if ctx.bin
-        && let Some(v) = small
-    {
-        if v >= 0 {
-            if v <= 0xff {
-                buf.push(op::BININT1);
-                buf.push(v as u8);
-                return Ok(());
-            }
-            if v <= 0xffff {
-                buf.push(op::BININT2);
-                buf.extend_from_slice(&(v as u16).to_le_bytes());
-                return Ok(());
-            }
-        }
-        if (-0x8000_0000..=0x7fff_ffff).contains(&v) {
-            buf.push(op::BININT);
-            buf.extend_from_slice(&(v as i32).to_le_bytes());
-            return Ok(());
-        }
-    }
-    if ctx.proto >= 2 {
-        write_long(buf, &encode_long(&to_big(small)));
-        return Ok(());
-    }
-    // protocol 0 / 1 text: INT for a signed 4-byte value, else LONG.
+    // [3.15-spec] a signed 4-byte int is INT text when bin is 0, else
+    // BININT1/BININT2/BININT, at every protocol <-> `interp_pickle.py save_long`
+    // uses INT only when proto < 2; evidence: v3.15.0 `Modules/_pickle.c save_long`.
     if let Some(v) = small
         && (-0x8000_0000..=0x7fff_ffff).contains(&v)
     {
-        buf.push(op::INT);
-        buf.extend_from_slice(v.to_string().as_bytes());
-        buf.push(b'\n');
+        if !ctx.bin() {
+            buf.push(op::INT);
+            buf.extend_from_slice(v.to_string().as_bytes());
+            buf.push(b'\n');
+        } else if (0..=0xff).contains(&v) {
+            buf.push(op::BININT1);
+            buf.push(v as u8);
+        } else if (0..=0xffff).contains(&v) {
+            buf.push(op::BININT2);
+            buf.extend_from_slice(&(v as u16).to_le_bytes());
+        } else {
+            buf.push(op::BININT);
+            buf.extend_from_slice(&(v as i32).to_le_bytes());
+        }
+        return Ok(());
+    }
+    if ctx.proto >= 2 {
+        write_long(buf, &encode_long(&to_big(small)));
         return Ok(());
     }
     buf.push(op::LONG);
@@ -1855,7 +1878,7 @@ fn write_long(buf: &mut Framer, enc: &[u8]) {
 /// The 8-byte walk is `f.to_be_bytes()` here; the hint matches the decorator.
 #[majit_macros::unroll_safe]
 fn save_float(ctx: &PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
-    if ctx.bin {
+    if ctx.bin() {
         let f = pyre_interpreter::baseobjspace::float_w(w_obj)?;
         // BINFLOAT — 8-byte big-endian IEEE 754.
         buf.push(op::BINFLOAT);
@@ -1962,7 +1985,7 @@ fn save_str(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result
     let _roots = pyre_object::gc_roots::push_roots();
     let w_obj = pyre_object::gc_roots::pin_root(w_obj);
     let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    if ctx.bin {
+    if ctx.bin() {
         // The binary opcodes carry the string's `surrogatepass` UTF-8, which is
         // exactly the backing WTF-8, so the raw buffer is written as-is and a
         // lone surrogate round-trips instead of demanding a `&str` view.
@@ -2033,7 +2056,9 @@ fn save_str(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result
 fn save_tuple(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let n = unsafe { pyre_object::tupleobject::w_tuple_len(w_obj) };
     if n == 0 {
-        if ctx.bin {
+        // [3.15-spec] EMPTY_TUPLE when proto >= 1 <-> `interp_pickle.py save_tuple`
+        // uses `self.bin`; evidence: v3.15.0 `Modules/_pickle.c save_tuple`.
+        if ctx.proto >= 1 {
             buf.push(op::EMPTY_TUPLE);
         } else {
             buf.push(op::MARK);
@@ -2092,7 +2117,7 @@ fn save_tuple(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
     }
     if let Some(idx) = ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(slot)) {
         // Recursive tuple: throw away the stack contents and GET it.
-        if ctx.bin {
+        if ctx.bin() {
             buf.push(op::POP_MARK);
         } else {
             for _ in 0..(n + 1) {
@@ -2118,7 +2143,7 @@ fn save_list(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let fast_token = fast_save_enter(ctx, slot)?;
-    if ctx.bin {
+    if ctx.bin() {
         buf.push(op::EMPTY_LIST);
     } else {
         buf.push(op::MARK);
@@ -2139,7 +2164,7 @@ fn save_dict(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let fast_token = fast_save_enter(ctx, dict_slot)?;
-    if ctx.bin {
+    if ctx.bin() {
         buf.push(op::EMPTY_DICT);
     } else {
         buf.push(op::MARK);
@@ -2628,9 +2653,12 @@ fn batch_appends(
     obj_slot: Option<usize>,
 ) -> Result<(), PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    if !ctx.bin {
+    if ctx.proto == 0 {
         // proto 0 — no APPENDS, one APPEND per item. PyPy snapshots through
         // space.listview before the first recursive save.
+        // [3.15-spec] proto == 0, not `!bin` <-> `interp_pickle.py
+        // W_Pickler._batch_appends` uses `self.bin`; evidence: v3.15.0
+        // `Modules/_pickle.c batch_list`.
         let snapshot_slot = snapshot_pinned_iterable(slot)?;
         let n = pinned_len(snapshot_slot);
         for i in 0..n {
@@ -2810,8 +2838,11 @@ fn batch_setitems(
     let _ = pyre_object::gc_roots::pin_root(w_iter);
     let iter_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
-    if !ctx.bin {
+    if ctx.proto == 0 {
         // proto 0 — no SETITEMS, one SETITEM per pair.
+        // [3.15-spec] proto == 0, not `!bin` <-> `interp_pickle.py
+        // W_Pickler._batch_setitems` uses `self.bin`; evidence: v3.15.0
+        // `Modules/_pickle.c batch_dict`.
         loop {
             let _pair_roots = pyre_object::gc_roots::push_roots();
             let pair_slot = match pinned_pair_next(iter_slot)? {
@@ -2861,7 +2892,7 @@ fn batch_setitems(
 
 /// `interp_pickle.py W_Pickler.write_get` — emit a GET back-reference.
 fn write_get(ctx: &PickleCtx, buf: &mut Framer, idx: usize) {
-    if ctx.bin {
+    if ctx.bin() {
         if idx < 256 {
             buf.push(op::BINGET);
             buf.push(idx as u8);
@@ -2878,12 +2909,13 @@ fn write_get(ctx: &PickleCtx, buf: &mut Framer, idx: usize) {
 /// `interp_pickle.py memoize` — record the object's identity and write the
 /// put opcode. A no-op in `fast` mode (no PUT/GET, no recursion guard).
 fn memoize(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) {
-    if ctx.fast {
+    if ctx.fast() {
         return;
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
+    ctx.sync_memo();
     let list = ctx.memo_list();
     let list_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(list);
@@ -2911,7 +2943,7 @@ fn memoize(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) {
     }
     if ctx.proto >= 4 {
         buf.push(op::MEMOIZE);
-    } else if ctx.bin {
+    } else if ctx.bin() {
         if idx < 256 {
             buf.push(op::BINPUT);
             buf.push(idx as u8);
