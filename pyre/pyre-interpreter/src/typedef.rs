@@ -21918,11 +21918,9 @@ fn init_member_descriptor_type(ns: PyObjectRef) {
                     // A read, so no "and no __dict__ for setting new
                     // attributes" suffix: `_PyObject_GenericSetAttrWithDict`
                     // adds that on the store path only.
-                    None => Err(crate::baseobjspace::raiseattrerror(
+                    None => Err(crate::baseobjspace::raiseattrerror_get(
                         pyre_object::gc_roots::shadow_stack_get(obj_slot),
                         slot_name,
-                        None,
-                        crate::baseobjspace::AttrErrorSite::Get,
                     )),
                 }
             })
