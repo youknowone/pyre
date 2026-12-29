@@ -215,6 +215,7 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
         // closure that borrows `mirror` cannot live across `set_ob_type`.
         let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link as PyObjectRef };
         super::typeobject::describe_interpreter_type(mirror, w_type);
+        super::typeobject::name_heap_type(mirror);
         // `typeobject.py` `type_setup`: the metatype is referenced from
         // here only when it is itself a heap type.
         let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link as PyObjectRef };
@@ -334,7 +335,7 @@ pub(super) fn attach(
 
 /// `pyobject.py allocate` — the block of a mirror, which nothing can find until
 /// [`enter`] links it.
-fn allocate(refcnt: isize, ob_type: *mut CPyTypeObject, size: usize) -> *mut CPyObject {
+pub(super) fn allocate(refcnt: isize, ob_type: *mut CPyTypeObject, size: usize) -> *mut CPyObject {
     let raw = unsafe { std::alloc::alloc_zeroed(block_layout(size)) } as *mut CPyObject;
     if raw.is_null() {
         std::alloc::handle_alloc_error(block_layout(size));

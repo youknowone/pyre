@@ -243,7 +243,8 @@ pub struct CPyTypeObject {
 /// `tp_basicsize` answers for `type` and the metaclasses derived from it.  The
 /// suites are the storage a type's own `tp_as_*` may name, and the references
 /// past them are a heap type's `__name__`, `__slots__`, `__qualname__` and
-/// `__module__`.
+/// `__module__`. `ht_token` is what the `Py_tp_token` slot declared, which
+/// upstream's struct has no field for.
 #[repr(C)]
 pub struct CPyHeapTypeObject {
     pub ht_type: CPyTypeObject,
@@ -256,6 +257,7 @@ pub struct CPyHeapTypeObject {
     pub ht_slots: *mut CPyObject,
     pub ht_qualname: *mut CPyObject,
     pub ht_module: *mut CPyObject,
+    pub ht_token: *mut c_void,
 }
 
 /// The `tp_flags` word, declared with the rest of the type object in
@@ -378,20 +380,6 @@ const fn immortal_type() -> CPyTypeObject {
     }
 }
 
-/// The raw block `type_alloc` hands to `type_realize` upstream.
-///
-/// PyPy's `PyType_FromModuleAndSpec` returns that already-owned raw block
-/// directly (`result_is_ll=True`).  Pyre's [`from_spec`] instead returns the
-/// attached interpreter object through `object::result`, whose `make_ref`
-/// supplies the one C reference at the API boundary.  Start the wrapper-owned
-/// count at zero so that `attach_foreign_pyobj`'s rawrefcount share followed by
-/// that `make_ref` lands on `REFCNT_FROM_PYPY + 1`, exactly as upstream does.
-const fn allocated_type() -> CPyTypeObject {
-    let mut tp = immortal_type();
-    tp.ob_base.ob_base.ob_refcnt = 0;
-    tp
-}
-
 /// Sentinel type for a `PyModuleDef`, which is C static storage rather than a
 /// mirror of an interpreter object: its `ob_pyre_link` stays null and it is
 /// never entered in the census.
@@ -440,6 +428,9 @@ macro_rules! type_mirrors {
                     continue;
                 }
                 describe_interpreter_type(mirror, w_type);
+                // A static is a bare `PyTypeObject`: a reader of a heap type
+                // would go past it.
+                debug_assert!(!is_heap_type(mirror));
             }
             // Deferred until every link above is in the table: a metatype is
             // itself one of these statics, and resolving it earlier would
@@ -583,6 +574,18 @@ pub(super) unsafe fn forget_type_mirror(raw: *mut CPyObject) {
         (*mirror).tp_bases = std::ptr::null_mut();
         pyobject::decref((*mirror).tp_mro);
         (*mirror).tp_mro = std::ptr::null_mut();
+        // `type_dealloc`'s `decref(heaptype.c_ht_name)` and `c_ht_qualname`.
+        if is_heap_type(mirror) {
+            let heap = mirror as *mut CPyHeapTypeObject;
+            pyobject::decref(std::mem::replace(
+                &mut (*heap).ht_name,
+                std::ptr::null_mut(),
+            ));
+            pyobject::decref(std::mem::replace(
+                &mut (*heap).ht_qualname,
+                std::ptr::null_mut(),
+            ));
+        }
         // `type_dealloc` releases the base only for a heap type, which is the
         // only kind whose base can be one too.
         let base = (*mirror).tp_base;
@@ -923,6 +926,25 @@ pub(super) fn describe_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyOb
         }
     }
     TYPE_NAMES.lock().insert(hold(mirror as usize), name);
+}
+
+/// `type_attach`: a heap type's `ht_name` and `ht_qualname`.
+///
+/// `mirror` must be a linked [`CPyHeapTypeObject`] block.
+pub(super) fn name_heap_type(mirror: *mut CPyTypeObject) {
+    if !is_heap_type(mirror) {
+        return;
+    }
+    let heap = mirror as *mut CPyHeapTypeObject;
+    // Minting a name can move the type, so the link is read again for each.
+    let w_type = || unsafe { (*mirror).ob_base.ob_base.ob_pyre_link as PyObjectRef };
+    unsafe {
+        let name = pyobject::make_ref(pyre_object::typeobject::w_type_get_name_obj(w_type()));
+        (*heap).ht_name = name;
+        let qualname =
+            pyobject::make_ref(pyre_object::typeobject::w_type_get_qualname_obj(w_type()));
+        (*heap).ht_qualname = qualname;
+    }
 }
 
 /// The mirror of the base whose instance layout `w_type` extends —
@@ -2441,7 +2463,14 @@ fn inherit_suites(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, own: bool) {
         nb_matrix_multiply,
         nb_inplace_matrix_multiply,
     );
-    suite!(tp_as_async, CPyAsyncMethods, am_await, am_aiter, am_anext);
+    suite!(
+        tp_as_async,
+        CPyAsyncMethods,
+        am_await,
+        am_aiter,
+        am_anext,
+        am_send
+    );
     suite!(
         tp_as_sequence,
         CPySequenceMethods,
@@ -6122,13 +6151,21 @@ fn stamp_objclass_field(descriptor: PyObjectRef, w_type: PyObjectRef) {
     let slot = pyre_object::gc_roots::pin_roots(&[descriptor, w_type]);
     let descriptor = pyre_object::gc_roots::shadow_stack_get(slot);
     let w_type = pyre_object::gc_roots::shadow_stack_get(slot + 1);
-    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(descriptor) {
+    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(descriptor)
+        && method.w_objclass.is_null()
+    {
         method.w_objclass = w_type;
-    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(descriptor) {
+    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(descriptor)
+        && method.w_objclass.is_null()
+    {
         method.w_objclass = w_type;
-    } else if let Some(member) = W_MemberDescr::from_obj(descriptor) {
+    } else if let Some(member) = W_MemberDescr::from_obj(descriptor)
+        && member.w_type.is_null()
+    {
         member.w_type = w_type;
-    } else if let Some(getset) = W_GetSetPropertyEx::from_obj(descriptor) {
+    } else if let Some(getset) = W_GetSetPropertyEx::from_obj(descriptor)
+        && getset.w_type.is_null()
+    {
         getset.w_type = w_type;
     } else {
         return;
@@ -6338,8 +6375,8 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             .tp_flags
             .contains(TpFlags::PY_TPFLAGS_DISALLOW_INSTANTIATION)
     } {
-        // `inherit_special` copies a base's `tp_new`, and
-        // this is the one slot a type carrying the flag must not have.
+        // `inherit_special` copies a base's `tp_new`, and this is the one
+        // slot a type carrying the flag must not have.
         unsafe { (*tp).tp_new = std::ptr::null() };
     } else if unsafe { (*tp).tp_new.is_null() }
         && !base_supplies_new(base)
@@ -7046,7 +7083,7 @@ unsafe fn adopt_offset_members(tp: *mut CPyTypeObject) -> Result<(), crate::PyEr
 }
 
 /// `special_offset_from_member`.  Its relative arm is spent by the time this
-/// runs: [`resolve_relative_members`] has already added the type data offset
+/// runs: [`copy_members`] has already added the type data offset
 /// and cleared the flag, which leaves the pair of flag sets it accepts spelled
 /// the same way.
 fn special_offset(member: *mut CPyMemberDef) -> Result<isize, crate::PyError> {
@@ -7071,62 +7108,73 @@ fn special_offset(member: *mut CPyMemberDef) -> Result<isize, crate::PyError> {
     ))
 }
 
-/// `_PyType_FromMetaclass_impl`'s rewrite of the `Py_RELATIVE_OFFSET` members
-/// it copies into the type it is building: the offset is counted from the
-/// extra data a negative `basicsize` asked for, and every reader below counts
-/// from the block.
-///
-/// The rewrite lands on a copy because the table belongs to the extension: the
-/// same static table can be named by a second spec, which would otherwise read
-/// the offsets this call already resolved.
+/// The first pass `type_from_slots_or_spec` makes over a `Py_tp_members`
+/// table: how many members it declares. `extra` is the storage a negative
+/// `basicsize` asks for, which a `Py_RELATIVE_OFFSET` member must lie in.
 ///
 /// # Safety
-/// `tp` must be a valid type block whose `tp_members`, when it is set, is a
-/// name-terminated table.
-unsafe fn resolve_relative_members(
-    tp: *mut CPyTypeObject,
-    declared: isize,
-    type_data_offset: isize,
-) -> Result<(), crate::PyError> {
-    let members = unsafe { (*tp).tp_members };
+/// `members` must be null or a name-terminated table.
+unsafe fn count_members(
+    members: *const CPyMemberDef,
+    extra: isize,
+) -> Result<usize, crate::PyError> {
     if members.is_null() {
-        return Ok(());
+        return Ok(0);
     }
-    let mut table: Vec<CPyMemberDef> = Vec::new();
-    let mut index = 0isize;
-    while !unsafe { (*members.offset(index)).name }.is_null() {
-        let mut member = unsafe { std::ptr::read(members.offset(index)) };
-        index += 1;
-        if member.flags.contains(MemberFlags::PY_RELATIVE_OFFSET) {
-            let complaint = if declared > 0 {
-                "With Py_RELATIVE_OFFSET, basicsize must be negative."
-            } else if member.offset < 0 || member.offset >= -declared {
-                "Member offset out of range (0..-basicsize)"
-            } else {
-                member.flags &= !MemberFlags::PY_RELATIVE_OFFSET;
-                member.offset += type_data_offset;
-                ""
-            };
-            if !complaint.is_empty() {
-                return Err(crate::PyError::new(
-                    crate::PyErrorKind::SystemError,
-                    complaint,
-                ));
-            }
+    let refused = |complaint| {
+        Err(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            complaint,
+        ))
+    };
+    let mut count = 0usize;
+    let mut furthest: Option<isize> = None;
+    loop {
+        let member = unsafe { &*members.add(count) };
+        if member.name.is_null() {
+            break;
         }
-        table.push(member);
+        count += 1;
+        if member.flags.contains(MemberFlags::PY_RELATIVE_OFFSET) {
+            if member.offset < 0 {
+                return refused("Member offset must not be negative");
+            }
+            furthest = furthest.max(Some(member.offset));
+        }
     }
-    // The table is name-terminated, and it outlives the call for the same
-    // reason the type does.
-    table.push(CPyMemberDef {
-        name: std::ptr::null(),
-        type_code: 0,
-        offset: 0,
-        flags: MemberFlags::empty(),
-        doc: std::ptr::null(),
-    });
-    unsafe { (*tp).tp_members = Box::leak(table.into_boxed_slice()).as_mut_ptr() };
-    Ok(())
+    match furthest {
+        Some(_) if extra == 0 => refused("With Py_RELATIVE_OFFSET, basicsize must be extended"),
+        Some(offset) if offset >= extra => {
+            refused("Member offset out of range (0..extra_basicsize)")
+        }
+        _ => Ok(count),
+    }
+}
+
+/// Copy a `Py_tp_members` table behind the block of the type that declares it
+/// -- `PyHeapType_GET_MEMBERS`. The offset of a `Py_RELATIVE_OFFSET` member is
+/// counted from the extra data, and every reader counts from the block.
+///
+/// The copy is what the offsets are rewritten in: a second spec can name the
+/// same static table. The zeroed row past the last one ends it.
+///
+/// # Safety
+/// `members` must be a name-terminated table of `count` rows, and `own` must
+/// have room for one more than that.
+unsafe fn copy_members(
+    own: *mut CPyMemberDef,
+    members: *const CPyMemberDef,
+    count: usize,
+    type_data_offset: isize,
+) {
+    unsafe { std::ptr::copy_nonoverlapping(members, own, count) };
+    for index in 0..count {
+        let member = unsafe { &mut *own.add(index) };
+        if member.flags.contains(MemberFlags::PY_RELATIVE_OFFSET) {
+            member.flags &= !MemberFlags::PY_RELATIVE_OFFSET;
+            member.offset += type_data_offset;
+        }
+    }
 }
 
 /// Wrap a spec base as a tuple: a non-tuple becomes a one-tuple, and an empty
@@ -7239,25 +7287,8 @@ fn spec_bases(
     Ok(pyre_object::w_tuple_new(vec![crate::typedef::w_object()]))
 }
 
-/// A type's `ht_module` and `ht_token`, which pyre has no heap-type struct to
-/// carry.
-///
-/// Both are keyed by the type's own address: a type built from a spec is
-/// leaked deliberately, so the key is stable for the life of the process.  The
-/// module is held as an owned mirror reference, and it is that reference — not
-/// the table — that roots it.
-type TypeSideTable = super::address_table::AddressMap<usize>;
-static TYPE_MODULES: super::ForkMutex<TypeSideTable> = super::ForkMutex::new(
-    TypeSideTable::with_hasher(std::hash::BuildHasherDefault::new()),
-);
-static TYPE_TOKENS: super::ForkMutex<TypeSideTable> = super::ForkMutex::new(
-    TypeSideTable::with_hasher(std::hash::BuildHasherDefault::new()),
-);
-
 pub(super) unsafe fn after_fork_child() {
     unsafe {
-        TYPE_MODULES.reinit_after_fork();
-        TYPE_TOKENS.reinit_after_fork();
         TYPE_NAMES.reinit_after_fork();
         DESCRIPTOR_BLOCKS.reinit_after_fork();
         DECLARED_TP_NEW.reinit_after_fork();
@@ -7288,23 +7319,14 @@ fn from_spec(
             "PyType_FromSpec(): NULL spec",
         ));
     }
-    // The type block is raw storage, like `type_alloc` upstream. This port's
-    // allocator record cannot yet reclaim the leaked Rust box, but its
-    // refcount and rawrefcount ownership remain ordinary rather than immortal.
-    let tp: *mut CPyTypeObject = Box::leak(Box::new(allocated_type()));
-    unsafe {
-        (*tp).tp_name = (*spec).name;
-        (*tp).tp_itemsize = (*spec).itemsize as isize;
-        (*tp).tp_flags = TpFlags::from_bits_retain((*spec).flags as std::ffi::c_ulong)
-            | TpFlags::PY_TPFLAGS_HEAPTYPE;
-    }
+    let declared = unsafe { (*spec).basicsize } as isize;
     let mut token: *mut c_void = std::ptr::null_mut();
+    let mut nmembers = 0usize;
+    let slots = unsafe { (*spec).slots };
     let mut index = 0isize;
-    loop {
-        let entry = unsafe { (*spec).slots.offset(index) };
-        if unsafe { (*spec).slots.is_null() } || unsafe { (*entry).slot } == 0 {
-            break;
-        }
+    while !slots.is_null() && unsafe { (*slots.offset(index)).slot } != 0 {
+        let entry = unsafe { slots.offset(index) };
+        index += 1;
         let raw = unsafe { (*entry).slot };
         let Some(id) = resolve_type_slot(raw) else {
             return Err(crate::PyError::new(
@@ -7320,12 +7342,17 @@ fn from_spec(
                 pfunc if pfunc.is_null() => spec as *mut c_void,
                 pfunc => pfunc,
             };
-        } else if id == slot_id::TP_BASE || id == slot_id::TP_BASES {
-            // read by `spec_bases`
-        } else {
-            apply_slot(tp, id, unsafe { (*entry).pfunc })?;
+        } else if id == slot_id::TP_MEMBERS {
+            nmembers = unsafe {
+                count_members((*entry).pfunc as *const CPyMemberDef, (-declared).max(0))
+            }?;
         }
-        index += 1;
+    }
+    if unsafe { (*spec).name.is_null() } {
+        return Err(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            "Type spec does not define the name field.",
+        ));
     }
 
     // `PyType_FromModuleAndSpec` checks every slot before it reads the bases.
@@ -7337,37 +7364,71 @@ fn from_spec(
     }?;
     let best_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_best);
-    unsafe {
-        (*tp).tp_bases = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(bases_slot));
-        (*tp).tp_base = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(best_slot))
-            as *mut CPyTypeObject;
-    }
-
+    // A mirror stays put while the object it links to is rooted, so the
+    // reference is given back at once.
+    let mirror_of = |slot: usize| {
+        let raw = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(slot));
+        unsafe { pyobject::decref(raw) };
+        raw as *mut CPyTypeObject
+    };
+    let base = mirror_of(best_slot);
     // The base's own size is what a relative or inherited `basicsize` is
     // measured against, so it has to be final before either is resolved.
-    let base = unsafe { (*tp).tp_base };
-    if !base.is_null() {
-        ready(base, PY_NULL)?;
-    }
+    ready(base, PY_NULL)?;
     let w_metaclass = winning_metaclass(
         metaclass,
         pyre_object::gc_roots::shadow_stack_get(bases_slot),
     )?;
     let metaclass_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_metaclass);
-    let base_basicsize = if base.is_null() {
-        size_of::<CPyObject>() as isize
-    } else {
-        unsafe { (*base).tp_basicsize }
-    };
-    let declared = unsafe { (*spec).basicsize } as isize;
+    let base_basicsize = unsafe { (*base).tp_basicsize };
     // Where the extra data starts, which is what a `Py_RELATIVE_OFFSET` member
     // counts from.  Only the extending spelling has any.
     let type_data_offset = match declared {
         negative if negative < 0 => align_up(base_basicsize),
         other => other,
     };
+    // `PyType_GenericAlloc(metaclass, nmembers)`: the block an instance of the
+    // metaclass has, and the members behind it with one zeroed row to end them.
+    // [`object::result`] adds the reference the caller receives, so the count
+    // starts at zero: `attach_foreign_pyobj` adds the link share. The block is
+    // recorded as a foreign one and is never freed.
+    let head = unsafe {
+        let meta = mirror_of(metaclass_slot);
+        match meta.is_null() {
+            true => 0,
+            false => (*meta).tp_basicsize as usize,
+        }
+    }
+    .max(size_of::<CPyHeapTypeObject>());
+    let heap = pyobject::allocate(
+        0,
+        std::ptr::null_mut(),
+        head + (nmembers + 1) * size_of::<CPyMemberDef>(),
+    ) as *mut CPyHeapTypeObject;
+    let tp = unsafe { &raw mut (*heap).ht_type };
+    let name = unsafe { CStr::from_ptr((*spec).name) }.to_string_lossy();
+    let name = name.rsplit_once('.').map_or(&*name, |(_, last)| last);
+    let name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(pyre_object::w_str_new_managed(name));
+    let reload = |slot| pyre_object::gc_roots::shadow_stack_get(slot);
     unsafe {
+        (*tp).tp_flags = TpFlags::from_bits_retain((*spec).flags as std::ffi::c_ulong)
+            | TpFlags::PY_TPFLAGS_HEAPTYPE;
+        (*tp).ob_base.ob_size = nmembers as isize;
+        (*heap).ht_name = pyobject::make_ref(reload(name_slot));
+        (*heap).ht_qualname = pyobject::make_ref(reload(name_slot));
+        pyobject::incref(module);
+        (*heap).ht_module = module;
+        (*heap).ht_token = token;
+        (*tp).tp_name = (*spec).name;
+        (*tp).tp_as_async = &raw mut (*heap).as_async;
+        (*tp).tp_as_number = &raw mut (*heap).as_number;
+        (*tp).tp_as_sequence = &raw mut (*heap).as_sequence;
+        (*tp).tp_as_mapping = &raw mut (*heap).as_mapping;
+        (*tp).tp_as_buffer = &raw mut (*heap).as_buffer;
+        (*tp).tp_bases = pyobject::make_ref(reload(bases_slot));
+        (*tp).tp_base = pyobject::make_ref(reload(best_slot)) as *mut CPyTypeObject;
         (*tp).tp_basicsize = match declared {
             // Inherit: an extension that declares no storage of its own gets
             // the block its base needs, not the bare header.
@@ -7377,26 +7438,34 @@ fn from_spec(
             negative if negative < 0 => type_data_offset + align_up(-negative),
             absolute => absolute,
         };
+        (*tp).tp_itemsize = (*spec).itemsize as isize;
     }
-    // Both of these read `tp_members` and the second reads what the first
-    // resolved, and the sizes above are what they are resolved against.
-    unsafe { resolve_relative_members(tp, declared, type_data_offset)? };
+    for index in 0..index {
+        let entry = unsafe { &*slots.offset(index) };
+        // The first pass refused every id that does not resolve.
+        let Some(id) = resolve_type_slot(entry.slot) else {
+            continue;
+        };
+        match id {
+            slot_id::TP_TOKEN | slot_id::TP_BASE | slot_id::TP_BASES => {}
+            slot_id::TP_MEMBERS if !entry.pfunc.is_null() => unsafe {
+                let own = (heap as *mut u8).add(head) as *mut CPyMemberDef;
+                copy_members(
+                    own,
+                    entry.pfunc as *const CPyMemberDef,
+                    nmembers,
+                    type_data_offset,
+                );
+                (*tp).tp_members = own;
+            },
+            _ => apply_slot(tp, id, entry.pfunc)?,
+        }
+    }
     // The three offsets a spec has no slot id for, which a type therefore
     // declares as members instead.
     unsafe { adopt_offset_members(tp)? };
-
     ready(tp, pyre_object::gc_roots::shadow_stack_get(metaclass_slot))?;
-    if !token.is_null() {
-        TYPE_TOKENS.lock().insert(tp as usize, token as usize);
-    }
-    if !module.is_null() {
-        // An owned reference, which is what roots the module for as long as
-        // the type: the type itself is immortal, so nothing ever releases it.
-        unsafe { pyobject::incref(module) };
-        TYPE_MODULES.lock().insert(tp as usize, module as usize);
-    }
-    let w_type = interpreter_type(tp);
-    Ok(w_type)
+    Ok(interpreter_type(tp))
 }
 
 #[unsafe(no_mangle)]
@@ -7933,14 +8002,10 @@ fn type_name_of(tp: *mut CPyTypeObject) -> String {
 /// The module recorded for `tp` alone — no MRO walk, as `ht_module` is a field
 /// of one heap type and is never inherited.
 fn own_module(tp: *mut CPyTypeObject) -> *mut CPyObject {
-    if tp.is_null() {
-        return std::ptr::null_mut();
+    match is_heap_type(tp) {
+        true => unsafe { (*(tp as *mut CPyHeapTypeObject)).ht_module },
+        false => std::ptr::null_mut(),
     }
-    TYPE_MODULES
-        .lock()
-        .get(&(tp as usize))
-        .map(|&address| address as *mut CPyObject)
-        .unwrap_or(std::ptr::null_mut())
 }
 
 /// Borrowed: the type's own reference is what keeps the module alive, and the
@@ -8084,9 +8149,8 @@ pub unsafe extern "C" fn PyType_GetBaseByToken(
     if !unsafe { (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_HEAPTYPE) } {
         return 0;
     }
-    let wanted = token as usize;
     for base in c_bases(interpreter_type(tp)) {
-        if TYPE_TOKENS.lock().get(&(base as usize)) != Some(&wanted) {
+        if !is_heap_type(base) || unsafe { (*(base as *mut CPyHeapTypeObject)).ht_token } != token {
             continue;
         }
         if !result.is_null() {
@@ -8459,16 +8523,6 @@ pub(super) fn ensure_linked() {
 
 #[cfg(test)]
 mod tests {
-    /// `PyType_FromModuleAndSpec` is `result_is_ll=True` upstream: its
-    /// `PyType_GenericAlloc` reference is the one returned to C.  Pyre routes
-    /// the interpreter object through `object::result`, so the corresponding
-    /// reference is added there and must not already be present in the raw
-    /// wrapper block.
-    #[test]
-    fn spec_type_wrapper_starts_without_a_second_c_reference() {
-        assert_eq!(super::allocated_type().ob_base.ob_base.ob_refcnt, 0);
-    }
-
     /// `type_attach` publishes `tp_name` before `tp_basicsize`. A mirror named
     /// but not yet sized is not a C declaration: the size still comes from the
     /// typedescr keyed by `w_type`.
