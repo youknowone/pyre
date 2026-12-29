@@ -885,19 +885,19 @@ for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                 assert outcome(client.read, 1) == (ssl.SSLWantReadError, None), case
 
 # A record that cannot be read names the reason. A peer that does not speak TLS
-# is not sent an alert.
+# is not sent an alert. OpenSSL before 3.2 has another reason for the length.
 UNREADABLE = (
-    (b"GET / HTTP/1.0\r\n\r\n", "HTTP_REQUEST", False),
-    (b"POST / HTTP/1.0\r\n\r\n", "HTTP_REQUEST", False),
-    (b"CONNECT localhost:443 HTTP/1.0\r\n\r\n", "HTTPS_PROXY_REQUEST", False),
-    (b"HTTP/1.0 200 OK\r\n\r\n", "WRONG_VERSION_NUMBER", False),
-    (b"\x16\x05\x03\x00\x05abcde", "WRONG_VERSION_NUMBER", False),
-    (b"\x63\x03\x03\x00\x05abcde", "UNEXPECTED_MESSAGE", True),
-    (b"\x17\x03\x03\x00\x05abcde", "UNEXPECTED_MESSAGE", True),
-    (b"\x16\x03\x03\xff\xffab", "RECORD_LAYER_FAILURE", True),
+    (b"GET / HTTP/1.0\r\n\r\n", ("HTTP_REQUEST",), False),
+    (b"POST / HTTP/1.0\r\n\r\n", ("HTTP_REQUEST",), False),
+    (b"CONNECT localhost:443 HTTP/1.0\r\n\r\n", ("HTTPS_PROXY_REQUEST",), False),
+    (b"HTTP/1.0 200 OK\r\n\r\n", ("WRONG_VERSION_NUMBER",), False),
+    (b"\x16\x05\x03\x00\x05abcde", ("WRONG_VERSION_NUMBER",), False),
+    (b"\x63\x03\x03\x00\x05abcde", ("UNEXPECTED_MESSAGE",), True),
+    (b"\x17\x03\x03\x00\x05abcde", ("UNEXPECTED_MESSAGE",), True),
+    (b"\x16\x03\x03\xff\xffab", ("RECORD_LAYER_FAILURE", "PACKET_LENGTH_TOO_LONG"), True),
 )
 for server_first in (False, True):
-    for junk, reason, alerted in UNREADABLE:
+    for junk, reasons, alerted in UNREADABLE:
         client, server, *bios = bio_pair(client_side(), server_side())
         to_client, from_client, to_server, from_server = bios
         assert outcome(client.do_handshake) == (ssl.SSLWantReadError, None)
@@ -908,7 +908,8 @@ for server_first in (False, True):
         )
         incoming.write(junk)
         case = server_first, junk
-        assert outcome(connection.do_handshake) == (ssl.SSLError, reason), case
+        error, reason = outcome(connection.do_handshake)
+        assert error is ssl.SSLError and reason in reasons, (case, error, reason)
         assert (outgoing.read()[:1] == b"\x15") == alerted, case
 
 # `unwrap` does not drop data that nobody has read, and nothing is written after
