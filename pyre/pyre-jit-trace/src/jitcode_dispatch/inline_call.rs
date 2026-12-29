@@ -16526,7 +16526,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // formatted value from `callee_args[0]`; TypeCallNew passes the
     // `(w_type, *args)` tuple here because that box is not a callee argument.
     // BinopLast passes the `(lhs, rhs, w_op_tag)` operand tuple the same way.
-    // Getattr and GetattrHook pass the `(w_obj, w_type, w_name)` lookup tuple
+    // Getattr and GetattrHook pass the `(w_obj, w_name[, w_hook])` lookup tuple
     // the same way.
     operator_tail_receiver: Option<OpRef>,
     varkw_extra: &[VarkwExtra],
@@ -17058,7 +17058,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // TypeCallNew threads the `(w_type, *args)` tuple `descr_call` keeps
     // for `__init__`. BinopLast threads the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
-    // Getattr and GetattrHook thread the `(w_obj, w_type, w_name)` lookup tuple.
+    // Getattr and GetattrHook thread the `(w_obj, w_name[, w_hook])` lookup tuple.
     let format_receiver = match operator_tail {
         Some(crate::operator_continuation::OperatorTail::Format) => callee_args.first().copied(),
         Some(crate::operator_continuation::OperatorTail::TypeCallNew) => operator_tail_receiver,
@@ -17168,6 +17168,44 @@ pub(crate) fn try_walker_inline_resolved_user_call<Sym: WalkSym>(
     )
 }
 
+/// The `__getattr__` of `w_type`, read before the accessor runs, or `None`
+/// when the type has none.
+///
+/// The caller holds the guards on the receiver's type and its version tag.
+/// They keep the lookup constant but not the value: `write_cell` replaces the
+/// payload of an installed `ObjectMutableCell` and moves no version tag. The
+/// recorded getfield reads the hook of this iteration. An int cell needs no
+/// read: every int answers the call with the same TypeError.
+///
+/// The lookup and the getfield can collect.
+fn walker_read_getattr_hook<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    w_type: pyre_object::PyObjectRef,
+) -> Option<(OpRef, pyre_object::PyObjectRef)> {
+    let type_pin = residual_call::owner_root_if_gc(w_type as usize);
+    let w_hook = unsafe {
+        pyre_interpreter::baseobjspace::lookup_in_type_where(
+            pinned_obj(&type_pin, w_type),
+            "__getattr__",
+        )
+    }?;
+    let hook_pin = residual_call::owner_root_if_gc(w_hook as usize);
+    let cell = unsafe {
+        pyre_interpreter::baseobjspace::type_attr_object_cell(
+            pinned_obj(&type_pin, w_type),
+            Wtf8::new("__getattr__"),
+        )
+    };
+    let hook_op = if cell.is_null() {
+        ctx.trace_ctx
+            .const_ref(pinned_obj(&hook_pin, w_hook) as i64)
+    } else {
+        let cell_const = ctx.trace_ctx.const_ref(cell as i64);
+        super::specialize::walker_read_object_mutable_cell(ctx, cell_const)
+    };
+    Some((hook_op, pinned_obj(&hook_pin, w_hook)))
+}
+
 /// An accessor call under an attribute read. The read resumes in `tail`,
 /// which finishes `space.getattr` when the accessor raises. `Getattr` is the
 /// accessor itself; `GetattrHook` is the call after `space.get` of a
@@ -17194,7 +17232,7 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
     mut arg_class_guard: Option<ArgClassGuard>,
     entry_is_call_boundary: bool,
     mut lookup: AttributeErrorInlineContext,
-    mut hook_type: Option<pyre_object::PyObjectRef>,
+    mut hook: Option<(OpRef, pyre_object::PyObjectRef)>,
     tail: crate::operator_continuation::OperatorTail,
     intermediate_result: Option<&mut Option<(OpRef, ConcreteValue)>>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
@@ -17220,13 +17258,12 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
     });
     let lookup_obj_pin = residual_call::owner_root_if_gc(lookup.obj_concrete as usize);
     let lookup_name_pin = residual_call::owner_root_if_gc(lookup.name_concrete as usize);
-    let hook_pin = hook_type.and_then(|t| residual_call::owner_root_if_gc(t as usize));
-    let w_type_or_none = hook_type.unwrap_or_else(pyre_object::w_none);
-    let w_lookup = pyre_object::w_tuple_new_array_backed(vec![
-        lookup.obj_concrete,
-        w_type_or_none,
-        lookup.name_concrete,
-    ]);
+    let hook_pin = hook.and_then(|(_, w_hook)| residual_call::owner_root_if_gc(w_hook as usize));
+    let mut items = vec![lookup.obj_concrete, lookup.name_concrete];
+    if let Some((_, w_hook)) = hook {
+        items.push(w_hook);
+    }
+    let w_lookup = pyre_object::w_tuple_new_array_backed(items);
     if w_lookup.is_null() {
         return Ok(None);
     }
@@ -17255,14 +17292,12 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
     }
     lookup.obj_concrete = pinned_obj(&lookup_obj_pin, lookup.obj_concrete);
     lookup.name_concrete = pinned_obj(&lookup_name_pin, lookup.name_concrete);
-    hook_type = hook_type.map(|t| pinned_obj(&hook_pin, t));
-    let type_or_none_const = ctx
-        .trace_ctx
-        .const_ref(hook_type.unwrap_or_else(pyre_object::w_none) as i64);
-    let tuple_op = crate::helpers::emit_object_tuple_inline(
-        ctx.trace_ctx,
-        &[lookup.obj, type_or_none_const, lookup.name],
-    );
+    hook = hook.map(|(hook_op, w_hook)| (hook_op, pinned_obj(&hook_pin, w_hook)));
+    let mut tuple_items = vec![lookup.obj, lookup.name];
+    if let Some((hook_op, _)) = hook {
+        tuple_items.push(hook_op);
+    }
+    let tuple_op = crate::helpers::emit_object_tuple_inline(ctx.trace_ctx, &tuple_items);
     ctx.trace_ctx.set_opref_concrete(
         tuple_op,
         majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(&w_lookup_pin, w_lookup) as usize)),
@@ -17294,7 +17329,7 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
     }
     lookup.obj_concrete = pinned_obj(&lookup_obj_pin, lookup.obj_concrete);
     lookup.name_concrete = pinned_obj(&lookup_name_pin, lookup.name_concrete);
-    let attribute_error_context = hook_type.is_none().then_some(lookup);
+    let attribute_error_context = hook.is_none().then_some(lookup);
     try_walker_inline_resolved_user_call_inner(
         ctx,
         op,
@@ -17452,7 +17487,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // formatted value from `callee_args[0]`; TypeCallNew passes the
     // `(w_type, *args)` tuple here because that box is not a callee argument.
     // BinopLast passes the `(lhs, rhs, w_op_tag)` operand tuple the same way.
-    // Getattr and GetattrHook pass the `(w_obj, w_type, w_name)` lookup tuple
+    // Getattr and GetattrHook pass the `(w_obj, w_name[, w_hook])` lookup tuple
     // the same way.
     operator_tail_receiver: Option<OpRef>,
     // The scope vector is already the frame `_match_signature` wrote.
@@ -22272,20 +22307,18 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         pinned_obj(&descr_pin, w_descr),
         crate::descr::property_fget_descr(),
     )?;
-    // The hook lookup can collect, so it comes before the re-reads.
-    let has_hook = instance_receiver
-        && unsafe {
-            pyre_interpreter::baseobjspace::lookup_in_type_where(
-                pinned_obj(&type_pin, w_type),
-                "__getattr__",
-            )
-        }
-        .is_some();
+    // Reading the hook can collect, so it comes before the re-reads.
+    let hook = if instance_receiver {
+        walker_read_getattr_hook(ctx, pinned_obj(&type_pin, w_type))
+    } else {
+        None
+    };
+    let hook_pin = hook.and_then(|(_, w_hook)| residual_call::owner_root_if_gc(w_hook as usize));
     let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
     let w_type = pinned_obj(&type_pin, w_type);
     let fget = pinned_obj(&fget_pin, fget);
     let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
-    let hook_type = has_hook.then_some(w_type);
+    let hook = hook.map(|(hook_op, w_hook)| (hook_op, pinned_obj(&hook_pin, w_hook)));
     // `[fget, <self-placeholder>, obj]`: the method-form call header the inline
     // plumbing expects (`callable`, unused self slot, then the receiver).
     let arg_concretes = vec![
@@ -22319,7 +22352,7 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
             name: attr_name_op,
             name_concrete: attr_name,
         },
-        hook_type,
+        hook,
         crate::operator_continuation::OperatorTail::Getattr,
         None,
     )?;
@@ -22399,20 +22432,15 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     let w_descr = shape.concrete_obj;
     let _descr_type = shape.w_type;
     let _descr_map = shape.map;
-    // The hook lookup can collect, so it comes before the re-reads.
-    let has_hook = unsafe {
-        pyre_interpreter::baseobjspace::lookup_in_type_where(
-            pinned_obj(&type_pin, w_type),
-            "__getattr__",
-        )
-    }
-    .is_some();
+    // Reading the hook can collect, so it comes before the re-reads.
+    let hook = walker_read_getattr_hook(ctx, pinned_obj(&type_pin, w_type));
+    let hook_pin = hook.and_then(|(_, w_hook)| residual_call::owner_root_if_gc(w_hook as usize));
     let concrete_obj = super::specialize::live_box_ref(ctx, obj, concrete_obj);
     let w_type = walker_concrete_ref_object(ctx, type_const).unwrap_or(w_type);
     let w_get = walker_concrete_ref_object(ctx, get_const).unwrap_or(w_get);
     let w_descr = super::specialize::live_box_ref(ctx, descr_const, w_descr);
     let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
-    let hook_type = has_hook.then_some(w_type);
+    let hook = hook.map(|(hook_op, w_hook)| (hook_op, pinned_obj(&hook_pin, w_hook)));
     let arg_concretes = vec![
         ConcreteValue::Ref(w_get),
         ConcreteValue::Null,
@@ -22450,7 +22478,7 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
             name: attr_name_op,
             name_concrete: attr_name,
         },
-        hook_type,
+        hook,
         crate::operator_continuation::OperatorTail::Getattr,
         None,
     )?;
@@ -22631,21 +22659,19 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     w_descr = shape.concrete_obj;
     let _descr_type = shape.w_type;
     let _descr_map = shape.map;
-    // The hook lookup can collect, so it comes before the re-reads.
-    let has_hook = !pins.class_access
-        && unsafe {
-            pyre_interpreter::baseobjspace::lookup_in_type_where(
-                pinned_obj(&owner_pin, pins.w_owner),
-                "__getattr__",
-            )
-        }
-        .is_some();
+    // Reading the hook can collect, so it comes before the re-reads.
+    let hook = if pins.class_access {
+        None
+    } else {
+        walker_read_getattr_hook(ctx, pinned_obj(&owner_pin, pins.w_owner))
+    };
+    let hook_pin = hook.and_then(|(_, w_hook)| residual_call::owner_root_if_gc(w_hook as usize));
     let w_get = walker_concrete_ref_object(ctx, get_const).unwrap_or(pins.w_get);
     instance_concrete = super::specialize::live_box_ref(ctx, instance_op, instance_concrete);
     w_owner = super::specialize::live_box_ref(ctx, owner_const, w_owner);
     let w_descr = super::specialize::live_box_ref(ctx, descr_const, w_descr);
     let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
-    let hook_type = has_hook.then_some(w_owner);
+    let hook = hook.map(|(hook_op, w_hook)| (hook_op, pinned_obj(&hook_pin, w_hook)));
     let arg_concretes = vec![
         ConcreteValue::Ref(w_get),
         ConcreteValue::Null,
@@ -22690,7 +22716,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
             name: attr_name_op,
             name_concrete: attr_name,
         },
-        hook_type,
+        hook,
         crate::operator_continuation::OperatorTail::Getattr,
         None,
     )?;
