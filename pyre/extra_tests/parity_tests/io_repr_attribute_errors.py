@@ -37,7 +37,7 @@ for base in BASES:
     assert "name='own'" in repr(make(base, name=property(lambda self: "own")))
     for exc in HIDE:
         assert "name=" not in repr(make(base, name=boom(exc)))
-    for exc in (RuntimeError, KeyboardInterrupt):
+    for exc in (NameError, RuntimeError, KeyboardInterrupt):
         obj = make(base, name=boom(exc))
         expect(obj, exc)
         type(obj).name = "after"
@@ -59,7 +59,7 @@ for base in BASES:
 
 assert "mode='own'" in repr(make(io.TextIOWrapper, mode=property(lambda self: "own")))
 assert "mode=" not in repr(make(io.TextIOWrapper, mode=boom(AttributeError)))
-for exc in (ValueError, RuntimeError, KeyboardInterrupt):
+for exc in (ValueError, NameError, RuntimeError, KeyboardInterrupt):
     expect(make(io.TextIOWrapper, mode=boom(exc)), exc)
 t = io.TextIOWrapper(io.BytesIO(b"x"), encoding="utf-8")
 t.detach()
