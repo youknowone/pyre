@@ -219,6 +219,16 @@ impl W_Unpickler {
         let fix_imports = pyre_interpreter::baseobjspace::is_true(
             pyre_object::gc_roots::shadow_stack_get(fix_imports_slot),
         )?;
+        // [3.15-spec] only a repeated `__init__` clears the previous state, so
+        // a `persistent_load` assigned before `super().__init__()` stays;
+        // evidence: v3.15.0 `Modules/_pickle.c _pickle_Unpickler___init___impl`
+        // (`Unpickler_clear` when `read` is set).
+        let current = cur(self_slot);
+        if !unsafe { pyre_object::is_none(current.w_file_read) } {
+            current.w_file_read = pyre_object::w_none();
+            current.w_file_readline = pyre_object::w_none();
+            current.w_persistent_load = pyre_object::PY_NULL;
+        }
         // [3.15-spec] the optional `peek` and `readinto` are read first, and an
         // error of their getters propagates <-> `interp_pickle.py` does not read
         // them; evidence: v3.15.0 `Modules/_pickle.c _Unpickler_SetInputStream`.
@@ -284,7 +294,6 @@ impl W_Unpickler {
         current.frame_index = 0;
         current.proto = 0;
         current.w_buffers = w_buffers;
-        current.w_persistent_load = pyre_object::PY_NULL;
         pyre_object::gc_hook::try_gc_write_barrier(pyre_object::gc_roots::shadow_stack_get(
             self_slot,
         ) as pyre_object::gc_hook::GCREF);
