@@ -4111,13 +4111,11 @@ fn client_config(
 fn server_config(
     context: &Context,
 ) -> NativeResult<(rustls::ServerConfig, Option<Arc<VerifiedChainBuilder>>)> {
-    if context.certified_keys.is_empty() {
-        return Err((
-            0,
-            "[SSL] server-side connection requires a certificate and private key".to_string(),
-        ));
+    let mut versions = enabled_versions(context)?;
+    // `is_tls13_capable`: TLS 1.3 is not negotiated without a certificate.
+    if context.certified_keys.is_empty() && versions.contains(&&rustls::version::TLS12) {
+        versions = TLS12_ONLY;
     }
-    let versions = enabled_versions(context)?;
     let provider = provider_for_context(context, versions);
     let supported = provider.signature_verification_algorithms;
     let builder = rustls::ServerConfig::builder_with_provider(provider)
@@ -4185,6 +4183,62 @@ fn server_config(
     Ok((config, chain_builder))
 }
 
+/// Why a server with this configuration has no certificate or no group for a
+/// ClientHello, and the alert that answers it. rustls does not tell the reasons
+/// apart, and answers a missing certificate with access_denied.
+struct HelloRefusal {
+    certificate: (&'static str, u8),
+    group: &'static str,
+}
+
+impl HelloRefusal {
+    fn new(
+        context: &Context,
+        config: &rustls::ServerConfig,
+        hello: &rustls::server::ClientHello<'_>,
+    ) -> Self {
+        const HANDSHAKE_FAILURE: u8 = 40;
+        const PROTOCOL_VERSION: u8 = 70;
+        let suites = config.crypto_provider().cipher_suites.iter();
+        let common: Vec<_> = suites
+            .filter(|suite| hello.cipher_suites().contains(&suite.suite()))
+            .collect();
+        // A suite of TLS 1.3 is offered only with that version.
+        if common.iter().any(|suite| suite.tls13().is_some()) {
+            let certificate = if context.certified_keys.is_empty() {
+                ("UNSUPPORTED_PROTOCOL", PROTOCOL_VERSION)
+            } else {
+                ("NO_SUITABLE_SIGNATURE_ALGORITHM", HANDSHAKE_FAILURE)
+            };
+            return Self {
+                certificate,
+                group: "NO_SUITABLE_KEY_SHARE",
+            };
+        }
+        // `ssl_set_masks`: a cipher is shared only when the client accepts a
+        // signature of a certificate that the cipher authenticates with. The
+        // signature algorithms of the server are looked at after that.
+        let shares_cipher = context.certified_keys.iter().any(|key| {
+            let algorithm = key.key.algorithm();
+            key.key.choose_scheme(hello.signature_schemes()).is_some()
+                && common
+                    .iter()
+                    .any(|suite| suite.usable_for_signature_algorithm(algorithm))
+        });
+        let certificate = if shares_cipher {
+            "NO_SUITABLE_SIGNATURE_ALGORITHM"
+        } else {
+            "NO_SHARED_CIPHER"
+        };
+        Self {
+            certificate: (certificate, HANDSHAKE_FAILURE),
+            group: "NO_SHARED_CIPHER",
+        }
+    }
+}
+
+static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
 fn enabled_versions(
     context: &Context,
 ) -> NativeResult<&'static [&'static rustls::SupportedProtocolVersion]> {
@@ -4206,7 +4260,6 @@ fn enabled_versions(
     }
     #[cfg(not(feature = "host_env"))]
     {
-        static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
         static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
         match (tls12, tls13) {
             (true, true) => Ok(rustls::DEFAULT_VERSIONS),
@@ -4675,14 +4728,15 @@ fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
         };
         return (TLS_ERROR_SSL, message);
     }
-    if matches!(
-        error,
-        rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoCipherSuitesInCommon)
-    ) {
-        return (
-            TLS_ERROR_SSL,
-            "[SSL: NO_SHARED_CIPHER] no shared cipher".to_string(),
-        );
+    if let rustls::Error::PeerIncompatible(incompatible) = &error {
+        use rustls::PeerIncompatible::*;
+        match incompatible {
+            NoCipherSuitesInCommon => return reason_error("NO_SHARED_CIPHER"),
+            Tls12NotOffered | Tls12NotOfferedOrEnabled | SupportedVersionsExtensionRequired => {
+                return reason_error("UNSUPPORTED_PROTOCOL");
+            }
+            _ => {}
+        }
     }
     if matches!(error, rustls::Error::NoCertificatesPresented) {
         return (
@@ -4750,6 +4804,11 @@ fn is_answered_with_alert(reason: Option<&str>) -> bool {
         reason,
         Some("HTTP_REQUEST" | "HTTPS_PROXY_REQUEST" | "WRONG_VERSION_NUMBER")
     )
+}
+
+/// The record of a fatal alert that is not protected.
+fn fatal_alert(description: u8) -> [u8; 7] {
+    [21, 3, 3, 0, 2, 2, description]
 }
 
 /// `[SSL: REASON] text`, with the text that `SSL_str_reasons` has for most
@@ -5185,7 +5244,7 @@ impl TlsConnection {
                     let mut chunk = Vec::new();
                     if reason == Some("UNEXPECTED_MESSAGE") {
                         // rustls leaves this alert to its caller.
-                        chunk.extend_from_slice(&[21, 3, 3, 0, 2, 2, 10]);
+                        chunk.extend_from_slice(&fatal_alert(10));
                     } else if is_answered_with_alert(reason) {
                         alert.write_all(&mut chunk).map_err(rustls_error)?;
                     }
@@ -5408,6 +5467,7 @@ pub unsafe fn connection_accept_server(
         // immutable config in the disjoint case.
         config.alpn_protocols.clear();
     }
+    let refusal = HelloRefusal::new(unsafe { &*context }, &config, &accepted.client_hello());
     let config = Arc::new(config);
     match accepted.into_connection(config) {
         Ok(server) => {
@@ -5427,9 +5487,30 @@ pub unsafe fn connection_accept_server(
             Ok(())
         }
         Err((error, mut alert)) => {
-            let _ = alert.write_all(&mut connection.pending_tls);
             connection.failed = true;
-            Err(rustls_protocol_error(error))
+            let (error, alert) = match error {
+                // The certificate resolver had no key.
+                rustls::Error::General(_) => {
+                    let (reason, description) = refusal.certificate;
+                    (reason_error(reason), fatal_alert(description).to_vec())
+                }
+                error => {
+                    let mut records = Vec::new();
+                    alert
+                        .write_all(&mut records)
+                        .map_err(|error| (0, format!("[SSL] cannot write TLS records: {error}")))?;
+                    let error = match error {
+                        rustls::Error::PeerIncompatible(
+                            rustls::PeerIncompatible::NoKxGroupsInCommon,
+                        ) => reason_error(refusal.group),
+                        error => rustls_protocol_error(error),
+                    };
+                    (error, records)
+                }
+            };
+            connection.pending_tls.extend_from_slice(&alert);
+            connection.observe_records(true, &alert);
+            Err(error)
         }
     }
 }
@@ -5451,7 +5532,7 @@ pub unsafe fn connection_reject_server(
             "[SSL] no accepted ClientHello is waiting for rejection".to_string(),
         ));
     }
-    let alert = [21, 3, 3, 0, 2, 2, alert_description];
+    let alert = fatal_alert(alert_description);
     connection.failed = true;
     connection.pending_tls.extend_from_slice(&alert);
     connection.observe_records(true, &alert);
@@ -6515,6 +6596,62 @@ mod tests {
     }
 
     #[cfg(feature = "host_env")]
+    #[cfg(feature = "host_env")]
+    #[test]
+    fn a_server_tells_why_it_refuses_a_hello() {
+        const RSA: &str = "ECDHE-RSA-AES128-GCM-SHA256";
+        const ECDSA: &str = "ECDHE-ECDSA-AES128-GCM-SHA256";
+        type Setup = unsafe fn(*mut Context, *mut Context);
+        let cases: [(&str, u8, Setup); 7] = [
+            ("NO_SHARED_CIPHER", 40, |client, server| unsafe {
+                context_set_maximum_version(client, 0x303);
+                context_set_cipher_list(client, RSA).unwrap();
+                context_set_cipher_list(server, "ECDHE-RSA-AES256-GCM-SHA384").unwrap();
+            }),
+            ("NO_SHARED_CIPHER", 40, |client, _| unsafe {
+                context_set_maximum_version(client, 0x303);
+                context_set_cipher_list(client, ECDSA).unwrap();
+            }),
+            ("NO_SHARED_CIPHER", 40, |client, server| unsafe {
+                context_set_maximum_version(client, 0x303);
+                context_set_groups(client, "prime256v1").unwrap();
+                context_set_groups(server, "secp384r1").unwrap();
+            }),
+            (
+                "NO_SUITABLE_SIGNATURE_ALGORITHM",
+                40,
+                |client, server| unsafe {
+                    context_set_maximum_version(client, 0x303);
+                    context_set_server_sigalgs(server, "ecdsa_secp256r1_sha256").unwrap();
+                },
+            ),
+            ("NO_SUITABLE_SIGNATURE_ALGORITHM", 40, |_, server| unsafe {
+                context_set_server_sigalgs(server, "ecdsa_secp256r1_sha256").unwrap();
+            }),
+            ("NO_SUITABLE_KEY_SHARE", 40, |client, server| unsafe {
+                context_set_groups(client, "prime256v1").unwrap();
+                context_set_groups(server, "secp384r1").unwrap();
+            }),
+            ("UNSUPPORTED_PROTOCOL", 70, |client, server| unsafe {
+                context_set_maximum_version(client, 0x303);
+                context_set_minimum_version(server, 0x304);
+            }),
+        ];
+        for (index, (reason, alert, setup)) in cases.into_iter().enumerate() {
+            unsafe {
+                let (client_ctx, server_ctx, client, server) =
+                    tls13_pair(|client, server| setup(client, server));
+                let hello = connection_take_tls(client).unwrap();
+                connection_receive_tls(server, &hello).unwrap();
+                let error = connection_accept_server(server, server_ctx).unwrap_err();
+                assert_eq!(error, reason_error(reason), "{index}");
+                let answer = connection_take_tls(server).unwrap();
+                assert_eq!(answer, fatal_alert(alert), "{index}");
+                free_pair(client_ctx, server_ctx, client, server);
+            }
+        }
+    }
+
     #[test]
     fn ciphersuites_constrain_tls13_handshake() {
         unsafe {

@@ -1095,6 +1095,56 @@ for client_order, server_order, preference, expected in (
     assert exchange(*ends) == {}
     assert ends[0].cipher()[0] == ends[1].cipher()[0] == expected
 
+# A server that refuses a hello tells why, and answers it with an alert.
+TLS12, TLS13 = ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3
+ECDSA = "ecdsa_secp256r1_sha256"
+
+
+def refused(reason, alert, versions=(TLS12, TLS12), server_versions=(TLS12, TLS13),
+            certificate=True, ciphers=None, sigalgs=(None, None), groups=None):
+    client_context = client_side()
+    server_context = server_side() if certificate else ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    client_context.minimum_version, client_context.maximum_version = versions
+    server_context.minimum_version, server_context.maximum_version = server_versions
+    for index, context in enumerate((client_context, server_context)):
+        if ciphers:
+            context.set_ciphers(ciphers[index])
+        if sigalgs[index]:
+            context.set_server_sigalgs(sigalgs[index])
+        if groups:
+            context.set_groups(groups[index])
+    events = []
+    server_context._msg_callback = lambda *args: events.append(args)
+    client, server, to_client, from_client, to_server, from_server = bio_pair(
+        client_context, server_context)
+    assert outcome(client.do_handshake) == WANT_READ
+    to_server.write(from_client.read())
+    assert outcome(server.do_handshake) == (ssl.SSLError, reason)
+    answer = from_server.read()
+    assert answer == bytes((21, 3, 3, 0, 2, 2, alert)), (reason, answer)
+    assert events[-1][1] == "write" and events[-1][-1] == answer[-2:], (reason, events)
+    assert server.cipher() is None
+    to_client.write(answer)
+    names = {40: "SSLV3_ALERT_HANDSHAKE_FAILURE", 70: "TLSV1_ALERT_PROTOCOL_VERSION"}
+    assert outcome(client.do_handshake) == (ssl.SSLError, names[alert])
+    assert outcome(server.do_handshake) == FAILED
+
+
+refused("NO_SHARED_CIPHER", 40, ciphers=("AES128", "AES256"))
+refused("NO_SHARED_CIPHER", 40, ciphers=("ECDHE-ECDSA-AES128-GCM-SHA256", "DEFAULT"))
+refused("NO_SHARED_CIPHER", 40, sigalgs=(ECDSA, None))
+refused("NO_SHARED_CIPHER", 40, groups=("prime256v1", "secp384r1"))
+refused("NO_SHARED_CIPHER", 40, certificate=False)
+refused("NO_SHARED_CIPHER", 40, (TLS12, TLS13), certificate=False)
+refused("NO_SUITABLE_SIGNATURE_ALGORITHM", 40, sigalgs=(None, ECDSA))
+refused("NO_SUITABLE_SIGNATURE_ALGORITHM", 40, (TLS13, TLS13), sigalgs=(ECDSA, None))
+refused("NO_SUITABLE_SIGNATURE_ALGORITHM", 40, (TLS13, TLS13), sigalgs=(None, ECDSA))
+refused("NO_SUITABLE_KEY_SHARE", 40, (TLS12, TLS13), groups=("prime256v1", "secp384r1"))
+refused("UNSUPPORTED_PROTOCOL", 70, server_versions=(TLS13, TLS13))
+refused("UNSUPPORTED_PROTOCOL", 70, (TLS13, TLS13), (TLS12, TLS12))
+refused("UNSUPPORTED_PROTOCOL", 70, (TLS13, TLS13), certificate=False)
+refused("UNSUPPORTED_PROTOCOL", 70, (TLS12, TLS13), (TLS13, TLS13), certificate=False)
+
 for curve, expected in (
     (1, (TypeError, "expected str, bytes or os.PathLike object, not int")),
     (None, (TypeError, "expected str, bytes or os.PathLike object, not NoneType")),
