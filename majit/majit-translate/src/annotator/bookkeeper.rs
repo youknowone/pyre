@@ -2915,6 +2915,22 @@ fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
     )
 }
 
+/// `SomePtr(GcArray(ITEM))` for the array id of an integer or float
+/// list storage. `GcArray` is an lltype (`lltype.py` `GcArray`,
+/// `rlist.py` `get_itemarray_lowleveltype`), so it has no ClassDef.
+fn list_items_array_ptr_annotation(root: &str) -> Option<SomeValue> {
+    use majit_jitcode::codewriter::jtransform::{LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY};
+    let items_ty = match crate::front::typestr::peel_pointer_prefix(root)
+        .unwrap_or(root)
+        .trim()
+    {
+        LIST_INT_ITEMS_ARRAY => "[i64; 0]",
+        LIST_FLOAT_ITEMS_ARRAY => "[f64; 0]",
+        _ => return None,
+    };
+    flexible_gcarray_block_annotation(items_ty)
+}
+
 struct InternedPrebuilt {
     addr: i64,
     owner: String,
@@ -8996,6 +9012,12 @@ impl Bookkeeper {
             if parts.len() == 2 {
                 return self.project_struct_field_type(parts[1]);
             }
+        }
+        // The front end names a list storage by its array id
+        // (`registered_gc_ptr_class_root_with`). It is the same array as the
+        // declared wrapper below.
+        if let Some(s_ptr) = list_items_array_ptr_annotation(stripped) {
+            return s_ptr;
         }
         // `Bookkeeper.getdesc` keys on the class object: a GcArray
         // (`ItemsBlock` ↔ `object_array::ItemsBlock`) is resolved
@@ -18720,6 +18742,53 @@ pub(crate) mod tests {
                 "{identity} must not intern a ClassDef"
             );
         }
+    }
+
+    #[test]
+    fn list_items_array_id_projects_to_gcarray_ptr() {
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+        use majit_jitcode::codewriter::jtransform::{LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY};
+
+        let bk = bk();
+        for (spelling, want) in [
+            (LIST_INT_ITEMS_ARRAY, LowLevelType::Signed),
+            ("*mut GcArray<i64>", LowLevelType::Signed),
+            (LIST_FLOAT_ITEMS_ARRAY, LowLevelType::Float),
+            ("*mut GcArray<f64>", LowLevelType::Float),
+        ] {
+            let SomeValue::Ptr(ptr) = bk.project_struct_field_type(spelling) else {
+                panic!(
+                    "{spelling} must project to SomePtr(GcArray), got {:?}",
+                    bk.project_struct_field_type(spelling)
+                );
+            };
+            match &ptr.ll_ptrtype.TO {
+                PtrTarget::Array(arr) => {
+                    assert_eq!(&arr.OF, &want, "{spelling} ITEM")
+                }
+                other => panic!("{spelling} must be Ptr(GcArray), got {other:?}"),
+            }
+        }
+
+        let array_id = bk.project_struct_field_type(LIST_INT_ITEMS_ARRAY);
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "lltypesystem::rlist::TypedItemsBlock".to_string(),
+            vec![
+                ("capacity".to_string(), "usize".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
+            ],
+        );
+        note_declared_gc(
+            &mut reg,
+            &["lltypesystem::rlist::TypedItemsBlock", "TypedItemsBlock"],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let wrapper = bk.project_struct_field_type("lltypesystem::rlist::TypedItemsBlock");
+        union(&array_id, &wrapper)
+            .expect("GcArray<i64> ∪ TypedItemsBlock is one ARRAY (lltype.py GcArray)");
     }
 
     #[test]

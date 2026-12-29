@@ -12095,6 +12095,36 @@ mod tests {
             "TypedItemsBlock input must be Ptr(GcArray), got {:?}",
             ptr.ll_ptrtype.TO
         );
+
+        use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
+        let mut array_id_graph = LegacyGraph::new("typed_items_block_capacity");
+        let array_id_entry = array_id_graph.startblock;
+        let array_id_receiver = array_id_graph
+            .push_op_var(
+                array_id_entry,
+                OpKind::Input {
+                    name: "block".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some(LIST_INT_ITEMS_ARRAY.to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        array_id_graph.push_inputarg_var(array_id_entry, array_id_receiver);
+        let cells = derive_subject_inputcells(&array_id_graph, Some(&bk))
+            .expect("GcArray<i64> input must seed");
+        let SomeValue::Ptr(ptr) = &cells[0] else {
+            panic!(
+                "GcArray<i64> must seed SomePtr(GcArray), got {:?}",
+                cells[0]
+            );
+        };
+        assert!(
+            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+            "GcArray<i64> input must be Ptr(GcArray), got {:?}",
+            ptr.ll_ptrtype.TO
+        );
     }
 
     #[test]

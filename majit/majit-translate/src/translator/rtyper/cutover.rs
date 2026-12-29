@@ -30360,6 +30360,21 @@ mod tests {
             "TypedItemsBlock result must be Ptr(GcArray), got {:?}",
             ptr.ll_ptrtype.TO
         );
+
+        use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
+        let mut array_id_graph = LegacyGraph::new("int_ll_newlist");
+        array_id_graph.return_type = Some("ref".into());
+        array_id_graph.return_class_root = Some(LIST_INT_ITEMS_ARRAY.into());
+        let declared = declared_return_annotation(&registry, &array_id_graph)
+            .expect("a GcArray residual declares its annotation");
+        let SomeValue::Ptr(ptr) = declared else {
+            panic!("GcArray<i64> result is SomePtr(GcArray), got {declared:?}");
+        };
+        assert!(
+            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+            "GcArray<i64> result must be Ptr(GcArray), got {:?}",
+            ptr.ll_ptrtype.TO
+        );
     }
 
     /// `rordereddict.py` `_ll_dict_setitem_lookup_done` binds
