@@ -13582,12 +13582,9 @@ fn run_compiled_list_extend(
             ));
         }
         if !has_storage {
-            // compile.py PropagateExceptionDescr.handle_fail: raise the
-            // grabbed exception, or MemoryError when there is none.
             break Some(Box::new(
                 pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(
-                    portal_error_from_exc_ref(guard_exc)
-                        .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error("")),
+                    propagate_exception_error(guard_exc),
                 ),
             ));
         }
@@ -15408,12 +15405,9 @@ fn run_compiled_filter(
             ));
         }
         if !has_storage {
-            // compile.py PropagateExceptionDescr.handle_fail: raise the
-            // grabbed exception, or MemoryError when there is none.
             break Some(Box::new(
                 pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(
-                    portal_error_from_exc_ref(guard_exc)
-                        .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error("")),
+                    propagate_exception_error(guard_exc),
                 ),
             ));
         }
@@ -15636,12 +15630,9 @@ fn run_compiled_unpack_into(
             ));
         }
         if !has_storage {
-            // compile.py PropagateExceptionDescr.handle_fail: raise the
-            // grabbed exception, or MemoryError when there is none.
             break Some(Box::new(
                 pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(
-                    portal_error_from_exc_ref(guard_exc)
-                        .unwrap_or_else(|| pyre_interpreter::error::PyError::memory_error("")),
+                    propagate_exception_error(guard_exc),
                 ),
             ));
         }
