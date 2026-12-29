@@ -21,7 +21,6 @@ use rustls::pki_types::{
 };
 use rustls::sign::CertifiedKey;
 use sha1::{Digest, Sha1};
-#[cfg(not(feature = "host_env"))]
 use x509_parser::prelude::FromDer;
 
 use rustpython_host_env::ssl as host_ssl;
@@ -2041,20 +2040,29 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-/// Keep WebPKI's chain, time, purpose, and signature validation, and check the
-/// name of the server as `X509_verify_cert` does.
+/// `X509_verify_cert` for the certificate of either peer.
 ///
-/// WebPKI validates the complete chain before its final server-name check,
-/// which looks at the subjectAltName alone and has no host flags. It gets an
-/// unrelated valid DNS name here, and only the two typed name-mismatch
-/// outcomes are suppressed.
+/// WebPKI checks the purpose, the validity period, the revocation and the
+/// signatures. Decided here are whether the chain ends in a trusted
+/// certificate, the strict checks and the name of the server, and which error
+/// is reported when several apply.
 #[derive(Debug)]
-struct ServerNameVerifier {
-    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+struct ChainVerifier {
+    webpki: WebPkiVerifier,
+    chain_builder: Arc<VerifiedChainBuilder>,
     /// `SSLContext.check_hostname`.
     check_hostname: bool,
     host_flags: u32,
-    chain_builder: Arc<VerifiedChainBuilder>,
+    /// `SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+    client_auth_mandatory: bool,
+}
+
+#[derive(Debug)]
+enum WebPkiVerifier {
+    /// WebPKI has no verifier for an empty trust store.
+    NoTrustAnchors,
+    Server(Arc<dyn rustls::client::danger::ServerCertVerifier>),
+    Client(Arc<dyn rustls::server::danger::ClientCertVerifier>),
 }
 
 const X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT: u32 = 0x1;
@@ -2262,29 +2270,34 @@ fn check_ip(certificate: &x509_parser::certificate::X509Certificate<'_>, address
         })
 }
 
-/// Why a common name violates the name constraints of its issuers.
+/// A verification error that rustls has no name for.
 #[derive(Debug)]
-struct NameConstraintError {
+struct VerifyCodeError {
     verify_code: i32,
 }
 
-impl std::fmt::Display for NameConstraintError {
+impl std::fmt::Display for VerifyCodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(certificate_verify_message(self.verify_code))
     }
 }
 
-impl std::error::Error for NameConstraintError {}
+impl std::error::Error for VerifyCodeError {}
 
-fn name_constraint_error(verify_code: i32) -> rustls::Error {
+fn verify_code_error(verify_code: i32) -> rustls::Error {
     rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
-        Arc::new(NameConstraintError { verify_code }),
+        Arc::new(VerifyCodeError { verify_code }),
     )))
 }
 
+const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: i32 = 2;
+const X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: i32 = 18;
+const X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN: i32 = 19;
+const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: i32 = 20;
 const X509_V_ERR_PERMITTED_VIOLATION: i32 = 47;
 const X509_V_ERR_EXCLUDED_VIOLATION: i32 = 48;
 const X509_V_ERR_UNSUPPORTED_NAME_SYNTAX: i32 = 53;
+const X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER: i32 = 85;
 
 /// `cn2dnsid`: whether a common name looks like a host name, for which DNS name
 /// constraints hold. A name with a single label does not.
@@ -2338,7 +2351,7 @@ fn check_common_name_constraints(
             let name = asn1_string_to_utf8(attribute.attr_value()).ok_or_else(bad_encoding)?;
             let name = name.trim_end_matches('\0');
             if name.contains('\0') {
-                return Err(name_constraint_error(X509_V_ERR_UNSUPPORTED_NAME_SYNTAX));
+                return Err(verify_code_error(X509_V_ERR_UNSUPPORTED_NAME_SYNTAX));
             }
             if !is_dns_id(name.as_bytes()) {
                 continue;
@@ -2355,7 +2368,7 @@ fn check_common_name_constraints(
                 .peekable();
             if bases.peek().is_some() && !bases.any(|base| nc_dns(name.as_bytes(), base.as_bytes()))
             {
-                return Err(name_constraint_error(X509_V_ERR_PERMITTED_VIOLATION));
+                return Err(verify_code_error(X509_V_ERR_PERMITTED_VIOLATION));
             }
             if constraints
                 .value
@@ -2366,224 +2379,42 @@ fn check_common_name_constraints(
                     matches!(subtree.base, GeneralName::DNSName(base) if nc_dns(name.as_bytes(), base.as_bytes()))
                 })
             {
-                return Err(name_constraint_error(X509_V_ERR_EXCLUDED_VIOLATION));
+                return Err(verify_code_error(X509_V_ERR_EXCLUDED_VIOLATION));
             }
         }
     }
     Ok(())
 }
 
-#[derive(Debug)]
-struct PolicyServerVerifier {
-    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
-    require_authority_key_identifier: bool,
-    require_crl: bool,
-    has_crl: bool,
-}
-
-/// Preserve OpenSSL's explicit end-entity trust semantics on top of WebPKI.
-///
-/// RustPython's `PartialChainVerifier` performs the same fallback: a
-/// self-issued leaf explicitly loaded into the trust store is trusted without
-/// `VERIFY_X509_PARTIAL_CHAIN`; a non-self-issued leaf additionally requires
-/// that flag.  The exact DER match is the trust decision, but certificate
-/// time, purpose, and server-name policy still apply.
-#[derive(Debug)]
-struct ExplicitEndEntityVerifier {
-    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
-    trusted_der: Vec<Vec<u8>>,
-    verify_flags: i32,
-}
-
-impl rustls::client::danger::ServerCertVerifier for ExplicitEndEntityVerifier {
-    fn verify_server_cert(
+impl ChainVerifier {
+    fn verify(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
+        server_name: Option<&rustls::pki_types::ServerName<'_>>,
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let original_error = match self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            Ok(verified) => return Ok(verified),
-            Err(error) => error,
-        };
-
-        let exact_match = self
-            .trusted_der
-            .iter()
-            .any(|trusted| trusted.as_slice() == end_entity.as_ref());
-        if !exact_match {
-            return Err(original_error);
-        }
-
-        let (_, certificate) =
-            x509_parser::parse_x509_certificate(end_entity.as_ref()).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-            })?;
-        let self_issued = certificate.subject() == certificate.issuer();
-        if !self_issued && self.verify_flags & VerifyFlags::X509_PARTIAL_CHAIN.bits() == 0 {
-            return Err(original_error);
-        }
-
-        let now = i64::try_from(now.as_secs()).map_err(|_| {
-            rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            )
-        })?;
-        if now < certificate.validity().not_before.timestamp() {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::NotValidYet,
-            ));
-        }
-        if now > certificate.validity().not_after.timestamp() {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Expired,
-            ));
-        }
-        if certificate
-            .extended_key_usage()
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?
-            .is_some_and(|usage| !usage.value.any && !usage.value.server_auth)
-        {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::InvalidPurpose,
-            ));
-        }
-
-        let certificate = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        rustls::client::verify_server_name(&certificate, server_name)?;
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, signature)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, signature)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for PolicyServerVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if self.require_crl && !self.has_crl {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownRevocationStatus,
-            ));
-        }
-        if self.require_authority_key_identifier {
-            let (_, certificate) = x509_parser::parse_x509_certificate(end_entity.as_ref())
-                .map_err(|_| {
-                    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-                })?;
-            let has_aki = certificate
-                .extensions()
-                .iter()
-                .any(|extension| extension.oid.to_id_string() == "2.5.29.35");
-            if certificate.subject() != certificate.issuer() && !has_aki {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::ApplicationVerificationFailure,
-                ));
-            }
-            for intermediate in intermediates {
-                let (_, certificate) = x509_parser::parse_x509_certificate(intermediate.as_ref())
-                    .map_err(|_| {
-                    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-                })?;
-                let has_aki = certificate
-                    .extensions()
-                    .iter()
-                    .any(|extension| extension.oid.to_id_string() == "2.5.29.35");
-                if !has_aki {
-                    return Err(rustls::Error::InvalidCertificate(
-                        rustls::CertificateError::ApplicationVerificationFailure,
-                    ));
-                }
-            }
-        }
-        self.inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, signature)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, signature)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+    ) -> Result<(), rustls::Error> {
         use rustls::CertificateError;
         use rustls::pki_types::ServerName;
-        let unrelated_name =
-            ServerName::try_from("pyre.invalid").expect("the fixed chain verifier name is valid");
-        let verified = match self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            &unrelated_name,
-            ocsp_response,
-            now,
-        ) {
-            Err(rustls::Error::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
-            result => result,
+        let bad_encoding = || rustls::Error::InvalidCertificate(CertificateError::BadEncoding);
+        // `verify_chain`: the chain is built first. Its extensions, the name,
+        // the revocation, and then the signatures and the validity period are
+        // checked in this order.
+        let path = self.chain_builder.trusted_path(end_entity, intermediates)?;
+        if self.chain_builder.verify_flags & VerifyFlags::X509_STRICT.bits() != 0
+            && path.iter().any(|certificate| {
+                !is_self_signed(certificate) && authority_key_identifier(certificate).is_none()
+            })
+        {
+            return Err(verify_code_error(
+                X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER,
+            ));
+        }
+        let verified = match self.verify_webpki(end_entity, intermediates, ocsp_response, now) {
+            Err(error) => self.verify_trusted_end_entity(end_entity, now, error),
+            verified => verified,
         };
-        // `verify_chain`: `check_id` comes after the chain is built and its
-        // extensions are checked, and before revocation, the signatures and
-        // the validity period.
         if !matches!(
             &verified,
             Ok(_)
@@ -2601,9 +2432,11 @@ impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
         ) {
             return verified;
         }
-        let (_, certificate) = x509_parser::parse_x509_certificate(end_entity.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        if self.check_hostname {
+        let (_, certificate) =
+            x509_parser::parse_x509_certificate(end_entity.as_ref()).map_err(|_| bad_encoding())?;
+        if self.check_hostname
+            && let Some(server_name) = server_name
+        {
             let valid = match server_name {
                 ServerName::DnsName(name) => {
                     check_host(&certificate, name.as_ref(), self.host_flags)
@@ -2623,11 +2456,17 @@ impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
                 ));
             }
         }
-        let verified = verified?;
+        if self.chain_builder.crl_scope != CrlScope::Disabled && self.chain_builder.crls.is_empty()
+        {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownRevocationStatus,
+            ));
+        }
+        verified?;
         // `check_name_constraints` is the last check.
         let has_dns_san = certificate
             .subject_alternative_name()
-            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?
+            .map_err(|_| bad_encoding())?
             .is_some_and(|san| san.value.general_names.iter().any(is_dns_san));
         if self.host_flags & X509_CHECK_FLAG_NEVER_CHECK_SUBJECT == 0
             && (self.host_flags & X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT != 0 || !has_dns_san)
@@ -2640,7 +2479,127 @@ impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
             )?;
             check_common_name_constraints(&certificate, &chain)?;
         }
-        Ok(verified)
+        Ok(())
+    }
+
+    fn verify_webpki(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<(), rustls::Error> {
+        use rustls::CertificateError;
+        match &self.webpki {
+            WebPkiVerifier::NoTrustAnchors => Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            )),
+            WebPkiVerifier::Client(verifier) => verifier
+                .verify_client_cert(end_entity, intermediates, now)
+                .map(drop),
+            WebPkiVerifier::Server(verifier) => {
+                // The final check of WebPKI is for the name of the server. It
+                // looks at the subjectAltName alone and has no host flags, so
+                // it gets an unrelated name and its answer is not used.
+                let unrelated_name = rustls::pki_types::ServerName::try_from("pyre.invalid")
+                    .expect("the fixed chain verifier name is valid");
+                match verifier.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    &unrelated_name,
+                    ocsp_response,
+                    now,
+                ) {
+                    Err(rustls::Error::InvalidCertificate(
+                        CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. },
+                    )) => Ok(()),
+                    verified => verified.map(drop),
+                }
+            }
+        }
+    }
+
+    /// WebPKI rejects some end entity certificates that are in the trust store
+    /// themselves. A self-issued one is trusted, another one only with
+    /// `VERIFY_X509_PARTIAL_CHAIN`. The time and the purpose still apply.
+    fn verify_trusted_end_entity(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        now: rustls::pki_types::UnixTime,
+        original_error: rustls::Error,
+    ) -> Result<(), rustls::Error> {
+        use rustls::CertificateError;
+        if !self.chain_builder.is_trusted(end_entity)
+            || matches!(
+                original_error,
+                rustls::Error::InvalidCertificate(
+                    CertificateError::Revoked
+                        | CertificateError::UnknownRevocationStatus
+                        | CertificateError::ExpiredRevocationList
+                        | CertificateError::ExpiredRevocationListContext { .. }
+                )
+            )
+        {
+            return Err(original_error);
+        }
+        let error = |error| Err(rustls::Error::InvalidCertificate(error));
+        let Ok((_, certificate)) = x509_parser::parse_x509_certificate(end_entity.as_ref()) else {
+            return error(CertificateError::BadEncoding);
+        };
+        if certificate.subject() != certificate.issuer()
+            && self.chain_builder.verify_flags & VerifyFlags::X509_PARTIAL_CHAIN.bits() == 0
+        {
+            return Err(original_error);
+        }
+        let Ok(usage) = certificate.extended_key_usage() else {
+            return error(CertificateError::BadEncoding);
+        };
+        let wrong_purpose = usage.is_some_and(|usage| {
+            !usage.value.any
+                && !match self.chain_builder.purpose {
+                    CertificatePurpose::ServerAuth => usage.value.server_auth,
+                    CertificatePurpose::ClientAuth => usage.value.client_auth,
+                    CertificatePurpose::Unverified => true,
+                }
+        });
+        if wrong_purpose {
+            return error(CertificateError::InvalidPurpose);
+        }
+        // WebPKI has not looked at the CRLs for this certificate.
+        if self.chain_builder.crl_scope != CrlScope::Disabled {
+            return error(CertificateError::UnknownRevocationStatus);
+        }
+        let Ok(now) = i64::try_from(now.as_secs()) else {
+            return error(CertificateError::ApplicationVerificationFailure);
+        };
+        if now < certificate.validity().not_before.timestamp() {
+            return error(CertificateError::NotValidYet);
+        }
+        if now > certificate.validity().not_after.timestamp() {
+            return error(CertificateError::Expired);
+        }
+        Ok(())
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for ChainVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.verify(
+            end_entity,
+            intermediates,
+            Some(server_name),
+            ocsp_response,
+            now,
+        )?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -2649,7 +2608,12 @@ impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
         cert: &CertificateDer<'_>,
         signature: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, signature)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &self.chain_builder.supported,
+        )
     }
 
     fn verify_tls13_signature(
@@ -2658,11 +2622,64 @@ impl rustls::client::danger::ServerCertVerifier for ServerNameVerifier {
         cert: &CertificateDer<'_>,
         signature: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, signature)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.chain_builder.supported,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        self.chain_builder.supported.supported_schemes()
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for ChainVerifier {
+    fn client_auth_mandatory(&self) -> bool {
+        self.client_auth_mandatory
+    }
+
+    /// Only `SSL_CTX_set_client_CA_list` names authorities to the client, and
+    /// nothing here calls it.
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        self.verify(end_entity, intermediates, None, &[], now)?;
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::client::danger::ServerCertVerifier::verify_tls12_signature(
+            self, message, cert, signature,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::client::danger::ServerCertVerifier::verify_tls13_signature(
+            self, message, cert, signature,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::client::danger::ServerCertVerifier::supported_verify_schemes(self)
     }
 }
 
@@ -3292,9 +3309,169 @@ struct VerifiedChainBuilder {
     crl_scope: CrlScope,
     supported: rustls::crypto::WebPkiSupportedAlgorithms,
     verify_flags: i32,
+    /// `X509_STORE_CTX.error` for a chain without a trusted certificate.
+    /// rustls has one error for all of them, which it also derives the alert
+    /// from. The thread that verified the chain takes the code right after
+    /// that error; the connections of a resumed session share this value.
+    issuer_errors: Mutex<Vec<(std::thread::ThreadId, i32)>>,
+}
+
+/// The name without its `SEQUENCE` header, as a trust anchor keeps it.
+fn name_value<'a>(name: &x509_parser::x509::X509Name<'a>) -> &'a [u8] {
+    x509_parser::asn1_rs::Any::from_der(name.as_raw()).map_or(&[], |(_, any)| any.data)
+}
+
+fn authority_key_identifier<'a>(
+    certificate: &'a x509_parser::certificate::X509Certificate<'_>,
+) -> Option<&'a x509_parser::extensions::AuthorityKeyIdentifier<'a>> {
+    certificate
+        .extensions()
+        .iter()
+        .find_map(|extension| match extension.parsed_extension() {
+            x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(identifier) => {
+                Some(identifier)
+            }
+            _ => None,
+        })
+}
+
+/// `X509_check_issued`, without the key usage.
+fn is_issued_by(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+    issuer: &x509_parser::certificate::X509Certificate<'_>,
+) -> bool {
+    if certificate.issuer().as_raw() != issuer.subject().as_raw() {
+        return false;
+    }
+    let authority_key = authority_key_identifier(certificate)
+        .and_then(|identifier| identifier.key_identifier.as_ref());
+    let issuer_key =
+        issuer
+            .extensions()
+            .iter()
+            .find_map(|extension| match extension.parsed_extension() {
+                x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(key) => Some(key),
+                _ => None,
+            });
+    match (authority_key, issuer_key) {
+        (Some(authority_key), Some(issuer_key)) => authority_key.0 == issuer_key.0,
+        _ => true,
+    }
+}
+
+/// `EXFLAG_SS`.
+fn is_self_signed(certificate: &x509_parser::certificate::X509Certificate<'_>) -> bool {
+    is_issued_by(certificate, certificate)
 }
 
 impl VerifiedChainBuilder {
+    fn is_trusted(&self, certificate: &[u8]) -> bool {
+        self.root_der.iter().any(|root| root == certificate)
+    }
+
+    /// `build_chain`: the certificates from the end entity to a trusted one.
+    fn trusted_path<'a>(
+        &'a self,
+        end_entity: &'a CertificateDer<'_>,
+        intermediates: &'a [CertificateDer<'_>],
+    ) -> Result<Vec<x509_parser::certificate::X509Certificate<'a>>, rustls::Error> {
+        let (_, certificate) = x509_parser::parse_x509_certificate(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let mut path = vec![certificate];
+        let mut untried: Vec<_> = intermediates
+            .iter()
+            .filter_map(|der| x509_parser::parse_x509_certificate(der).ok())
+            .map(|(_, certificate)| Some(certificate))
+            .collect();
+        let mut tried_roots = vec![false; self.root_der.len()];
+        let mut code = None;
+        if self.extend_path(&mut path, 0, &mut untried, &mut tried_roots, &mut code) {
+            return Ok(path);
+        }
+        let code = code.unwrap_or(X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+        self.issuer_errors
+            .lock()
+            .push((std::thread::current().id(), code));
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
+    }
+
+    /// Add issuers to `path` until its last certificate ends it. `from_store`
+    /// of its certificates come from the trust store, and after the first of
+    /// these only the store is searched. `code` becomes the error of the first
+    /// path that leads nowhere.
+    fn extend_path<'a>(
+        &'a self,
+        path: &mut Vec<x509_parser::certificate::X509Certificate<'a>>,
+        from_store: usize,
+        untried: &mut [Option<x509_parser::certificate::X509Certificate<'a>>],
+        tried_roots: &mut [bool],
+        code: &mut Option<i32>,
+    ) -> bool {
+        let last = path[path.len() - 1].clone();
+        let self_signed = is_self_signed(&last);
+        if (self_signed || self.verify_flags & VerifyFlags::X509_PARTIAL_CHAIN.bits() != 0)
+            && (from_store != 0 || self.is_trusted(last.as_raw()))
+        {
+            return true;
+        }
+        if self_signed {
+            code.get_or_insert(if path.len() == 1 {
+                X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
+            } else {
+                X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN
+            });
+            return false;
+        }
+        let issuer_name = name_value(last.issuer());
+        for (index, root) in self.roots.roots.iter().enumerate() {
+            if tried_roots[index] || root.subject.as_ref() != issuer_name {
+                continue;
+            }
+            let Ok((_, issuer)) = x509_parser::parse_x509_certificate(&self.root_der[index]) else {
+                continue;
+            };
+            if !is_issued_by(&last, &issuer) {
+                continue;
+            }
+            tried_roots[index] = true;
+            path.push(issuer);
+            if self.extend_path(path, from_store + 1, untried, tried_roots, code) {
+                return true;
+            }
+            path.pop();
+        }
+        if from_store == 0 {
+            for index in 0..untried.len() {
+                let Some(issuer) = untried[index].take_if(|issuer| is_issued_by(&last, issuer))
+                else {
+                    continue;
+                };
+                path.push(issuer);
+                if self.extend_path(path, from_store, untried, tried_roots, code) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        code.get_or_insert(if from_store == 0 {
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        } else {
+            X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT
+        });
+        false
+    }
+
+    /// The code of the chain that this thread has just rejected.
+    fn take_issuer_error(&self) -> Option<i32> {
+        let thread = std::thread::current().id();
+        let mut errors = self.issuer_errors.lock();
+        let index = errors.iter().rposition(|(owner, _)| *owner == thread)?;
+        Some(errors.swap_remove(index).1)
+    }
+
     fn unverified(supported: rustls::crypto::WebPkiSupportedAlgorithms) -> Self {
         Self {
             purpose: CertificatePurpose::Unverified,
@@ -3305,6 +3482,7 @@ impl VerifiedChainBuilder {
             crl_scope: CrlScope::Disabled,
             supported,
             verify_flags: 0,
+            issuer_errors: Mutex::new(Vec::new()),
         }
     }
 
@@ -3360,14 +3538,9 @@ impl VerifiedChainBuilder {
             None,
         );
         let Ok(path) = path else {
-            // `ExplicitEndEntityVerifier` is the WebPKI-independent fallback
-            // corresponding to OpenSSL's explicitly trusted leaf / partial
-            // chain behavior. Its verified path contains that leaf only.
-            if self.purpose == CertificatePurpose::ServerAuth
-                && self
-                    .root_der
-                    .iter()
-                    .any(|trusted| trusted.as_slice() == end_entity.as_ref())
+            // `ChainVerifier::verify_trusted_end_entity` accepts this end
+            // entity. Its verified path contains nothing else.
+            if self.is_trusted(end_entity)
                 && x509_parser::parse_x509_certificate(end_entity.as_ref())
                     .ok()
                     .is_some_and(|(_, certificate)| {
@@ -3439,6 +3612,7 @@ fn verified_chain_builder(
         crl_scope: crl_scope(context.verify_flags),
         supported,
         verify_flags: context.verify_flags,
+        issuer_errors: Mutex::new(Vec::new()),
     })
 }
 
@@ -3462,6 +3636,7 @@ fn completed_certified_keys(
         crl_scope: CrlScope::Disabled,
         supported,
         verify_flags: context.verify_flags,
+        issuer_errors: Mutex::new(Vec::new()),
     };
     context
         .certified_keys
@@ -3520,49 +3695,36 @@ fn client_config(
                 verifier,
                 context.server_sigalgs.as_deref(),
             ))
-    } else if !roots.is_empty() {
-        let mut verifier_builder = rustls::client::WebPkiServerVerifier::builder(roots);
-        if !context.crls.is_empty() {
-            verifier_builder = verifier_builder.with_crls(context.crls.clone());
-            if crl_scope(context.verify_flags) == CrlScope::EndEntityOnly {
-                verifier_builder = verifier_builder.only_check_end_entity_revocation();
+    } else {
+        let webpki = if roots.is_empty() {
+            WebPkiVerifier::NoTrustAnchors
+        } else {
+            let mut verifier = rustls::client::WebPkiServerVerifier::builder(roots);
+            if !context.crls.is_empty() {
+                verifier = verifier.with_crls(context.crls.clone());
+                if crl_scope(context.verify_flags) == CrlScope::EndEntityOnly {
+                    verifier = verifier.only_check_end_entity_revocation();
+                }
             }
-        }
-        let verifier = verifier_builder.build().map_err(|error| {
-            (
-                0,
-                format!("[SSL] cannot build certificate verifier: {error}"),
-            )
-        })?;
-        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-            Arc::new(ExplicitEndEntityVerifier {
-                inner: verifier,
-                trusted_der: root_der,
-                verify_flags: context.verify_flags,
-            });
-        let mut verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-            Arc::new(PolicyServerVerifier {
-                inner: verifier,
-                require_authority_key_identifier: context.verify_flags
-                    & VerifyFlags::X509_STRICT.bits()
-                    != 0,
-                require_crl: crl_scope(context.verify_flags) != CrlScope::Disabled,
-                has_crl: !context.crls.is_empty(),
-            });
-        verifier = Arc::new(ServerNameVerifier {
-            inner: verifier,
-            check_hostname: context.check_hostname,
-            host_flags: context.host_flags,
-            chain_builder: chain_builder.clone(),
-        });
+            WebPkiVerifier::Server(verifier.build().map_err(|error| {
+                (
+                    0,
+                    format!("[SSL] cannot build certificate verifier: {error}"),
+                )
+            })?)
+        };
         builder
             .dangerous()
             .with_custom_certificate_verifier(restrict_server_verifier(
-                verifier,
+                Arc::new(ChainVerifier {
+                    webpki,
+                    chain_builder: chain_builder.clone(),
+                    check_hostname: context.check_hostname,
+                    host_flags: context.host_flags,
+                    client_auth_mandatory: false,
+                }),
                 context.server_sigalgs.as_deref(),
             ))
-    } else {
-        builder.with_root_certificates((*roots).clone())
     };
     let mut config = if !certified_keys.is_empty() {
         wants_client_cert.with_client_cert_resolver(Arc::new(MultiCertResolver {
@@ -3604,16 +3766,8 @@ fn server_config(
         (builder.with_no_client_auth(), None)
     } else {
         // A hashed directory is as much a trust source for client certificates
-        // as an eagerly loaded file, so it must reach the verifier.  Silently
-        // dropping client authentication when no root is configured would
-        // accept unauthenticated clients under CERT_REQUIRED.
-        if roots.is_empty() {
-            return Err((
-                0,
-                "[SSL] client authentication requires at least one trusted CA certificate"
-                    .to_string(),
-            ));
-        }
+        // as an eagerly loaded file. Without any trusted certificate the
+        // client is still asked for one.
         let chain_builder = verified_chain_builder(
             context,
             CertificatePurpose::ClientAuth,
@@ -3622,23 +3776,31 @@ fn server_config(
             deferred_roots,
             supported,
         );
-        let mut verifier = rustls::server::WebPkiClientVerifier::builder(roots);
-        if !context.crls.is_empty() {
-            verifier = verifier.with_crls(context.crls.clone());
-            if crl_scope(context.verify_flags) == CrlScope::EndEntityOnly {
-                verifier = verifier.only_check_end_entity_revocation();
-            }
-        }
-        let verifier = if context.verify_mode == CERT_OPTIONAL {
-            verifier.allow_unauthenticated()
+        let webpki = if roots.is_empty() {
+            WebPkiVerifier::NoTrustAnchors
         } else {
-            verifier
-        }
-        .build()
-        .map_err(|error| (0, format!("[SSL] cannot build client verifier: {error}")))?;
+            let mut verifier = rustls::server::WebPkiClientVerifier::builder(roots);
+            if !context.crls.is_empty() {
+                verifier = verifier.with_crls(context.crls.clone());
+                if crl_scope(context.verify_flags) == CrlScope::EndEntityOnly {
+                    verifier = verifier.only_check_end_entity_revocation();
+                }
+            }
+            WebPkiVerifier::Client(
+                verifier
+                    .build()
+                    .map_err(|error| (0, format!("[SSL] cannot build client verifier: {error}")))?,
+            )
+        };
         (
             builder.with_client_cert_verifier(restrict_client_verifier(
-                verifier,
+                Arc::new(ChainVerifier {
+                    webpki,
+                    chain_builder: chain_builder.clone(),
+                    check_hostname: false,
+                    host_flags: context.host_flags,
+                    client_auth_mandatory: context.verify_mode != CERT_OPTIONAL,
+                }),
                 context.client_sigalgs.as_deref(),
             )),
             Some(chain_builder),
@@ -4000,7 +4162,7 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, String) 
     use host_ssl::x509::{
         X509_V_ERR_CERT_HAS_EXPIRED, X509_V_ERR_CERT_NOT_YET_VALID, X509_V_ERR_CERT_REVOKED,
         X509_V_ERR_HOSTNAME_MISMATCH, X509_V_ERR_INVALID_PURPOSE, X509_V_ERR_UNABLE_TO_GET_CRL,
-        X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, X509_V_ERR_UNSPECIFIED,
+        X509_V_ERR_UNSPECIFIED,
     };
     use rustls::CertificateError;
     #[cfg(not(feature = "host_env"))]
@@ -4011,8 +4173,6 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, String) 
     const X509_V_ERR_CERT_NOT_YET_VALID: i32 = 9;
     #[cfg(not(feature = "host_env"))]
     const X509_V_ERR_CERT_HAS_EXPIRED: i32 = 10;
-    #[cfg(not(feature = "host_env"))]
-    const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: i32 = 20;
     #[cfg(not(feature = "host_env"))]
     const X509_V_ERR_CERT_REVOKED: i32 = 23;
     #[cfg(not(feature = "host_env"))]
@@ -4055,7 +4215,7 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, String) 
         CertificateError::InvalidOcspResponse => 50,
         CertificateError::Other(error) => error
             .0
-            .downcast_ref::<NameConstraintError>()
+            .downcast_ref::<VerifyCodeError>()
             .map_or(X509_V_ERR_UNSPECIFIED, |error| error.verify_code),
         _ => X509_V_ERR_UNSPECIFIED,
     };
@@ -4125,13 +4285,17 @@ pub fn certificate_error_verify_message(message: &str) -> &str {
         .unwrap_or(message)
 }
 
+fn certificate_verify_error(verify_code: i32, verify_message: String) -> (i32, String) {
+    (
+        TLS_ERROR_CERT_VERIFY_BASE + verify_code,
+        format!("{CERTIFICATE_VERIFY_FAILED}{verify_message}"),
+    )
+}
+
 fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
     if let rustls::Error::InvalidCertificate(certificate_error) = &error {
         let (verify_code, verify_message) = certificate_error_details(certificate_error);
-        return (
-            TLS_ERROR_CERT_VERIFY_BASE + verify_code,
-            format!("{CERTIFICATE_VERIFY_FAILED}{verify_message}"),
-        );
+        return certificate_verify_error(verify_code, verify_message);
     }
     if let rustls::Error::AlertReceived(alert) = &error {
         let description = u8::from(*alert);
@@ -4177,7 +4341,11 @@ fn certificate_verify_message(code: i32) -> &'static str {
         10 => "certificate has expired",
         9 => "certificate is not yet valid",
         23 => "certificate revoked",
+        2 => "unable to get issuer certificate",
+        18 => "self-signed certificate",
+        19 => "self-signed certificate in certificate chain",
         20 => "unable to get local issuer certificate",
+        85 => "Missing Authority Key Identifier",
         7 => "certificate signature failure",
         62 => "hostname mismatch",
         26 => "unsuitable certificate purpose",
@@ -4313,27 +4481,7 @@ impl TlsConnection {
         if self.inner.is_none() {
             return Ok(());
         }
-        loop {
-            self.write_pending_tls()?;
-            // `wants_read` is also false while an outgoing flight is still
-            // queued and application data cannot flow yet, which is the state
-            // a client is in between emitting its ChangeCipherSpec and its
-            // Finished.  A peer flight that arrives in a single read therefore
-            // leaves a tail in `pending_received_tls` that no later call comes
-            // back for: the transport goes straight to a blocking receive
-            // while the peer waits for the rest of our handshake, and both
-            // sides stop.  Emptying the queued flight above lifts the refusal,
-            // so re-offer the tail here and write out whatever it produces.
-            let remaining = self.pending_received_tls.len() - self.pending_received_tls_start;
-            if remaining == 0 {
-                break;
-            }
-            self.process_received_tls()?;
-            // Every extra pass must consume ciphertext, so the loop ends.
-            if self.pending_received_tls.len() - self.pending_received_tls_start >= remaining {
-                break;
-            }
-        }
+        self.write_pending_tls()?;
         self.capture_tls_unique();
         Ok(())
     }
@@ -4382,14 +4530,21 @@ impl TlsConnection {
                 self.compact_received_tls();
                 return Ok(());
             }
+            // `wants_read` covers two refusals: plaintext backpressure, and an
+            // outgoing flight still queued before application data may flow,
+            // which is the state a client is in between its ChangeCipherSpec
+            // and its Finished.  The corresponding `read_tls` failure carries
+            // only an unstable message string.  Moving the flight out lifts the
+            // second refusal, so records that arrived together are processed
+            // together, and an error in them is the error of this receive.
+            if self.inner.as_ref().is_some_and(|inner| !inner.wants_read()) {
+                self.write_pending_tls()?;
+            }
             let Some(inner) = self.inner.as_mut() else {
                 return Ok(());
             };
-            // `wants_read` covers two refusals: plaintext backpressure, and an
-            // outgoing flight still queued before application data may flow.
-            // The corresponding `read_tls` failure carries only an unstable
-            // message string.  Either way the untouched tail stays queued, and
-            // `fill_pending_tls` re-offers it once the refusal lifts.
+            // The untouched tail waits for `connection_read_plain` to drain the
+            // plaintext.
             if !inner.wants_read() {
                 return Ok(());
             }
@@ -4406,7 +4561,25 @@ impl TlsConnection {
                 Err(error) => {
                     self.failed = true;
                     self.peer_sent_fatal_alert |= matches!(error, rustls::Error::AlertReceived(_));
-                    return Err(rustls_protocol_error(error));
+                    // Nothing is read after an error.
+                    self.pending_received_tls.clear();
+                    self.pending_received_tls_start = 0;
+                    let issuer_error = match &error {
+                        rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::UnknownIssuer,
+                        ) => self
+                            .verified_chain_builder
+                            .as_ref()
+                            .and_then(|builder| builder.take_issuer_error()),
+                        _ => None,
+                    };
+                    return Err(match issuer_error {
+                        Some(code) => certificate_verify_error(
+                            code,
+                            certificate_verify_message(code).to_string(),
+                        ),
+                        None => rustls_protocol_error(error),
+                    });
                 }
             }
             self.note_server_resumption();
@@ -5136,9 +5309,19 @@ pub unsafe fn connection_alpn(connection: *const TlsConnection) -> Option<Vec<u8
 /// `connection` must point to a live connection.
 #[inline(never)]
 pub unsafe fn connection_version(connection: *const TlsConnection) -> Option<&'static str> {
-    match unsafe { (&*connection).inner.as_ref() }.and_then(|inner| inner.protocol_version()) {
-        Some(rustls::ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
-        Some(rustls::ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
+    // `SSL_is_init_finished` is false after an error too.
+    let connection = unsafe { &*connection };
+    let inner = connection.inner.as_ref()?;
+    if inner.is_handshaking() || connection.failed {
+        return None;
+    }
+    protocol_version_name(inner)
+}
+
+fn protocol_version_name(connection: &rustls::Connection) -> Option<&'static str> {
+    match connection.protocol_version()? {
+        rustls::ProtocolVersion::TLSv1_2 => Some("TLSv1.2"),
+        rustls::ProtocolVersion::TLSv1_3 => Some("TLSv1.3"),
         _ => None,
     }
 }
@@ -5240,23 +5423,31 @@ pub unsafe fn connection_session(connection: *const TlsConnection) -> *mut Nativ
     Box::into_raw(Box::new(session))
 }
 
-/// Negotiated OpenSSL-style cipher name and effective key size.
+/// Negotiated OpenSSL-style cipher name, its protocol version and its effective
+/// key size. The session of TLS 1.2 has no cipher before the handshake is done.
 ///
 /// # Safety
 /// `connection` must point to a live connection.
 #[inline(never)]
-pub unsafe fn connection_cipher(connection: *const TlsConnection) -> Option<(String, i32)> {
-    let suite = unsafe { (&*connection).inner.as_ref() }?.negotiated_cipher_suite()?;
+pub unsafe fn connection_cipher(
+    connection: *const TlsConnection,
+) -> Option<(String, &'static str, i32)> {
+    let inner = unsafe { (&*connection).inner.as_ref() }?;
+    let suite = inner.negotiated_cipher_suite()?;
+    if suite.tls13().is_none() && inner.is_handshaking() {
+        return None;
+    }
+    let version = protocol_version_name(inner)?;
     #[cfg(feature = "host_env")]
     {
         let desc = cipher::describe(&suite);
-        Some((desc.name.to_string(), i32::from(desc.bits)))
+        Some((desc.name.to_string(), version, i32::from(desc.bits)))
     }
     #[cfg(not(feature = "host_env"))]
     {
         let name = openssl_cipher_name(suite)?;
         let bits = if name.contains("AES128") { 128 } else { 256 };
-        Some((name.to_string(), bits))
+        Some((name.to_string(), version, bits))
     }
 }
 
@@ -5748,7 +5939,7 @@ mod tests {
                 context_set_ciphersuites(server, "TLS_AES_128_GCM_SHA256").unwrap();
             });
             handshake_pair(client, server, server_ctx).unwrap();
-            let (name, _) = connection_cipher(client).expect("negotiated cipher");
+            let (name, ..) = connection_cipher(client).expect("negotiated cipher");
             assert_eq!(name, "TLS_AES_128_GCM_SHA256");
             free_pair(client_ctx, server_ctx, client, server);
 

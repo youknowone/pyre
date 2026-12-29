@@ -1891,14 +1891,7 @@ mod ssl_socket_methods {
         };
         let read = match outcome {
             Ok(read) => read,
-            Err(error) => {
-                // rustls may have queued the fatal alert describing this
-                // protocol error. Send it before unwinding the Python call so
-                // the peer cannot remain blocked in its handshake.
-                let _ = flush_transport(socket, wait);
-                latch_eof_code(socket, error.0);
-                return tls_result(Err(error));
-            }
+            Err(error) => return Err(rejection(socket, wait, error)),
         };
         settle_received_tls(socket)?;
         Ok(read)
@@ -2362,14 +2355,7 @@ mod ssl_socket_methods {
                     PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {
                         continue;
                     }
-                    PumpExit::Rejected(error) => {
-                        // rustls may have queued the fatal alert describing
-                        // this protocol error. Send it before unwinding so
-                        // the peer cannot remain blocked in its handshake.
-                        let _ = flush_transport(socket, wait);
-                        latch_eof_code(socket, error.0);
-                        return tls_result(Err(error));
-                    }
+                    PumpExit::Rejected(error) => return Err(rejection(socket, wait, error)),
                     exit => return Err(pump_error(socket, transport(), exit)),
                 }
             }
@@ -2567,14 +2553,7 @@ mod ssl_socket_methods {
                         pyre_interpreter::module::signal::interp_signal::checksignals_now()?
                     }
                     PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {}
-                    PumpExit::Rejected(error) => {
-                        // rustls may have queued the fatal alert describing
-                        // this protocol error. Send it before unwinding so
-                        // the peer cannot remain blocked.
-                        let _ = flush_transport(socket, wait);
-                        latch_eof_code(socket, error.0);
-                        return tls_result(Err(error));
-                    }
+                    PumpExit::Rejected(error) => return Err(rejection(socket, wait, error)),
                     exit => return Err(pump_error(socket, transport(), exit)),
                 }
             }
@@ -2594,10 +2573,7 @@ mod ssl_socket_methods {
                             flush_transport(socket, wait)?;
                         }
                     }
-                    Err((code, message)) => {
-                        latch_eof_code(socket, code);
-                        return Err(tls_error(code, message));
-                    }
+                    Err(error) => return Err(rejection(socket, wait, error)),
                 }
             }
         }
@@ -2616,6 +2592,20 @@ mod ssl_socket_methods {
             ));
         }
         Ok(())
+    }
+
+    /// The exception for records the connection refused. rustls may have queued
+    /// the fatal alert that describes the error: it goes out first, so the peer
+    /// does not wait for an answer. A transport that cannot take it does not
+    /// replace the error.
+    fn rejection(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+        (code, message): (i32, String),
+    ) -> pyre_interpreter::PyError {
+        let _ = flush_transport(socket, wait);
+        latch_eof_code(socket, code);
+        tls_error(code, message)
     }
 
     fn latch_eof_code(socket: &W_SSLSocket, code: i32) {
@@ -2869,13 +2859,7 @@ mod ssl_socket_methods {
             .expect("SNI callback preserves an SSLContext on the socket");
         match unsafe { pyre_native::ssl::connection_accept_server(backend, selected.backend) } {
             Ok(()) => Ok(()),
-            Err(error) => {
-                // Accepted::into_connection returns the alert bytes alongside
-                // the error. Deliver those bytes before reporting failure.
-                let _ = flush_transport(socket, wait);
-                latch_eof_code(socket, error.0);
-                tls_result(Err(error))
-            }
+            Err(error) => Err(rejection(socket, wait, error)),
         }
     }
 
@@ -3112,13 +3096,11 @@ mod ssl_socket_methods {
             if !self.server_side || self.backend.get().is_null() {
                 return w_none();
             }
-            let Some((name, bits)) =
+            let Some((name, version, bits)) =
                 (unsafe { pyre_native::ssl::connection_cipher(self.backend.get()) })
             else {
                 return w_none();
             };
-            let version = unsafe { pyre_native::ssl::connection_version(self.backend.get()) }
-                .unwrap_or("unknown");
             let mut fields = pyre_object::gc_roots::RootedItems::new();
             fields.push(w_str_new_managed(&name));
             fields.push(w_str_new_managed(version));
@@ -3130,12 +3112,7 @@ mod ssl_socket_methods {
             if self.backend.get().is_null() {
                 return w_none();
             }
-            let Some(version) =
-                (unsafe { pyre_native::ssl::connection_version(self.backend.get()) })
-            else {
-                return w_none();
-            };
-            let Some((name, bits)) =
+            let Some((name, version, bits)) =
                 (unsafe { pyre_native::ssl::connection_cipher(self.backend.get()) })
             else {
                 return w_none();
@@ -3351,11 +3328,7 @@ mod ssl_socket_methods {
                             pyre_interpreter::module::signal::interp_signal::checksignals_now()?
                         }
                         PumpExit::Failed { write, code } if wait.resume(fd, write, code)? => {}
-                        PumpExit::Rejected(error) => {
-                            let _ = flush_transport(self, wait);
-                            latch_eof_code(self, error.0);
-                            return tls_result(Err(error));
-                        }
+                        PumpExit::Rejected(error) => return Err(rejection(self, wait, error)),
                         exit => return Err(pump_error(self, transport(), exit)),
                     }
                 }

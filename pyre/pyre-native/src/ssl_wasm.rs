@@ -655,6 +655,8 @@ pub unsafe fn connection_session_reused(_connection: *const TlsConnection) -> Op
 pub unsafe fn connection_session(_connection: *const TlsConnection) -> *mut NativeSession {
     std::ptr::null_mut()
 }
-pub unsafe fn connection_cipher(_connection: *const TlsConnection) -> Option<(String, i32)> {
+pub unsafe fn connection_cipher(
+    _connection: *const TlsConnection,
+) -> Option<(String, &'static str, i32)> {
     None
 }

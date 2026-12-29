@@ -10,6 +10,7 @@ import select
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -749,5 +750,107 @@ assert raised(server_side().set_ecdh_curve, "nope") == (
     ValueError, "unknown elliptic curve name 'nope'")
 assert raised(server_side().set_ecdh_curve, b"nope") == (
     ValueError, "unknown elliptic curve name b'nope'")
+
+
+# Certificates that are not trusted, on both sides.
+SELF_SIGNED = os.path.join(os.path.dirname(CERT), "keycert.pem")
+CHAIN = CERT, ROOT
+
+
+def certificates(context, names):
+    if isinstance(names, str):
+        return context.load_cert_chain(names)
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "chain.pem")
+    try:
+        with open(path, "w") as file:
+            for name in names:
+                with open(name) as source:
+                    file.write(source.read() + "\n")
+        context.load_cert_chain(path)
+    finally:
+        os.remove(path)
+        os.rmdir(directory)
+
+
+def verified(names, trusted, client_certificate, version, flags=0, mode=ssl.CERT_REQUIRED):
+    client_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_context.check_hostname = False
+    client_context.maximum_version = version
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if client_certificate:
+        client_context.verify_mode = ssl.CERT_NONE
+        server_context.load_cert_chain(CERT)
+        if names:
+            certificates(client_context, names)
+        context = server_context
+    else:
+        certificates(server_context, names)
+        context = client_context
+    context.verify_mode = mode
+    context.verify_flags = flags
+    if trusted:
+        context.load_verify_locations(trusted)
+    client, server, *bios = bio_pair(client_context, server_context)
+    own, peer = (server, client) if client_certificate else (client, server)
+    result = alert = None
+    for _ in range(4):
+        for connection in (client, server):
+            try:
+                connection.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLError as error:
+                if connection is own:
+                    result = result or (
+                        getattr(error, "verify_code", None),
+                        getattr(error, "verify_message", error.reason),
+                    )
+                else:
+                    alert = alert or error.reason
+            bios[2].write(bios[1].read())
+            bios[0].write(bios[3].read())
+    if result and alert is None:
+        # The client of TLS 1.3 was done before the server looked.
+        try:
+            peer.read(1)
+        except ssl.SSLError as error:
+            alert = error.reason
+    if result:
+        assert own.version() is None and peer.version() is None
+        tls13 = version == ssl.TLSVersion.TLSv1_3
+        assert (own.cipher() is not None) == tls13, own.cipher()
+    else:
+        assert own.version() == peer.version() == own.cipher()[1]
+    return result, alert
+
+
+UNKNOWN = "TLSV1_ALERT_UNKNOWN_CA"
+for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+    for client_certificate in (False, True):
+        for names, trusted, expected in (
+            (SELF_SIGNED, None, (18, "self-signed certificate")),
+            (SELF_SIGNED, ROOT, (18, "self-signed certificate")),
+            (CERT, None, (20, "unable to get local issuer certificate")),
+            (CERT, SELF_SIGNED, (20, "unable to get local issuer certificate")),
+            # The alert goes out when the rejected flight is a long one too.
+            (CHAIN, None, (19, "self-signed certificate in certificate chain")),
+            (CHAIN, SELF_SIGNED, (19, "self-signed certificate in certificate chain")),
+        ):
+            assert verified(names, trusted, client_certificate, version) == (
+                expected, UNKNOWN), (names, trusted, client_certificate, version)
+        for names, trusted in ((SELF_SIGNED, SELF_SIGNED), (CERT, ROOT), (CHAIN, ROOT)):
+            args = names, trusted, client_certificate, version
+            assert verified(*args) == (None, None), args
+            # A revocation check without a CRL fails for clients as well.
+            assert verified(*args, flags=ssl.VERIFY_CRL_CHECK_LEAF) == (
+                (3, "unable to get certificate CRL"), UNKNOWN), args
+    # A server without a trusted certificate still asks for one.
+    for trusted in (None, ROOT):
+        assert verified(None, trusted, True, version)[0] == (
+            None, "PEER_DID_NOT_RETURN_A_CERTIFICATE")
+        assert verified(None, trusted, True, version, mode=ssl.CERT_OPTIONAL) == (None, None)
+    assert verified(CERT, None, True, version, mode=ssl.CERT_OPTIONAL) == (
+        (20, "unable to get local issuer certificate"), UNKNOWN)
 
 print("OK")
