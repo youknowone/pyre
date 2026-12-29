@@ -2515,7 +2515,9 @@ pub(in crate::front::mir) fn first_input_is_adt_free(
 /// that is not a string, or non-opaque struct is declined. A string
 /// result (`ValueType::Str`: rstr `STR`, `Wtf8Buf`, `&'static str`) is
 /// kept so intern shells `SomeString` (`annotator/model.py`
-/// `SomeString.__init__`). A string that can be None is declined.
+/// `SomeString.__init__`). A string that can be None keeps the Option
+/// or raw-pointer spelling so intern noneifies (`annotator/model.py`
+/// `SomeString.noneify`); a reference to that slot is declined.
 pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     output: &TyRef,
     llbc: &Llbc,
@@ -2560,12 +2562,43 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
             }
             Some(vt)
         }
-        // `SomeString.can_be_None` is false in the shell of this result, so
-        // a string that can be None is declined.
-        ValueType::Str => (!crate::front::result_exc::tyref_is_option(output, llbc)
-            && !tyref_is_nullable_str_enum(output, llbc)
-            && !tyref_is_raw_pointer(output, llbc))
-        .then_some(ValueType::Str),
+        // A by-value Option / raw pointer of a string is the nullable
+        // payload (`annotator/model.py` `SomeString.noneify`); keep that
+        // spelling so intern noneifies. A reference to an Option, a raw
+        // pointer, or a nullable string enum is the address of that slot,
+        // not a string. A plain `&str` / `&'static str` / `&Utf8Str` stays
+        // `ValueType::Str`.
+        ValueType::Str => {
+            if output_type_is_ref(output, llbc)
+                && let Some(node) = tyref_node(output, llbc)
+                && let Some(pointee) = one_level_pointer_pointee(node, llbc)
+            {
+                let pointee_ty = TyRef::Other(pointee.into_owned().into());
+                if crate::front::result_exc::tyref_is_option(&pointee_ty, llbc)
+                    || tyref_is_raw_pointer(&pointee_ty, llbc)
+                    || tyref_is_nullable_str_enum(&pointee_ty, llbc)
+                {
+                    return None;
+                }
+            }
+            if tyref_is_nullable_str_enum(output, llbc) {
+                return None;
+            }
+            if crate::front::result_exc::tyref_is_option(output, llbc) {
+                return tyref_niche_option_gc_payload_spelling(
+                    output,
+                    llbc,
+                    &inputs.gc_struct_ids,
+                    &inputs.raw_alloc_flavor_structs,
+                )
+                .map(|root| ValueType::Ref(Some(root)));
+            }
+            if tyref_is_raw_pointer(output, llbc) {
+                return tyref_raw_ptr_to_str_family_spelling(output, llbc)
+                    .map(|root| ValueType::Ref(Some(root)));
+            }
+            Some(ValueType::Str)
+        }
         // `()` is `lltype.Void`. FOREIGN_STDLIB already residualizes
         // `Vec::set_len` this way; an Opaque-owner `Vec::resize` is the
         // same `extfunc.py` `register_external(..., None)` shell.

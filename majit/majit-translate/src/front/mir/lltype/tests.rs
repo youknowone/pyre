@@ -18136,10 +18136,11 @@ fn foreign_opaque_static_str_result_is_harvested() {
     assert_eq!(harvested[0].2, crate::model::ValueType::Str);
 }
 
-/// `Option<&'static str>` projects `ValueType::Str` but can be None, so
-/// harvest declines it (`SomeString.can_be_None` is false).
+/// `Option<&'static str>` projects `ValueType::Str`; harvest keeps the
+/// Option spelling so intern noneifies (`annotator/model.py`
+/// `SomeString.noneify`).
 #[test]
-fn foreign_function_returning_an_optional_str_is_not_harvested() {
+fn foreign_function_returning_an_optional_str_keeps_the_option() {
     let llbc = foreign_opaque_free_fn(
         &["othercrate", "ssl", "cipher_name_opt"],
         serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
@@ -18154,16 +18155,23 @@ fn foreign_function_returning_an_optional_str_is_not_harvested() {
         tyref_to_value_type(&fd.signature.output, &llbc)
     );
     let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let crate::model::ValueType::Ref(Some(root)) = &harvested[0].2 else {
+        panic!(
+            "optional str result is Ref(Some(_)), got {:?}",
+            harvested[0].2
+        );
+    };
     assert!(
-        harvested.is_empty(),
-        "optional str result is declined: {harvested:?}"
+        is_niche_option_gc_payload_spelling(root, None),
+        "optional str result is a niche Option payload: {root}"
     );
 }
 
-/// `*mut Utf8Str` projects `ValueType::Str` but can be null, so harvest
-/// declines it (`SomeString.can_be_None` is false).
+/// `*mut Utf8Str` projects `ValueType::Str`; harvest keeps the pointer
+/// spelling so intern noneifies (`annotator/model.py` `SomeString.noneify`).
 #[test]
-fn foreign_function_returning_a_raw_str_pointer_is_not_harvested() {
+fn foreign_function_returning_a_raw_str_pointer_keeps_the_pointer() {
     let utf8 = type_decl_struct(0, &["pyre_object", "unicodeobject", "Utf8Str"], vec![]);
     let llbc = foreign_opaque_free_fn(
         &["othercrate", "ssl", "cipher_name_ptr"],
@@ -18179,9 +18187,34 @@ fn foreign_function_returning_a_raw_str_pointer_is_not_harvested() {
         tyref_to_value_type(&fd.signature.output, &llbc)
     );
     let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let crate::model::ValueType::Ref(Some(root)) = &harvested[0].2 else {
+        panic!(
+            "raw str pointer result is Ref(Some(_)), got {:?}",
+            harvested[0].2
+        );
+    };
+    assert!(
+        is_raw_ptr_to_str_family_spelling(root),
+        "raw str pointer result is a str-family pointer: {root}"
+    );
+}
+
+/// `&Option<&'static str>` is the address of a slot, not a string.
+#[test]
+fn foreign_function_returning_a_borrowed_optional_str_is_not_harvested() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_opt_ref"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        serde_json::json!({
+            "Ref": ["Static", option_adt_node(0, shared_str_ref()), "Shared"]
+        }),
+        vec![option_enum(0)],
+    );
+    let harvested = harvest_foreign(&llbc);
     assert!(
         harvested.is_empty(),
-        "raw str pointer result is declined: {harvested:?}"
+        "borrowed optional str result is declined: {harvested:?}"
     );
 }
 

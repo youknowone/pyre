@@ -8377,6 +8377,16 @@ fn foreign_opaque_method_return_shell(
         return Some(crate::annotator::model::s_str());
     }
     if let crate::model::ValueType::Ref(Some(root)) = result_ty {
+        // A raw pointer onto a str-family pointee is the nullable STR
+        // (`annotator/model.py` `SomeString.noneify`). Intern of the
+        // pointee leaf would drop nullability.
+        if crate::front::mir::is_raw_ptr_to_str_family_spelling(root) {
+            return Some(
+                crate::annotator::bookkeeper::Bookkeeper::nullable_raw_ptr_annotation(
+                    crate::annotator::model::s_str(),
+                ),
+            );
+        }
         if crate::front::mir::is_str_family_class_root(root) {
             return Some(crate::annotator::model::s_str());
         }
@@ -29627,6 +29637,25 @@ mod tests {
             !s.inner.no_nul,
             "Str residual is SomeString(no_nul=False) (SomeString.__init__ default)"
         );
+    }
+
+    #[test]
+    fn foreign_result_shell_of_a_nullable_string_can_be_none() {
+        use crate::annotator::model::SomeValue;
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        for root in ["Option<&str>", "*mut Utf8Str"] {
+            let result_ty = crate::model::ValueType::Ref(Some(root.into()));
+            let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+                .expect("nullable string residual has a shell");
+            let SomeValue::String(_) = &shell else {
+                panic!("{root} residual is SomeString, got {shell:?}");
+            };
+            assert!(shell.can_be_none(), "{root} residual can be None");
+        }
+        let shell = foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str)
+            .expect("a Str residual has a shell");
+        assert!(!shell.can_be_none(), "Str residual cannot be None");
     }
 
     #[test]
