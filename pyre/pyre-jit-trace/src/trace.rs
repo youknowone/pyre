@@ -2848,8 +2848,10 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
     for middle in middles {
         // Helper `MIFrame`s and paused tails stay in the walk:
         // `pyjitpl.py finishframe_exception` inspects every frame for
-        // `catch_exception`. Among the tails only `OperatorTail::FuncRun`
-        // has one (`argument.py parse_into_scope` `except ArgErr`).
+        // `catch_exception`. Among the tails `OperatorTail::FuncRun`
+        // (`argument.py parse_into_scope` `except ArgErr`) and
+        // `OperatorTail::Getattr` (`objspace.py getattr` after the accessor)
+        // have one.
         if middle_is_codeless_level(middle) {
             let Some(middle_pjc) = crate::state::pyjitcode_for_jitcode_index(middle.jitcode_index)
             else {

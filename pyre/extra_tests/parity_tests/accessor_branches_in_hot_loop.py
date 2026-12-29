@@ -171,10 +171,33 @@ subject = Subject()
 assert write_prop(subject) == (N - 1) // 4 and subject.writes == N - 1
 
 
+class FallbackData:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        if obj.n % 3 == 0:
+            raise AttributeError("data")
+        return obj.n
+
+    def __set__(self, obj, value):
+        raise AttributeError("set")
+
+
+class FallbackNonData:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        if obj.n % 5 == 0:
+            raise AttributeError("nondata")
+        return obj.n
+
+
 class Fallback:
     """An AttributeError from the getter reaches `__getattr__`."""
 
     n = 0
+    data = FallbackData()
+    nondata = FallbackNonData()
 
     @property
     def sometimes(self):
@@ -190,7 +213,26 @@ class Fallback:
     def through_super(self):
         return super().through_super
 
+    @property
+    def looping(self):
+        total = 0
+        for k in range(self.n % 3):
+            total += k
+        if self.n % 7 == 0:
+            raise AttributeError("looping")
+        return self.n
+
+    @property
+    def value_err(self):
+        if self.n % 4 == 0:
+            raise ValueError("value")
+        return self.n
+
     def __getattr__(self, name):
+        if name == "hook_raise":
+            if self.n % 3 == 0:
+                raise AttributeError("hook")
+            return "ok"
         return name
 
 
@@ -200,6 +242,21 @@ def fallback_loop(subject, n):
         assert subject.sometimes == ("sometimes" if i % 3 == 0 else i)
         assert subject.always == "always"
         assert subject.through_super == "through_super"
+        assert subject.data == ("data" if i % 3 == 0 else i)
+        assert subject.nondata == ("nondata" if i % 5 == 0 else i)
+        assert subject.looping == ("looping" if i % 7 == 0 else i)
+        try:
+            got = subject.value_err
+        except ValueError as exc:
+            assert str(exc) == "value" and i % 4 == 0
+        else:
+            assert got == i and i % 4
+        try:
+            got = subject.hook_raise
+        except AttributeError as exc:
+            assert str(exc) == "hook" and i % 3 == 0
+        else:
+            assert got == "ok" and i % 3
 
 
 fallback_loop(Fallback(), N)
