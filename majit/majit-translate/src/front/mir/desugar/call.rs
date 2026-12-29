@@ -7062,6 +7062,16 @@ impl<'a> Lowering<'a> {
                     }
                     let recv = if first_arg_is_string_byte_view || self.var_is_str_repr(&args[0]) {
                         self.emit_ll_str_to_u8_list(bb_id, args[0].clone())
+                    } else if first_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| !slice_ty_item_is_object_pointer(ty, self.llbc))
+                        && let Some(header) = arg_locals
+                            .first()
+                            .copied()
+                            .flatten()
+                            .and_then(|local| self.vec_header_of_whole_slice_view(bb_id, local))
+                    {
+                        header
                     } else {
                         args[0].clone()
                     };
