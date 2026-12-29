@@ -746,7 +746,7 @@ fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
         scan.targets,
         Vec::<i64>::new(),
         "named shadow_stack_get / next / drain residuals must resolve; \
-         a leftover target:closure.call hash aborts the jd3 walk",
+         a leftover target:closure.call hash aborts the jd4 walk",
     );
 }
 

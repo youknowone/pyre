@@ -178,6 +178,39 @@ fn is_root_scope_close(op: &OpKind) -> bool {
                     && segments.iter().any(|s| s == "RootScope")))
 }
 
+fn leftover_root_ops(graph: &FunctionGraph) -> Vec<&str> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter_map(|op| {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            let leaf = segments.last()?.as_str();
+            if is_root_scope_close(&op.kind)
+                || matches!(
+                    leaf,
+                    "push_roots"
+                        | "pin_roots"
+                        | "pin_root"
+                        | "shadow_stack_get"
+                        | "shadow_stack_set"
+                        | "shadow_stack_len"
+                )
+            {
+                Some(leaf)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// `PinnedResult::reload` reads `roots` / `base` off a raw stack struct and
 /// matches `&mut PyResult`. `fielddescrof` now panics on a fabricated slot
 /// (`descr.py get_field_descr`), so this graph must assemble with real
@@ -1318,36 +1351,7 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         closure_calls.is_empty(),
         "unpackiterable_portal must not residualize `||` closures: {closure_calls:?}"
     );
-    let leftover: Vec<&str> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter_map(|op| {
-            let OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } = &op.kind
-            else {
-                return None;
-            };
-            let leaf = segments.last()?.as_str();
-            if is_root_scope_close(&op.kind)
-                || matches!(
-                    leaf,
-                    "push_roots"
-                        | "pin_roots"
-                        | "pin_root"
-                        | "shadow_stack_get"
-                        | "shadow_stack_set"
-                        | "shadow_stack_len"
-                )
-            {
-                Some(leaf)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let leftover = leftover_root_ops(&graph);
     assert!(
         leftover.is_empty(),
         "unpackiterable_portal's root brackets must be erased, so its reds are the objects: {leftover:?}"
@@ -1463,6 +1467,11 @@ fn list_extend_drain_match_fuses_to_kind_test() {
     assert!(
         closure_calls.is_empty(),
         "list_extend_portal must not residualize `||` closures: {closure_calls:?}"
+    );
+    let leftover = leftover_root_ops(&graph);
+    assert!(
+        leftover.is_empty(),
+        "list_extend_portal's root brackets must be erased, so its reds are the objects: {leftover:?}"
     );
 }
 

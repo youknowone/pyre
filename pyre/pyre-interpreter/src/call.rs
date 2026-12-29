@@ -954,19 +954,35 @@ pub fn genentry_body_result_for(w_gen: PyObjectRef) -> Option<Result<PyObjectRef
     }
 }
 
-/// jd3 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
+/// What `_do_extend_jitdriver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum ListExtendJitExit {
+    /// `jitexc.py DoneWithThisFrameInt`: the portal returns `i`.
+    DoneWithThisFrameInt(i64),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds. `strategy_type`
+    /// is not carried: the merge point reads it from `w_list` again.
+    ContinueRunningNormally {
+        greenkey: PyObjectRef,
+        w_iterator: PyObjectRef,
+        w_list: PyObjectRef,
+        i: i64,
+    },
+}
+
+/// jd4 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
 /// `strategy_type` is the `ListStrategy` discriminant (upstream
 /// `type(w_list.strategy)`); `greenkey` is `iterator_greenkey`; `w_iterator`
-/// and `w_list` are the pinned reds; `i` is the loop-carried append count;
-/// `root_base` is the pinned iterator-slot Int red.
+/// / `w_list` / `i` are the `reds='auto'` values live at the marker.
 type ListExtendMergeFn = fn(
     strategy_type: i64,
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
     i: i64,
-    root_base: i64,
-) -> Option<Result<i64, crate::PyError>>;
+) -> Option<Box<ListExtendJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static LIST_EXTEND_MERGE_HOOK: ListExtendMergeFn);
 
@@ -974,8 +990,12 @@ pub fn register_list_extend_merge_hook(f: ListExtendMergeFn) {
     LIST_EXTEND_MERGE_HOOK.set_first(f);
 }
 
-/// Called from `ListExtendJitDriver::jit_merge_point`. No-op until the JIT
-/// installs the hook.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameInt` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `ListExtendJitDriver::jit_merge_point`.
 #[inline]
 pub fn list_extend_merge_point(
     strategy_type: i64,
@@ -983,16 +1003,18 @@ pub fn list_extend_merge_point(
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
     i: i64,
-    root_base: i64,
-) -> Option<Result<i64, crate::PyError>> {
+) -> Option<Box<ListExtendJitExit>> {
     LIST_EXTEND_MERGE_HOOK
         .get()
-        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i, root_base))
+        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `_do_extend_jitdriver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type ListExtendPortalRunnerFn =
-    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<i64, crate::PyError>;
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<i64, crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static LIST_EXTEND_PORTAL_RUNNER_HOOK: ListExtendPortalRunnerFn);
 
@@ -1008,10 +1030,11 @@ pub fn list_extend_portal_runner(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
+    i: i64,
 ) -> Result<i64, crate::PyError> {
     match LIST_EXTEND_PORTAL_RUNNER_HOOK.get() {
-        Some(f) => f(greenkey, w_iterator, w_list),
-        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list),
+        Some(f) => f(greenkey, w_iterator, w_list, i),
+        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list, i),
     }
 }
 

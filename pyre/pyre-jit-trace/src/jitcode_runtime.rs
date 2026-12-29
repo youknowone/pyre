@@ -8910,7 +8910,9 @@ mod tests {
     /// marker operand, and `None` when at least one detected red is not.
     #[test]
     fn compiled_driver_red_layout_matches_portal_banks_and_runtime_seeders() {
-        use crate::extend_state::LIST_EXTEND_PORTAL_KEY;
+        use crate::extend_state::{
+            LIST_EXTEND_MARKER_REDS, LIST_EXTEND_PORTAL_KEY, list_extend_live_values,
+        };
         use crate::filter_state::FILTER_PORTAL_KEY;
         use crate::genentry_state::GENENTRY_PORTAL_KEY;
         use crate::sortkey_state::{
@@ -9023,6 +9025,11 @@ mod tests {
                     UNPACKITERABLE_MARKER_REDS.as_slice(),
                     vec![word(obj), word(list_w)],
                     unpackiterable_live_values(obj, list_w).to_vec(),
+                ),
+                k if k == LIST_EXTEND_PORTAL_KEY => (
+                    LIST_EXTEND_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w), Value::Int(3)],
+                    list_extend_live_values(obj, list_w, 3).to_vec(),
                 ),
                 _ => {
                     let identity: Vec<u32> = (0..driver.red_args_types.len() as u32).collect();
