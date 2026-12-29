@@ -3507,8 +3507,9 @@ impl<'a> Lowering<'a> {
     /// `Vec` of structs, tagged Options, or tuples would compare by
     /// address. Rust `PartialEq` compares those by value. Only items
     /// whose `PartialEq` is the word compare may lower to the list
-    /// `BinOp`: a string, a scalar, a fieldless enum, or a raw pointer
-    /// (`*const` / `*mut`, including the object-pointer alias).
+    /// `BinOp`: a string, a scalar, a fieldless enum whose `PartialEq`
+    /// is the derived one (`fieldless_enum_word_eq_ok`), or a raw
+    /// pointer (`*const` / `*mut`, including the object-pointer alias).
     ///
     /// A `Ref` item that is not a string is declined: Rust compares the
     /// pointees, the list compares words. `scalar_cmp_bank` peels a
@@ -3523,8 +3524,10 @@ impl<'a> Lowering<'a> {
         if self.list_eq_ne_item_is_string(&item) {
             return true;
         }
-        // A fieldless enum's word is Int / Unsigned (`scalar_cmp_bank`),
-        // but a handwritten `PartialEq` is not that word compare.
+        // A fieldless enum's word is Int / Unsigned (`scalar_cmp_bank`).
+        // A handwritten `PartialEq`, or an enum with no derived evidence
+        // in the LLBC, is not that word compare (`rlist.py` `rtype_eq`
+        // calls the item repr's own `get_eqfunc`).
         if self.tyref_is_fieldless_enum(&item) {
             return self.fieldless_enum_word_eq_ok(&item);
         }
@@ -3532,6 +3535,19 @@ impl<'a> Lowering<'a> {
             return true;
         }
         tyref_is_raw_pointer(&item, self.llbc) || output_type_is_objectptr(&item, self.llbc)
+    }
+
+    /// `rlist.py` `rtype_eq` compares lists of one item repr. The word
+    /// compare of a fieldless enum stands for its own derived
+    /// `PartialEq`; a `PartialEq` between two types is handwritten.
+    fn list_eq_ne_items_share_repr(&self, first: &TyRef, second: &TyRef) -> bool {
+        if !self.tyref_is_fieldless_enum(first) && !self.tyref_is_fieldless_enum(second) {
+            return true;
+        }
+        match (self.tyref_adt_def_id(first), self.tyref_adt_def_id(second)) {
+            (Some(first_id), Some(second_id)) => first_id == second_id,
+            _ => false,
+        }
     }
 
     /// `<Vec<_> as PartialEq>::eq` / `ne` and the `Vec`/`[T]` twins.
@@ -3575,10 +3591,11 @@ impl<'a> Lowering<'a> {
         }
         let first_ok = self.list_eq_ne_item_is_repr_eq(first_arg_ty);
         let second_ok = self.list_eq_ne_item_is_repr_eq(second_arg_ty);
-        let first_item = self.list_eq_ne_item_tyref(first_arg_ty).is_some();
-        let second_item = self.list_eq_ne_item_tyref(second_arg_ty).is_some();
-        if first_item && second_item {
-            if !first_ok || !second_ok {
+        let first_item = self.list_eq_ne_item_tyref(first_arg_ty);
+        let second_item = self.list_eq_ne_item_tyref(second_arg_ty);
+        if let (Some(first_item), Some(second_item)) = (&first_item, &second_item) {
+            if !first_ok || !second_ok || !self.list_eq_ne_items_share_repr(first_item, second_item)
+            {
                 return Ok(false);
             }
         } else if !first_ok && !second_ok {
@@ -3732,7 +3749,9 @@ impl<'a> Lowering<'a> {
         }
         // A fieldless enum's word is Int / Unsigned (`scalar_cmp_bank`).
         // Consult `fieldless_enum_word_eq_ok` first: a handwritten
-        // `PartialEq` falls through to `classify_fun_decl_payload_eq`.
+        // `PartialEq`, or an enum with no derived evidence in the LLBC,
+        // falls through to `classify_fun_decl_payload_eq`. Do not take
+        // `scalar_cmp_bank` — that arm is the word compare.
         if self.tyref_is_fieldless_enum(ty) || self.tyref_is_borrowed_fieldless_enum(ty) {
             if self.fieldless_enum_word_eq_ok(ty) {
                 return Some(PayloadEqPlan::Scalar);
@@ -3909,31 +3928,21 @@ impl<'a> Lowering<'a> {
         unique_trait_impl_for_adt(self.llbc, trait_id, adt_id).is_some()
     }
 
-    /// A fieldless enum compares as its discriminant word when no
-    /// `PartialEq` impl is known, or when that impl is the derived one
-    /// (`StructuralPartialEq`). A handwritten `PartialEq` in the LLBC
-    /// (`unique_trait_decl_id` + `unique_trait_impl_for_adt`, as
-    /// `classify_fun_decl_payload_eq`) is not the word compare.
+    /// A fieldless enum compares as its discriminant word only when its
+    /// `PartialEq` is the derived one (`StructuralPartialEq`). Any other
+    /// enum, one with no impl in the LLBC included, keeps the call:
+    /// `rlist.py` `rtype_eq` calls the item repr's own `get_eqfunc`.
     fn fieldless_enum_word_eq_ok(&self, ty: &TyRef) -> bool {
-        let Some(adt_id) = self
-            .tyref_adt_def_id(ty)
+        self.tyref_adt_def_id(ty)
             .or_else(|| self.tyref_ref_adt_def_id(ty))
-        else {
-            return true;
-        };
-        let Some(trait_id) = unique_trait_decl_id(self.llbc, "core::cmp::PartialEq") else {
-            return true;
-        };
-        if unique_trait_impl_for_adt(self.llbc, trait_id, adt_id).is_none() {
-            return true;
-        }
-        self.tyref_has_structural_partial_eq(adt_id)
+            .is_some_and(|adt_id| self.tyref_has_structural_partial_eq(adt_id))
     }
 
     /// Payload `PartialEq` of one Result variant. `&str` is string
     /// `BinOp` (`rstr.py` `AbstractStringRepr.rtype_eq` / `rtype_ne` →
-    /// `ll_streq`). A scalar or fieldless enum is the same integer
-    /// `BinOp`. An impl with an `Unstructured` body is that FunDecl
+    /// `ll_streq`). A scalar, or a fieldless enum whose `PartialEq` is
+    /// derived, is the same integer `BinOp`. An impl with an
+    /// `Unstructured` body is that FunDecl
     /// (`ClassDesc.lookup`); a derived body missing from the LLBC is
     /// the TypeDecl field AND-chain. Anything else has already
     /// declined the lowering.
