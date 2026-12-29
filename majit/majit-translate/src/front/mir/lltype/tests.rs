@@ -18136,6 +18136,55 @@ fn foreign_opaque_static_str_result_is_harvested() {
     assert_eq!(harvested[0].2, crate::model::ValueType::Str);
 }
 
+/// `Option<&'static str>` projects `ValueType::Str` but can be None, so
+/// harvest declines it (`SomeString.can_be_None` is false).
+#[test]
+fn foreign_function_returning_an_optional_str_is_not_harvested() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_opt"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        option_adt_node(0, shared_str_ref()),
+        vec![option_enum(0)],
+    );
+    let fd = llbc.fn_by_id(0).expect("optional str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "Option<&'static str> must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "optional str result is declined: {harvested:?}"
+    );
+}
+
+/// `*mut Utf8Str` projects `ValueType::Str` but can be null, so harvest
+/// declines it (`SomeString.can_be_None` is false).
+#[test]
+fn foreign_function_returning_a_raw_str_pointer_is_not_harvested() {
+    let utf8 = type_decl_struct(0, &["pyre_object", "unicodeobject", "Utf8Str"], vec![]);
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_ptr"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        raw_mut_adt(0),
+        vec![utf8],
+    );
+    let fd = llbc.fn_by_id(0).expect("raw str pointer foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "*mut Utf8Str must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "raw str pointer result is declined: {harvested:?}"
+    );
+}
+
 /// `Wtf8Buf` result is rstr `STR` (`is_rstr_str_layout_declaration`).
 #[test]
 fn foreign_opaque_wtf8buf_result_is_harvested() {

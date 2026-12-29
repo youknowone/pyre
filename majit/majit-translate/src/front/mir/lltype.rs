@@ -2515,7 +2515,7 @@ pub(in crate::front::mir) fn first_input_is_adt_free(
 /// that is not a string, or non-opaque struct is declined. A string
 /// result (`ValueType::Str`: rstr `STR`, `Wtf8Buf`, `&'static str`) is
 /// kept so intern shells `SomeString` (`annotator/model.py`
-/// `SomeString.__init__`).
+/// `SomeString.__init__`). A string that can be None is declined.
 pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     output: &TyRef,
     llbc: &Llbc,
@@ -2560,7 +2560,12 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
             }
             Some(vt)
         }
-        ValueType::Str => Some(ValueType::Str),
+        // `SomeString.can_be_None` is false in the shell of this result, so
+        // a string that can be None is declined.
+        ValueType::Str => (!crate::front::result_exc::tyref_is_option(output, llbc)
+            && !tyref_is_nullable_str_enum(output, llbc)
+            && !tyref_is_raw_pointer(output, llbc))
+        .then_some(ValueType::Str),
         // `()` is `lltype.Void`. FOREIGN_STDLIB already residualizes
         // `Vec::set_len` this way; an Opaque-owner `Vec::resize` is the
         // same `extfunc.py` `register_external(..., None)` shell.
