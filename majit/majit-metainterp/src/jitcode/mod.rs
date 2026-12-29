@@ -1588,8 +1588,9 @@ impl JitCode {
 
     /// Caller frame suspended in `BC_RESIDUAL_CALL_*` at `end_pc`.
     ///
-    /// `sub_idx` holds the funcptr register. A typed result uses the dest
-    /// byte; a void call has no dest and no `resulttypes` entry.
+    /// `sub_idx` holds the funcptr register; the caller replaces it by
+    /// the callee's index. A typed result uses the dest byte; a void
+    /// call has no dest and no `resulttypes` entry.
     pub fn residual_call_ending_at(&self, end_pc: usize) -> Option<InlineCallSite> {
         let body = self.try_body()?;
         let code = &body.code;
@@ -1802,7 +1803,8 @@ fn decode_recursive_call(code: &[u8], start: usize) -> Option<(InlineCallSite, u
 /// Operand layout of every opcode [`is_residual_call`] accepts: funcptr
 /// register byte, the arg lists of that opcode (count byte + that many
 /// bytes), the 2-byte descr index, then the dest byte for a non-void
-/// result. `sub_idx` holds the funcptr register.
+/// result. `sub_idx` holds the funcptr register; the caller replaces
+/// it by the callee's index.
 ///
 /// `pyjitpl.py do_residual_or_indirect_call` -> `perform_call` enters
 /// the callee as an inline frame; `make_result_of_lastop` reads

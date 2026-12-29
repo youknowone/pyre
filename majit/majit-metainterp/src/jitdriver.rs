@@ -8366,11 +8366,13 @@ impl<S: JitState> TracingSession<'_, S> {
                     Err(why) => {
                         if why == crate::jitcode::InlineResumeSiteError::NoInlineCallSite {
                             use crate::jitcode::JitCodeRuntimeExt;
-                            if let Some(site) = jitcode.residual_call_ending_at(*pc) {
+                            if let Some(mut site) = jitcode.residual_call_ending_at(*pc) {
                                 let returns = callee.trailing_return_info().map(|(kind, _)| kind);
                                 if returns.is_none()
                                     || site.result_slot().map(|(kind, _)| kind) == returns
                                 {
+                                    // The ledger names the entered jitcode, `resume.py rebuild_from_resumedata` reads it from the section.
+                                    site.sub_idx = callee.index();
                                     call_sites.push(Some(site));
                                     continue;
                                 }
