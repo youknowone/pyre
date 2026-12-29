@@ -68,6 +68,10 @@ impl Drop for RunningGuard {
 pub struct W_Unpickler {
     w_file_read: PyObjectRef,
     w_file_readline: PyObjectRef,
+    /// Bound optional `peek` of the input stream, `None` when absent.
+    w_file_peek: PyObjectRef,
+    /// Bound optional `readinto` of the input stream, `None` when absent.
+    w_file_readinto: PyObjectRef,
     /// Result stack — a Python `list` (GC-managed across `read` allocs).
     /// Object strategy, like `w_memo`: a GET pushes the memoized object here
     /// and whatever pops it must be that same object, which an unboxing
@@ -85,9 +89,18 @@ pub struct W_Unpickler {
     /// step with `len(w_memo)`; a sparse PUT that lands in `w_memo_dict` can
     /// leave it ahead of the list length.
     memo_index: i64,
-    /// Active frame bytes (`bytes`) or None.
-    w_frame: PyObjectRef,
-    frame_index: i64,
+    /// Input buffer, an exact `bytes`, or `None` when empty.
+    w_input: PyObjectRef,
+    /// Length of `w_input`.
+    input_len: i64,
+    /// Next byte to consume from `w_input`.
+    next_read_idx: i64,
+    /// Index of the first prefetched byte.
+    prefetched_idx: i64,
+    /// End of the current frame in `w_input`, or -1.
+    frame_end: i64,
+    /// `input_len` without the cap of the frame.
+    saved_input_len: i64,
     proto: i64,
     /// Apply the `_compat_pickle` py2→py3 name remap at protocol < 3.
     fix_imports: bool,
@@ -108,6 +121,57 @@ pub struct W_Unpickler {
     running: bool,
 }
 
+/// `_Unpickler_New` / `Unpickler.__new__` — empty stream and input buffer.
+fn new_unpickler(cls: PyObjectRef) -> PyObjectRef {
+    W_Unpickler::allocate_instance(
+        W_Unpickler {
+            ob: pyre_object::PyObject {
+                ob_type: std::ptr::null(),
+                w_class: std::ptr::null_mut(),
+            },
+            w_file_read: pyre_object::w_none(),
+            w_file_readline: pyre_object::w_none(),
+            w_file_peek: pyre_object::w_none(),
+            w_file_readinto: pyre_object::w_none(),
+            w_stack: pyre_object::w_none(),
+            w_metastack: pyre_object::w_none(),
+            w_memo: pyre_object::w_none(),
+            w_memo_dict: pyre_object::w_none(),
+            memo_index: 0,
+            w_input: pyre_object::w_none(),
+            input_len: 0,
+            next_read_idx: 0,
+            prefetched_idx: 0,
+            frame_end: -1,
+            saved_input_len: 0,
+            proto: 0,
+            fix_imports: true,
+            encoding: String::from("ASCII"),
+            errors: String::from("strict"),
+            w_buffers: pyre_object::w_none(),
+            w_persistent_load: pyre_object::PY_NULL,
+            w_pers_load_func: pyre_object::PY_NULL,
+            running: false,
+        },
+        cls,
+    )
+}
+
+/// `None` keeps `default`; a `str` is copied; anything else is TypeError.
+fn text_or_default(slot: usize, argument: &str, default: &str) -> Result<String, PyError> {
+    let value = pyre_object::gc_roots::shadow_stack_get(slot);
+    if unsafe { pyre_object::is_none(value) } {
+        Ok(String::from(default))
+    } else if unsafe { pyre_object::is_str(value) } {
+        Ok(pyre_interpreter::baseobjspace::str_utf8_w(value)?.to_string())
+    } else {
+        Err(PyError::type_error(format!(
+            "Unpickler() argument '{argument}' must be str, not {}",
+            pyre_interpreter::baseobjspace::object_functionstr_type_name(value)
+        )))
+    }
+}
+
 #[pyre_interpreter::pyre_methods(
     doc = "Unpickler(file) -> unpickler reading from file.",
     _text_signature_ = "(file, *, fix_imports=True, encoding='ASCII', errors='strict', buffers=())"
@@ -126,32 +190,7 @@ impl W_Unpickler {
         // The initial words are `None` or `PY_NULL`, so nothing young is
         // allocated ahead of the instance.
         pyre_interpreter::typedef::check_user_subclass(type_object(), cls)?;
-        Ok(W_Unpickler::allocate_instance(
-            W_Unpickler {
-                ob: pyre_object::PyObject {
-                    ob_type: std::ptr::null(),
-                    w_class: std::ptr::null_mut(),
-                },
-                w_file_read: pyre_object::w_none(),
-                w_file_readline: pyre_object::w_none(),
-                w_stack: pyre_object::w_none(),
-                w_metastack: pyre_object::w_none(),
-                w_memo: pyre_object::w_none(),
-                w_memo_dict: pyre_object::w_none(),
-                memo_index: 0,
-                w_frame: pyre_object::w_none(),
-                frame_index: 0,
-                proto: 0,
-                fix_imports: true,
-                encoding: String::from("ASCII"),
-                errors: String::from("strict"),
-                w_buffers: pyre_object::w_none(),
-                w_persistent_load: pyre_object::PY_NULL,
-                w_pers_load_func: pyre_object::PY_NULL,
-                running: false,
-            },
-            cls,
-        ))
+        Ok(new_unpickler(cls))
     }
 
     fn __init__(
@@ -170,8 +209,8 @@ impl W_Unpickler {
         #[default(pyre_object::w_none())]
         buffers: PyObjectRef,
     ) -> Result<(), PyError> {
-        // `_pickle.c:724-734` BEGIN/END_USING_UNPICKLER.  Attribute lookup
-        // on the input stream may execute arbitrary Python.
+        // `_pickle.c BEGIN_USING_UNPICKLER`.  Attribute lookup on the input
+        // stream may execute arbitrary Python.
         let _roots = pyre_object::gc_roots::push_roots();
         let _ = pyre_object::gc_roots::pin_root(self as *mut W_Unpickler as PyObjectRef);
         let self_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
@@ -194,28 +233,8 @@ impl W_Unpickler {
         // py2→py3 name remap.
         // `interp_pickle.py:2858` declares `encoding="text"`, `errors="text"`:
         // a non-string (other than the `None` default) is a TypeError.
-        let encoding = pyre_object::gc_roots::shadow_stack_get(encoding_slot);
-        let encoding = if unsafe { pyre_object::is_none(encoding) } {
-            String::from("ASCII")
-        } else if unsafe { pyre_object::is_str(encoding) } {
-            pyre_interpreter::baseobjspace::str_utf8_w(encoding)?.to_string()
-        } else {
-            return Err(PyError::type_error(format!(
-                "Unpickler() argument 'encoding' must be str, not {}",
-                pyre_interpreter::baseobjspace::object_functionstr_type_name(encoding)
-            )));
-        };
-        let errors = pyre_object::gc_roots::shadow_stack_get(errors_slot);
-        let errors = if unsafe { pyre_object::is_none(errors) } {
-            String::from("strict")
-        } else if unsafe { pyre_object::is_str(errors) } {
-            pyre_interpreter::baseobjspace::str_utf8_w(errors)?.to_string()
-        } else {
-            return Err(PyError::type_error(format!(
-                "Unpickler() argument 'errors' must be str, not {}",
-                pyre_interpreter::baseobjspace::object_functionstr_type_name(errors)
-            )));
-        };
+        let encoding = text_or_default(encoding_slot, "encoding", "ASCII")?;
+        let errors = text_or_default(errors_slot, "errors", "strict")?;
         let fix_imports = pyre_interpreter::baseobjspace::is_true(
             pyre_object::gc_roots::shadow_stack_get(fix_imports_slot),
         )?;
@@ -227,23 +246,43 @@ impl W_Unpickler {
         if !unsafe { pyre_object::is_none(current.w_file_read) } {
             current.w_file_read = pyre_object::w_none();
             current.w_file_readline = pyre_object::w_none();
+            current.w_file_peek = pyre_object::w_none();
+            current.w_file_readinto = pyre_object::w_none();
+            current.w_stack = pyre_object::w_none();
+            current.w_metastack = pyre_object::w_none();
+            current.w_memo = pyre_object::w_none();
+            current.w_memo_dict = pyre_object::w_none();
+            current.w_buffers = pyre_object::w_none();
+            current.memo_index = 0;
             current.w_persistent_load = pyre_object::PY_NULL;
         }
-        // [3.15-spec] the optional `peek` and `readinto` are read first, and an
-        // error of their getters propagates <-> `interp_pickle.py` does not read
-        // them; evidence: v3.15.0 `Modules/_pickle.c _Unpickler_SetInputStream`.
-        // The stream is read through `read` and `readline` alone, so the values
-        // are not kept.
-        for name in ["peek", "readinto"] {
-            pyre_interpreter::baseobjspace::findattr_result(
-                pyre_object::gc_roots::shadow_stack_get(file_slot),
-                name,
-            )?;
-        }
-        // `file` must expose both `read` and `readline`; a missing either is a
-        // TypeError, not the bare AttributeError a direct `getattr` surfaces
-        // (`_Unpickler_SetInputStream`). Store `read` before resolving
-        // `readline` so the first bound method is rooted across that allocation.
+        current.w_input = pyre_object::w_none();
+        current.input_len = 0;
+        current.next_read_idx = 0;
+        current.prefetched_idx = 0;
+        current.saved_input_len = 0;
+        current.frame_end = -1;
+        // [3.15-spec] the optional `peek` and `readinto` are read first, and
+        // used by the reads below <-> `interp_pickle.py _Unframer` calls
+        // `read` and `readline` only; evidence: v3.15.0
+        // `Modules/_pickle.c _Unpickler_SetInputStream`,
+        // `_Unpickler_ReadFromFile`.
+        // `_Unpickler_SetInputStream`: peek, readinto, read, readline. A
+        // missing `read` or `readline` is TypeError, not AttributeError.
+        let w_file_peek = pyre_interpreter::baseobjspace::findattr_result(
+            pyre_object::gc_roots::shadow_stack_get(file_slot),
+            "peek",
+        )?
+        .unwrap_or(pyre_object::w_none());
+        let _ = pyre_object::gc_roots::pin_root(w_file_peek);
+        let peek_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let w_file_readinto = pyre_interpreter::baseobjspace::findattr_result(
+            pyre_object::gc_roots::shadow_stack_get(file_slot),
+            "readinto",
+        )?
+        .unwrap_or(pyre_object::w_none());
+        let _ = pyre_object::gc_roots::pin_root(w_file_readinto);
+        let readinto_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let w_file_read = pyre_interpreter::baseobjspace::findattr_result(
             pyre_object::gc_roots::shadow_stack_get(file_slot),
             "read",
@@ -265,11 +304,15 @@ impl W_Unpickler {
                 "file must have 'read' and 'readline' attributes",
             ));
         }
-        // The memo persists across `load` calls (a multi-object stream may
-        // back-reference an object memoized by an earlier load).
-        let memo = pyre_object::listobject::w_list_new_empty();
-        let _ = pyre_object::gc_roots::pin_root(memo);
-        let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let current = cur(self_slot);
+        current.w_file_peek = pyre_object::gc_roots::shadow_stack_get(peek_slot);
+        current.w_file_readinto = pyre_object::gc_roots::shadow_stack_get(readinto_slot);
+        current.w_file_read = pyre_object::gc_roots::shadow_stack_get(read_slot);
+        current.w_file_readline = pyre_object::gc_roots::shadow_stack_get(readline_slot);
+        unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(self_slot));
+        let current = cur(self_slot);
+        current.encoding = encoding;
+        current.errors = errors;
         // A non-None `buffers` is consumed as an iterator by NEXT_BUFFER.
         let buffers = pyre_object::gc_roots::shadow_stack_get(buffers_slot);
         let w_buffers = if unsafe { pyre_object::is_none(buffers) } {
@@ -277,31 +320,28 @@ impl W_Unpickler {
         } else {
             pyre_interpreter::baseobjspace::iter(buffers)?
         };
+        let _ = pyre_object::gc_roots::pin_root(w_buffers);
+        let w_buffers_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let memo = pyre_object::listobject::w_list_new_empty();
+        let _ = pyre_object::gc_roots::pin_root(memo);
+        let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let current = cur(self_slot);
-        current.encoding = encoding;
-        current.errors = errors;
+        current.w_buffers = pyre_object::gc_roots::shadow_stack_get(w_buffers_slot);
         current.fix_imports = fix_imports;
-        current.w_file_read = pyre_object::gc_roots::shadow_stack_get(read_slot);
-        current.w_file_readline = pyre_object::gc_roots::shadow_stack_get(readline_slot);
-        current.w_stack = pyre_object::w_none();
-        current.w_metastack = pyre_object::w_none();
         current.w_memo = pyre_object::gc_roots::shadow_stack_get(memo_slot);
         // `_pickle_Unpickler___init___impl` calls `Unpickler_clear`, which
         // `Py_CLEAR`s `memo_dict` before `_Unpickler_MemoCleanup`.
         current.w_memo_dict = pyre_object::w_none();
         current.memo_index = 0;
-        current.w_frame = pyre_object::w_none();
-        current.frame_index = 0;
         current.proto = 0;
-        current.w_buffers = w_buffers;
-        pyre_object::gc_hook::try_gc_write_barrier(pyre_object::gc_roots::shadow_stack_get(
-            self_slot,
-        ) as pyre_object::gc_hook::GCREF);
+        current.w_stack = pyre_object::w_none();
+        current.w_metastack = pyre_object::w_none();
+        unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(self_slot));
         Ok(())
     }
 
     fn load(&mut self) -> Result<PyObjectRef, PyError> {
-        // `_pickle.c:7142` BEGIN_USING_UNPICKLER: reads and REDUCE callbacks
+        // `_pickle.c BEGIN_USING_UNPICKLER`: reads and REDUCE callbacks
         // must not recursively consume or reset the active opcode stack.
         let self_ptr = self as *mut W_Unpickler as PyObjectRef;
         let _roots = pyre_object::gc_roots::push_roots();
@@ -321,7 +361,7 @@ impl W_Unpickler {
                 "read",
             )?
             else {
-                return Err(unpickling_error("Unpickler.__init__() was not called"));
+                return Err(not_initialized_error(slot));
             };
             let _ = pyre_object::gc_roots::pin_root(w_read);
             let read_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
@@ -330,63 +370,16 @@ impl W_Unpickler {
                 "readline",
             )?
             else {
-                return Err(unpickling_error("Unpickler.__init__() was not called"));
+                return Err(not_initialized_error(slot));
             };
             let _ = pyre_object::gc_roots::pin_root(w_readline);
             let readline_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             let current = cur(slot);
             current.w_file_read = pyre_object::gc_roots::shadow_stack_get(read_slot);
             current.w_file_readline = pyre_object::gc_roots::shadow_stack_get(readline_slot);
-            pyre_object::gc_hook::try_gc_write_barrier(
-                pyre_object::gc_roots::shadow_stack_get(slot) as pyre_object::gc_hook::GCREF,
-            );
+            unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(slot));
         }
-
-        // Fresh stack each load; the memo persists across `load` calls so a
-        // later object can back-reference one memoized by an earlier load
-        // (lazily created when the unpickler was built only via `__new__`).
-        let w_stack = pyre_object::listobject::w_list_new_empty();
-        let me = cur(slot);
-        me.w_stack = w_stack;
-        unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-        let w_metastack = pyre_object::listobject::w_list_new_empty();
-        let me = cur(slot);
-        me.w_metastack = w_metastack;
-        unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-        if unsafe { pyre_object::is_none(cur(slot).w_memo) } {
-            let w_memo = pyre_object::listobject::w_list_new_empty();
-            let me = cur(slot);
-            me.w_memo = w_memo;
-            me.w_memo_dict = pyre_object::w_none();
-            me.memo_index = 0;
-            unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-        }
-        let me = cur(slot);
-        me.w_frame = pyre_object::w_none();
-        me.frame_index = 0;
-        me.proto = 0;
-
-        // [3.15-spec] `persistent_load` is read once, before the first opcode. The
-        // base type has the method, so an AttributeError is the getter's own <->
-        // `interp_pickle.py` reads it at each PERSID / BINPERSID and hides the
-        // errors; evidence: v3.15.0 `Modules/_pickle.c load` (`PyObject_GetAttr`).
-        let w_pers_load_func = pyre_interpreter::baseobjspace::getattr_str(
-            pyre_object::gc_roots::shadow_stack_get(slot),
-            "persistent_load",
-        )?;
-        let me = cur(slot);
-        me.w_pers_load_func = w_pers_load_func;
-        unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-
-        loop {
-            let opcode = read_opcode(slot)?;
-            if opcode == op::STOP {
-                let me = cur(slot);
-                return unsafe { pyre_object::listobject::w_list_pop_end(me.w_stack) }
-                    .ok_or_else(|| unpickling_error("STOP with empty stack"));
-            }
-            dispatch(slot, opcode)?;
-        }
+        load_impl(slot)
     }
 
     /// `Unpickler.find_class(module, name)` — import `module` and resolve
@@ -730,7 +723,7 @@ fn cur(slot: usize) -> &'static mut W_Unpickler {
 
 /// Old-to-young / incremental-mark write barrier for a store into the
 /// unpickler's own GC-pointer fields (`w_stack` / `w_metastack` / `w_memo` /
-/// `w_frame` / …). RPython's GC transform emits `ll_writebarrier` after every
+/// `w_input` / …). RPython's GC transform emits `ll_writebarrier` after every
 /// such store; the hand-written port must call it, or an incremental major
 /// collection sweeps a freshly stored (white) child that the already-marked
 /// unpickler still references — leaving a dangling field the next mark trips
@@ -738,6 +731,107 @@ fn cur(slot: usize) -> &'static mut W_Unpickler {
 #[inline]
 fn unpickler_write_barrier(obj: PyObjectRef) {
     pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+}
+
+/// The error of `load` on an unpickler without an input stream.
+#[majit_macros::dont_look_inside]
+fn not_initialized_error(slot: usize) -> PyError {
+    let t = pyre_interpreter::baseobjspace::object_functionstr_type_name(
+        pyre_object::gc_roots::shadow_stack_get(slot),
+    );
+    unpickling_error(&format!(
+        "Unpickler.__init__() was not called by {t}.__init__()"
+    ))
+}
+
+/// `load` after the running guard and the subclass file fallback.
+fn load_impl(slot: usize) -> Result<PyObjectRef, PyError> {
+    // Fresh stack each load; the memo persists across `load` calls so a
+    // later object can back-reference one memoized by an earlier load
+    // (lazily created when the unpickler was built only via `__new__`).
+    let w_stack = pyre_object::listobject::w_list_new_empty();
+    let me = cur(slot);
+    me.w_stack = w_stack;
+    unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+    let w_metastack = pyre_object::listobject::w_list_new_empty();
+    let me = cur(slot);
+    me.w_metastack = w_metastack;
+    unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+    if unsafe { pyre_object::is_none(cur(slot).w_memo) } {
+        let w_memo = pyre_object::listobject::w_list_new_empty();
+        let me = cur(slot);
+        me.w_memo = w_memo;
+        me.w_memo_dict = pyre_object::w_none();
+        me.memo_index = 0;
+        unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+    }
+    cur(slot).proto = 0;
+
+    // [3.15-spec] `persistent_load` is read once, before the first opcode. The
+    // base type has the method, so an AttributeError is the getter's own <->
+    // `interp_pickle.py` reads it at each PERSID / BINPERSID and hides the
+    // errors; evidence: v3.15.0 `Modules/_pickle.c load` (`PyObject_GetAttr`).
+    let w_pers_load_func = pyre_interpreter::baseobjspace::getattr_str(
+        pyre_object::gc_roots::shadow_stack_get(slot),
+        "persistent_load",
+    )?;
+    let me = cur(slot);
+    me.w_pers_load_func = w_pers_load_func;
+    unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+
+    loop {
+        let opcode = read_opcode(slot)?;
+        if opcode == op::STOP {
+            skip_consumed(slot)?;
+            let me = cur(slot);
+            return unsafe { pyre_object::listobject::w_list_pop_end(me.w_stack) }
+                .ok_or_else(|| unpickling_error("STOP with empty stack"));
+        }
+        dispatch(slot, opcode)?;
+    }
+}
+
+/// `_pickle_loads_impl` — unpickle from a bytes-like object.
+pub(super) fn loads(
+    data: PyObjectRef,
+    fix_imports: PyObjectRef,
+    encoding: PyObjectRef,
+    errors: PyObjectRef,
+    buffers: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(data);
+    let data_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(fix_imports);
+    let fix_imports_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(encoding);
+    let encoding_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(errors);
+    let errors_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(buffers);
+    let buffers_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let unpickler = new_unpickler(type_object());
+    let _ = pyre_object::gc_roots::pin_root(unpickler);
+    let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let encoding = text_or_default(encoding_slot, "encoding", "ASCII")?;
+    let errors = text_or_default(errors_slot, "errors", "strict")?;
+    let fix_imports = pyre_interpreter::baseobjspace::is_true(
+        pyre_object::gc_roots::shadow_stack_get(fix_imports_slot),
+    )?;
+    set_string_input(slot, pyre_object::gc_roots::shadow_stack_get(data_slot))?;
+    let buffers = pyre_object::gc_roots::shadow_stack_get(buffers_slot);
+    let w_buffers = if unsafe { pyre_object::is_none(buffers) } {
+        pyre_object::w_none()
+    } else {
+        pyre_interpreter::baseobjspace::iter(buffers)?
+    };
+    let current = cur(slot);
+    current.encoding = encoding;
+    current.errors = errors;
+    current.fix_imports = fix_imports;
+    current.w_buffers = w_buffers;
+    unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(slot));
+    load_impl(slot)
 }
 
 // ── stack / metastack helpers ────────────────────────────────────────
@@ -1067,8 +1161,8 @@ fn memo_assign_from_dict(self_slot: usize, w_mapping: PyObjectRef) -> Result<(),
 
 #[derive(Clone, Copy)]
 enum ShortRead {
-    /// The top-level dispatch could not read its next opcode.  CPython
-    /// `_pickle.c:6978-6981` translates that one short read to EOFError.
+    /// The top-level dispatch could not read its next opcode.
+    /// `_Unpickler_Read` of that byte becoming UnpicklingError is EOFError.
     Opcode,
     /// An opcode was present but its payload was incomplete.
     Payload,
@@ -1078,92 +1172,371 @@ fn eof_error(message: &str) -> PyError {
     PyError::new(pyre_interpreter::PyErrorKind::EOFError, message)
 }
 
-/// Read the dispatch loop's next opcode byte.  A stream ending between
-/// complete pickle objects is EOFError, while [`read1`] remains the payload
-/// reader whose short result is UnpicklingError.
-fn read_opcode(slot: usize) -> Result<u8, PyError> {
-    let v = read_exact(slot, 1, ShortRead::Opcode)?;
-    Ok(v[0])
+fn truncated() -> PyError {
+    unpickling_error("pickle data was truncated")
 }
 
-/// Read one payload byte (from the active frame, else the file).
-fn read1(slot: usize) -> Result<u8, PyError> {
-    let v = read(slot, 1)?;
-    Ok(v[0])
-}
-
-/// Read `n` payload bytes (from the active frame, else the file). Returns an
-/// owned copy so the result survives later allocations.
-fn read(slot: usize, n: usize) -> Result<Vec<u8>, PyError> {
-    read_exact(slot, n, ShortRead::Payload)
+fn short_read_error(short_read: ShortRead) -> PyError {
+    match short_read {
+        ShortRead::Opcode => eof_error("Ran out of input"),
+        ShortRead::Payload => truncated(),
+    }
 }
 
 /// `_Unpickler_ReadFromFile`: the first file read is capped here, then the
 /// buffer grows geometrically so a truncated stream cannot force one
 /// allocation of the declared size (`MIN_READ_BUF_SIZE`).
 const MIN_READ_BUF_SIZE: usize = 1 << 20;
+const PREFETCH: usize = 8192 * 16;
 
-fn short_read_error(short_read: ShortRead) -> PyError {
-    match short_read {
-        ShortRead::Opcode => eof_error("Ran out of input"),
-        ShortRead::Payload => unpickling_error("pickle data was truncated"),
+fn buffer_remaining(me: &W_Unpickler) -> u64 {
+    if me.input_len >= me.next_read_idx {
+        (me.input_len - me.next_read_idx) as u64
+    } else {
+        0
     }
 }
 
-fn file_read_n(slot: usize, n: usize) -> Result<Vec<u8>, PyError> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let w_n = pyre_object::w_int_new(n as i64);
-    let read_fn = cur(slot).w_file_read;
-    let w_res = call_fn(read_fn, &[w_n])?;
-    Ok(unsafe { pyre_object::bytesobject::w_bytes_data(w_res) }.to_vec())
+/// Copy `n` bytes from `w_input` starting at `start`. The buffer is exact
+/// `bytes`; the caller copies immediately so the slice is not held across a
+/// Python call.
+fn copy_from_input(slot: usize, start: i64, n: usize) -> Vec<u8> {
+    let w_input = cur(slot).w_input;
+    let data = unsafe { pyre_object::bytesobject::w_bytes_data(w_input) };
+    let start = start as usize;
+    data[start..start + n].to_vec()
 }
 
-/// `_Unpickler_ReadFromFile` for a positive `n`: read `min(n, MIN_READ_BUF_SIZE)`
-/// first, then double until `n` or a short read.
-fn read_from_file(slot: usize, n: usize, short_read: ShortRead) -> Result<Vec<u8>, PyError> {
+/// `_Unpickler_SetStringInput` — pin `w_data` across the buffer view.
+fn bytes_like_input(w_data: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(w_data);
+    let data_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    match pyre_interpreter::typedef::buffer_as_bytes_like(pyre_object::gc_roots::shadow_stack_get(
+        data_slot,
+    ))? {
+        None => {
+            let name = pyre_interpreter::baseobjspace::object_functionstr_type_name(
+                pyre_object::gc_roots::shadow_stack_get(data_slot),
+            );
+            Err(PyError::type_error(format!(
+                "a bytes-like object is required, not '{name}'"
+            )))
+        }
+        Some(x) => {
+            if unsafe { pyre_object::is_exact_type(x, &pyre_object::bytesobject::BYTES_TYPE) } {
+                Ok(x)
+            } else {
+                let _ = pyre_object::gc_roots::pin_root(x);
+                let x_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                let raw = unsafe {
+                    pyre_object::bytesobject::bytes_like_data(
+                        pyre_object::gc_roots::shadow_stack_get(x_slot),
+                    )
+                }
+                .to_vec();
+                Ok(pyre_object::w_bytes_from_bytes(&raw))
+            }
+        }
+    }
+}
+
+/// `_Unpickler_SetStringInput`.
+fn set_string_input(slot: usize, w_data: PyObjectRef) -> Result<usize, PyError> {
+    let w_bytes = bytes_like_input(w_data)?;
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(w_bytes);
+    let bytes_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let w_bytes = pyre_object::gc_roots::shadow_stack_get(bytes_slot);
+    let len = unsafe { pyre_object::bytesobject::w_bytes_len(w_bytes) };
+    let me = cur(slot);
+    me.w_input = w_bytes;
+    me.input_len = len as i64;
+    me.next_read_idx = 0;
+    me.prefetched_idx = len as i64;
+    me.frame_end = -1;
+    unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(slot));
+    Ok(len)
+}
+
+/// `_Unpickler_EndFrame`.
+fn end_frame(slot: usize) {
+    let me = cur(slot);
+    me.input_len = me.saved_input_len;
+    me.frame_end = -1;
+}
+
+/// `_Unpickler_LeaveFrame`.
+fn leave_frame(slot: usize, straddle: bool) -> Result<(), PyError> {
+    if straddle {
+        Err(unpickling_error("pickle exhausted before end of frame"))
+    } else {
+        end_frame(slot);
+        Ok(())
+    }
+}
+
+/// `_Unpickler_SkipConsumed`.
+fn skip_consumed(slot: usize) -> Result<(), PyError> {
+    let consumed = cur(slot).next_read_idx - cur(slot).prefetched_idx;
+    if consumed <= 0 {
+        return Ok(());
+    }
+    let _ = call_with_int(cur(slot).w_file_read, consumed)?;
+    cur(slot).prefetched_idx = cur(slot).next_read_idx;
+    Ok(())
+}
+
+fn call_with_int(callable: PyObjectRef, n: i64) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(callable);
+    let call_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let w_n = pyre_object::w_int_new(n);
+    let _ = pyre_object::gc_roots::pin_root(w_n);
+    let n_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    call_fn(
+        pyre_object::gc_roots::shadow_stack_get(call_slot),
+        &[pyre_object::gc_roots::shadow_stack_get(n_slot)],
+    )
+}
+
+/// `_Unpickler_ReadIntoFromFile` — append exactly `n` bytes to `out`.
+fn read_into_from_file(slot: usize, out: &mut Vec<u8>, n: usize) -> Result<(), PyError> {
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok(());
+    }
+    if unsafe { pyre_object::is_none(cur(slot).w_file_readinto) } {
+        let data = call_with_int(cur(slot).w_file_read, n as i64)?;
+        let _roots = pyre_object::gc_roots::push_roots();
+        let _ = pyre_object::gc_roots::pin_root(data);
+        let data_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let data = pyre_object::gc_roots::shadow_stack_get(data_slot);
+        if !unsafe { pyre_object::bytesobject::is_bytes(data) } {
+            let ty = pyre_interpreter::typedef::r#type(data)
+                .map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+            let _ = pyre_object::gc_roots::pin_root(ty);
+            let ty_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            let ty_repr = unsafe {
+                pyre_interpreter::display::py_repr_wtf8(pyre_object::gc_roots::shadow_stack_get(
+                    ty_slot,
+                ))
+            }?;
+            return Err(PyError::value_error(
+                pyre_interpreter::display::wtf8_format!(
+                    "read() returned non-bytes object (",
+                    ty_repr,
+                    ")"
+                ),
+            ));
+        }
+        let len = unsafe { pyre_object::bytesobject::w_bytes_len(data) };
+        if len < n {
+            return Err(truncated());
+        }
+        out.extend_from_slice(&unsafe { pyre_object::bytesobject::w_bytes_data(data) }[..n]);
+        return Ok(());
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let ba = pyre_object::bytearrayobject::w_bytearray_new(n);
+    let _ = pyre_object::gc_roots::pin_root(ba);
+    let ba_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let view = pyre_interpreter::builtins::w_memoryview_new(
+        pyre_object::gc_roots::shadow_stack_get(ba_slot),
+    )?;
+    let _ = pyre_object::gc_roots::pin_root(view);
+    let view_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(cur(slot).w_file_readinto);
+    let readinto_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let result = call_fn(
+        pyre_object::gc_roots::shadow_stack_get(readinto_slot),
+        &[pyre_object::gc_roots::shadow_stack_get(view_slot)],
+    )?;
+    let _ = pyre_object::gc_roots::pin_root(result);
+    let result_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let result = pyre_object::gc_roots::shadow_stack_get(result_slot);
+    if !unsafe { pyre_object::is_int_or_long(result) } {
+        return Err(PyError::type_error("an integer is required"));
+    }
+    let read_size = pyre_interpreter::baseobjspace::int_w(result)?;
+    if read_size < 0 {
+        return Err(PyError::value_error("readinto() returned negative size"));
+    }
+    if (read_size as u64) < n as u64 {
+        return Err(truncated());
+    }
+    let ba = pyre_object::gc_roots::shadow_stack_get(ba_slot);
+    if unsafe { pyre_object::bytearrayobject::w_bytearray_len(ba) } < n {
+        return Err(truncated());
+    }
+    out.extend_from_slice(&unsafe { pyre_object::bytearrayobject::w_bytearray_data(ba) }[..n]);
+    Ok(())
+}
+
+/// `_Unpickler_ReadFromFile` for a byte count.
+fn read_from_file(slot: usize, n: usize) -> Result<usize, PyError> {
+    skip_consumed(slot)?;
+    if !unsafe { pyre_object::is_none(cur(slot).w_file_peek) } && n < PREFETCH {
+        match call_with_int(cur(slot).w_file_peek, PREFETCH as i64) {
+            Err(err) if err.kind == pyre_interpreter::PyErrorKind::NotImplementedError => {
+                cur(slot).w_file_peek = pyre_object::w_none();
+                unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(slot));
+            }
+            Err(err) => return Err(err),
+            Ok(data) => {
+                let _roots = pyre_object::gc_roots::push_roots();
+                let _ = pyre_object::gc_roots::pin_root(data);
+                let data_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                let len =
+                    set_string_input(slot, pyre_object::gc_roots::shadow_stack_get(data_slot))?;
+                cur(slot).prefetched_idx = 0;
+                if n <= len {
+                    return Ok(n);
+                }
+            }
+        }
     }
     let first = n.min(MIN_READ_BUF_SIZE);
-    let mut data = file_read_n(slot, first)?;
-    if data.len() < first {
-        return Err(short_read_error(short_read));
+    let data = call_with_int(cur(slot).w_file_read, first as i64)?;
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(data);
+    let data_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    if n == first {
+        return set_string_input(slot, pyre_object::gc_roots::shadow_stack_get(data_slot));
     }
-    data.truncate(first);
+    let w_bytes = bytes_like_input(pyre_object::gc_roots::shadow_stack_get(data_slot))?;
+    let _ = pyre_object::gc_roots::pin_root(w_bytes);
+    let bytes_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let w_bytes = pyre_object::gc_roots::shadow_stack_get(bytes_slot);
+    let len = unsafe { pyre_object::bytesobject::w_bytes_len(w_bytes) };
+    if len < first {
+        return set_string_input(slot, pyre_object::gc_roots::shadow_stack_get(bytes_slot));
+    }
+    let mut buf = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) }[..first].to_vec();
     let mut cursize = first;
     while cursize < n {
         let add = cursize.min(n - cursize);
-        let more = file_read_n(slot, add)?;
-        if more.len() < add {
-            return Err(unpickling_error("pickle data was truncated"));
-        }
-        data.extend_from_slice(&more[..add]);
+        read_into_from_file(slot, &mut buf, add)?;
         cursize += add;
     }
-    Ok(data)
+    let w_new = pyre_object::w_bytes_from_bytes(&buf);
+    let _ = pyre_object::gc_roots::pin_root(w_new);
+    let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    set_string_input(slot, pyre_object::gc_roots::shadow_stack_get(new_slot))
 }
 
-fn read_exact(slot: usize, n: usize, short_read: ShortRead) -> Result<Vec<u8>, PyError> {
-    let me = cur(slot);
-    if !unsafe { pyre_object::is_none(me.w_frame) } {
-        let frame = unsafe { pyre_object::bytesobject::w_bytes_data(me.w_frame) };
-        let idx = me.frame_index as usize;
-        if idx + n <= frame.len() {
-            let out = frame[idx..idx + n].to_vec();
-            me.frame_index += n as i64;
-            return Ok(out);
-        }
-        // `_Unpickler_LeaveFrame`: remaining frame bytes that cannot satisfy
-        // this read straddle the frame boundary.
-        if idx < frame.len() {
-            return Err(unpickling_error("pickle exhausted before end of frame"));
-        }
-        me.w_frame = pyre_object::w_none();
-        me.frame_index = 0;
+/// `_Unpickler_ReadFromFile` with `READ_WHOLE_LINE`.
+fn read_line_from_file(slot: usize) -> Result<usize, PyError> {
+    skip_consumed(slot)?;
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(cur(slot).w_file_readline);
+    let readline_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let data = call_fn(pyre_object::gc_roots::shadow_stack_get(readline_slot), &[])?;
+    let _ = pyre_object::gc_roots::pin_root(data);
+    let data_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    set_string_input(slot, pyre_object::gc_roots::shadow_stack_get(data_slot))
+}
+
+/// `_Unpickler_Read` + `_Unpickler_ReadImpl`: make `n` bytes available, consume
+/// them, and return their start in `w_input`.
+fn consume(slot: usize, n: usize, short: ShortRead) -> Result<i64, PyError> {
+    if n as u64 > buffer_remaining(cur(slot)) && cur(slot).frame_end >= 0 {
+        leave_frame(slot, cur(slot).next_read_idx < cur(slot).frame_end)?;
     }
-    read_from_file(slot, n, short_read)
+    if n as u64 > buffer_remaining(cur(slot)) {
+        if unsafe { pyre_object::is_none(cur(slot).w_file_read) } || read_from_file(slot, n)? < n {
+            return Err(short_read_error(short));
+        }
+        // The new buffer is read from its start.
+        cur(slot).next_read_idx = 0;
+    }
+    let me = cur(slot);
+    let start = me.next_read_idx;
+    me.next_read_idx = start + n as i64;
+    Ok(start)
+}
+
+/// One byte from `w_input` after [`consume`], without copying a Vec.
+fn read_byte(slot: usize, short: ShortRead) -> Result<u8, PyError> {
+    let start = consume(slot, 1, short)?;
+    let data = unsafe { pyre_object::bytesobject::w_bytes_data(cur(slot).w_input) };
+    Ok(data[start as usize])
+}
+
+/// Read the dispatch loop's next opcode byte.  A stream ending between
+/// complete pickle objects is EOFError, while [`read1`] remains the payload
+/// reader whose short result is UnpicklingError.
+fn read_opcode(slot: usize) -> Result<u8, PyError> {
+    read_byte(slot, ShortRead::Opcode)
+}
+
+/// Read one payload byte (from the active frame, else the file).
+fn read1(slot: usize) -> Result<u8, PyError> {
+    read_byte(slot, ShortRead::Payload)
+}
+
+/// `_Unpickler_Read`.
+fn read(slot: usize, n: usize) -> Result<Vec<u8>, PyError> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let start = consume(slot, n, ShortRead::Payload)?;
+    Ok(copy_from_input(slot, start, n))
+}
+
+/// Append at most `need` buffered bytes and advance `next_read_idx`.
+fn take_buffered(slot: usize, out: &mut Vec<u8>, need: usize) -> usize {
+    let me = cur(slot);
+    let in_buffer = buffer_remaining(me);
+    if in_buffer == 0 {
+        return 0;
+    }
+    let to_read = (need as u64).min(in_buffer) as usize;
+    let start = me.next_read_idx;
+    let chunk = copy_from_input(slot, start, to_read);
+    cur(slot).next_read_idx = start + to_read as i64;
+    out.extend_from_slice(&chunk);
+    to_read
+}
+
+/// `_Unpickler_ReadInto` — append `n` bytes to `out`.
+fn read_into(slot: usize, out: &mut Vec<u8>, n: usize) -> Result<(), PyError> {
+    if n == 0 {
+        return Ok(());
+    }
+    let mut need = n;
+    let taken = take_buffered(slot, out, need);
+    need -= taken;
+    if need == 0 {
+        return Ok(());
+    }
+    if cur(slot).frame_end >= 0 {
+        leave_frame(slot, taken > 0)?;
+        let taken = take_buffered(slot, out, need);
+        need -= taken;
+        if need == 0 {
+            return Ok(());
+        }
+    }
+    if unsafe { pyre_object::is_none(cur(slot).w_file_read) } {
+        return Err(truncated());
+    }
+    skip_consumed(slot)?;
+    read_into_from_file(slot, out, need)
+}
+
+/// Loop of `load_counted_binbytes`.
+fn read_counted_bytes(slot: usize, size: usize) -> Result<Vec<u8>, PyError> {
+    let mut data = Vec::new();
+    let mut cursize = size.min(MIN_READ_BUF_SIZE);
+    loop {
+        let prev = data.len();
+        read_into(slot, &mut data, cursize - prev)?;
+        if cursize >= size {
+            break;
+        }
+        cursize += cursize.min(size - cursize);
+    }
+    Ok(data)
 }
 
 fn binsize_overflow(what: &str) -> PyError {
@@ -1187,19 +1560,13 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             // `load_frame`: a new frame must not begin before the current
             // one ends. Its header may lie at the tail of the current frame
             // if it drains it.
-            let me = cur(slot);
-            if !unsafe { pyre_object::is_none(me.w_frame) } {
-                let remaining = {
-                    let frame = unsafe { pyre_object::bytesobject::w_bytes_data(me.w_frame) };
-                    frame.len().saturating_sub(me.frame_index as usize)
-                };
-                if remaining > 0 {
+            if cur(slot).frame_end >= 0 {
+                if cur(slot).next_read_idx < cur(slot).frame_end {
                     return Err(unpickling_error(
                         "beginning of a new frame before end of current frame",
                     ));
                 }
-                me.w_frame = pyre_object::w_none();
-                me.frame_index = 0;
+                end_frame(slot);
             }
             let frame_size = calc_binsize(&sz).ok_or_else(|| {
                 PyError::overflow_error(format!(
@@ -1207,14 +1574,12 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                     isize::MAX
                 ))
             })?;
-            // `load_frame`: the body is a `_Unpickler_Read` of `frame_len`
-            // after `_Unpickler_EndFrame`.
-            let data = read(slot, frame_size)?;
-            let w_frame = pyre_object::w_bytes_from_bytes(&data);
+            let start = consume(slot, frame_size, ShortRead::Payload)?;
             let me = cur(slot);
-            me.w_frame = w_frame;
-            me.frame_index = 0;
-            unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+            me.next_read_idx = start;
+            me.frame_end = start + frame_size as i64;
+            me.saved_input_len = me.input_len;
+            me.input_len = me.frame_end;
         }
         x if x == op::NONE => push(slot, pyre_object::w_none()),
         x if x == op::NEWTRUE => push(slot, pyre_object::w_bool_from(true)),
@@ -1310,19 +1675,19 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         }
         x if x == op::SHORT_BINBYTES => {
             let n = read(slot, 1)?[0] as usize;
-            let d = read(slot, n)?;
+            let d = read_counted_bytes(slot, n)?;
             push(slot, pyre_object::w_bytes_from_bytes(&d));
         }
         x if x == op::BINBYTES => {
             let nb = read(slot, 4)?;
             let n = u32::from_le_bytes([nb[0], nb[1], nb[2], nb[3]]) as usize;
-            let d = read(slot, n)?;
+            let d = read_counted_bytes(slot, n)?;
             push(slot, pyre_object::w_bytes_from_bytes(&d));
         }
         x if x == op::BINBYTES8 => {
             let nb = read(slot, 8)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BINBYTES"))?;
-            let d = read(slot, n)?;
+            let d = read_counted_bytes(slot, n)?;
             push(slot, pyre_object::w_bytes_from_bytes(&d));
         }
         // ── legacy protocol-0/1 str ───────────────────────────────────
@@ -1516,7 +1881,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         x if x == op::BYTEARRAY8 => {
             let nb = read(slot, 8)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BYTEARRAY8"))?;
-            let d = read(slot, n)?;
+            let d = read_counted_bytes(slot, n)?;
             push(
                 slot,
                 pyre_object::bytearrayobject::w_bytearray_from_bytes(&d),
@@ -1952,45 +2317,51 @@ fn dict_update_from_pairs(w_dict: PyObjectRef, items: PyObjectRef) -> Result<PyO
     Ok(pyre_object::gc_roots::shadow_stack_get(base))
 }
 
-/// Read a newline-terminated line (without the trailing newline).
-/// `_Unpickler_Readline`: a line that starts inside a frame must find its
-/// newline before the frame ends; otherwise `_Unpickler_LeaveFrame` reports
-/// a straddle.
+/// `_Unpickler_Readline` — a newline-terminated line without the newline.
 fn read_line_bytes(slot: usize) -> Result<Vec<u8>, PyError> {
-    let me = cur(slot);
-    if !unsafe { pyre_object::is_none(me.w_frame) } {
-        let (found, straddle) = {
-            let frame = unsafe { pyre_object::bytesobject::w_bytes_data(me.w_frame) };
-            let idx = me.frame_index as usize;
-            if idx < frame.len() {
-                if let Some(rel) = frame[idx..].iter().position(|&b| b == b'\n') {
-                    (Some((frame[idx..idx + rel].to_vec(), rel + 1)), false)
+    loop {
+        let start = cur(slot).next_read_idx;
+        let cap = cur(slot).input_len;
+        let found =
+            if !unsafe { pyre_object::is_none(cur(slot).w_input) } && start >= 0 && cap > start {
+                let data = unsafe { pyre_object::bytesobject::w_bytes_data(cur(slot).w_input) };
+                let s = start as usize;
+                let e = (cap as usize).min(data.len());
+                if s < e {
+                    data[s..e]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|rel| (data[s..s + rel].to_vec(), start + rel as i64 + 1))
                 } else {
-                    (None, true)
+                    None
                 }
             } else {
-                (None, false)
-            }
-        };
-        if straddle {
-            return Err(unpickling_error("pickle exhausted before end of frame"));
+                None
+            };
+        if let Some((line, new_idx)) = found {
+            cur(slot).next_read_idx = new_idx;
+            return Ok(line);
         }
-        if let Some((out, consumed)) = found {
-            me.frame_index += consumed as i64;
-            return Ok(out);
+        if cur(slot).frame_end >= 0 {
+            leave_frame(slot, cur(slot).next_read_idx < cur(slot).frame_end)?;
+            continue;
         }
-        me.w_frame = pyre_object::w_none();
-        me.frame_index = 0;
+        if unsafe { pyre_object::is_none(cur(slot).w_file_read) } {
+            return Err(truncated());
+        }
+        let len = read_line_from_file(slot)?;
+        if len == 0 {
+            return Err(truncated());
+        }
+        let mut line =
+            unsafe { pyre_object::bytesobject::w_bytes_data(cur(slot).w_input) }.to_vec();
+        if line.last() != Some(&b'\n') {
+            return Err(truncated());
+        }
+        line.pop();
+        cur(slot).next_read_idx = len as i64;
+        return Ok(line);
     }
-    let mut bytes: Vec<u8> = Vec::new();
-    loop {
-        let b = read1(slot)?;
-        if b == b'\n' {
-            break;
-        }
-        bytes.push(b);
-    }
-    Ok(bytes)
 }
 
 fn read_line(slot: usize) -> Result<String, PyError> {

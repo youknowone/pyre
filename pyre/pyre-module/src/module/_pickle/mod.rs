@@ -809,44 +809,7 @@ pyre_interpreter::py_module! {
             #[kwonly] #[default(pyre_object::w_none())] errors: PyObjectRef,
             #[kwonly] #[default(pyre_object::w_none())] buffers: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
-            // Pin every argument that outlives the `BytesIO` construction;
-            // a minor collection there can relocate them.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let base = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(data);
-            let _ = pyre_object::gc_roots::pin_root(fix_imports);
-            let _ = pyre_object::gc_roots::pin_root(encoding);
-            let _ = pyre_object::gc_roots::pin_root(errors);
-            let _ = pyre_object::gc_roots::pin_root(buffers);
-            let io = import_module("io")?;
-            let bytesio_cls = pyre_interpreter::baseobjspace::getattr_str(io, "BytesIO")?;
-            let file = call_fn(
-                bytesio_cls,
-                &[pyre_object::gc_roots::shadow_stack_get(base)],
-            )?;
-            let unpickler = call_fn_with_kwargs(
-                unpickler::type_object(),
-                &[file],
-                &[
-                    (
-                        "fix_imports",
-                        pyre_object::gc_roots::shadow_stack_get(base + 1),
-                    ),
-                    (
-                        "encoding",
-                        pyre_object::gc_roots::shadow_stack_get(base + 2),
-                    ),
-                    (
-                        "errors",
-                        pyre_object::gc_roots::shadow_stack_get(base + 3),
-                    ),
-                    (
-                        "buffers",
-                        pyre_object::gc_roots::shadow_stack_get(base + 4),
-                    ),
-                ],
-            )?;
-            call_meth(unpickler, "load", &[])
+            unpickler::loads(data, fix_imports, encoding, errors, buffers)
         }
     },
     extra_init: |ns| {
