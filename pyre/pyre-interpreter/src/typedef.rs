@@ -4361,8 +4361,10 @@ fn new_typeobject_with_base_and_layout(
 ///
 /// When `w_bases` is non-null the caller computes the MRO over that tuple.
 /// Returns null when an allocation failed.
+/// `module_entry` publishes the module part of `name` under `__module__`.
 fn init_typeobject_with_metatype_and_layout(
     name: &str,
+    module_entry: bool,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
     w_bases: PyObjectRef,
@@ -4393,7 +4395,8 @@ fn init_typeobject_with_metatype_and_layout(
             "__module__",
         )
     };
-    if named.is_none()
+    if module_entry
+        && named.is_none()
         && let Some((module, _)) = name.rsplit_once('.')
     {
         // Allocate the value first: reading `ns` before the mint would hand
@@ -4568,6 +4571,7 @@ fn new_typeobject_with_metatype_and_layout(
 ) -> PyObjectRef {
     let type_obj = init_typeobject_with_metatype_and_layout(
         name,
+        true,
         init,
         base,
         PY_NULL,
@@ -4820,7 +4824,7 @@ pub fn mark_cpython_static_extension_type(type_obj: PyObjectRef) {
 /// The type is not registered with its base yet: the caller writes the
 /// remaining flags and then calls `w_type_ready`, as `_type_realize` runs
 /// `W_PyCTypeObject.__init__` before `ready()`. `compute_mro` over all of
-/// `bases_w` runs here.
+/// `bases_w` runs here. `init` publishes `__module__` itself.
 pub fn init_builtin_type_with_metatype(
     name: &str,
     init: impl FnOnce(PyObjectRef),
@@ -4839,6 +4843,7 @@ pub fn init_builtin_type_with_metatype(
     };
     let w_type = init_typeobject_with_metatype_and_layout(
         name,
+        false,
         init,
         base,
         w_bases,

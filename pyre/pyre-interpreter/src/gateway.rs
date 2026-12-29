@@ -3270,12 +3270,28 @@ pub fn make_wrapper_over_slot(
     arity: u16,
     wrapper: &'static WrapperCall,
 ) -> PyObjectRef {
+    let code = wrapper_code(name, arity, wrapper);
+    crate::function_new_with_fixed_code(code as *const (), name.to_string(), pyre_object::PY_NULL)
+}
+
+/// [`make_wrapper_over_slot`] for `tp_new`: `add_tp_new_wrapper` stores a
+/// `builtin_function_or_method`, which binds no receiver.
+pub fn make_new_over_slot(wrapper: &'static WrapperCall) -> PyObjectRef {
+    let code = wrapper_code("__new__", HOPELESS, wrapper);
+    crate::function_new_builtin(
+        code as *const (),
+        "__new__".to_string(),
+        pyre_object::PY_NULL,
+    )
+}
+
+fn wrapper_code(name: &'static str, arity: u16, wrapper: &'static WrapperCall) -> PyObjectRef {
     let code = match arity <= 4 {
         true => builtin_code_new_with_arity(name, wrapper_without_a_slot, arity),
         false => builtin_code_new(name, wrapper_without_a_slot),
     };
     unsafe { (*(code as *mut BuiltinCode)).wrapper = wrapper };
-    crate::function_new_with_fixed_code(code as *const (), name.to_string(), pyre_object::PY_NULL)
+    code
 }
 
 /// Fixed-arity builtin carrying the app-visible docstring that PyPy normally

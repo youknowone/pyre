@@ -21,6 +21,7 @@ static PyMethodDef subject_methods[] = {
 
 static PyType_Slot subject_slots[] = {
     {Py_tp_methods, (void *)subject_methods},
+    {Py_tp_doc, (void *)"Subject(x, /)\n--\n\ndocumented"},
     {0, NULL},
 };
 
@@ -239,6 +240,7 @@ static PyTypeObject Slotted = {
     .tp_repr = answer_repr,
     .tp_call = answer_call,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_doc = "Slotted(x, /)\n--\n\ndocumented",
     .tp_methods = plain_methods,
     .tp_getset = both_getset,
     .tp_new = PyType_GenericNew,
@@ -278,6 +280,7 @@ static PyTypeObject Filled = {
     .tp_basicsize = sizeof(PyObject),
     .tp_repr = answer_repr,
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_doc = "Filled(x, /)\n--\n\ndocumented",
     .tp_methods = plain_methods,
     .tp_getset = both_getset,
     .tp_new = PyType_GenericNew,
@@ -310,7 +313,9 @@ static int supply_dict(PyTypeObject *type)
     if (PyDict_SetItemString(dict, "given", value) < 0
         || PyDict_SetItemString(dict, "both", value) < 0
         || PyDict_SetItemString(dict, "extra", value) < 0
-        || PyDict_SetItemString(dict, "__repr__", value) < 0) {
+        || PyDict_SetItemString(dict, "__repr__", value) < 0
+        || PyDict_SetItemString(dict, "__doc__", value) < 0
+        || PyDict_SetItemString(dict, "__module__", value) < 0) {
         Py_DECREF(value);
         Py_DECREF(dict);
         return -1;

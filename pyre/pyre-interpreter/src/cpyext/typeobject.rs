@@ -5515,6 +5515,19 @@ fn publish_with_args(
     );
 }
 
+/// `add_tp_new_wrapper`.
+fn publish_new(ns: PyObjectRef, slot: *const c_void) {
+    if holds(ns, "__new__") {
+        return;
+    }
+    let wrapper = Box::leak(Box::new(crate::gateway::WrapperCall {
+        slot,
+        call: slot_new,
+        call_args: Some(slot_new_args),
+    }));
+    store(ns, "__new__", crate::gateway::make_new_over_slot(wrapper));
+}
+
 /// What a type takes from its best base alone: the constructor, sizes, offsets
 /// and the GC flag with its two slots.
 fn inherit_special(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
@@ -5670,7 +5683,6 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     // governs the namespace before the type is published.
     install_supplied_dict(reload(), tp);
 
-    let ns = reload();
     // `_add_operators` runs before `finish_type_2` inherits a slot, so the
     // slots here are those the type itself declares: an inherited one is
     // reached through the wrapper of the base that declared it. A slot filled
@@ -5678,25 +5690,18 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     // by resolving the very name this would publish.
     // `tp_new` is the exception. `inherit_special` has filled it in by now, so
     // `declares_tp_new` answers for it.
-    let tp_new = match declares_tp_new(tp) {
-        true => unsafe { (*tp).tp_new },
-        false => std::ptr::null(),
-    };
+    let tp_new = unsafe { (*tp).tp_new };
+    if declares_tp_new(tp) && !tp_new.is_null() && !is_interpreter_slot(tp_new) {
+        publish_new(reload(), tp_new);
+    }
     let scalars: [(
         &'static str,
         u16,
         *const c_void,
         WrapperFn,
         Option<crate::gateway::WrapperCallArgsFn>,
-    ); 13] = unsafe {
+    ); 12] = unsafe {
         [
-            (
-                "__new__",
-                crate::gateway::HOPELESS,
-                tp_new,
-                slot_new,
-                Some(slot_new_args),
-            ),
             (
                 "__init__",
                 crate::gateway::HOPELESS,
@@ -5731,7 +5736,7 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     };
     for (dunder, arity, slot, wrapper, call_args) in scalars {
         if !slot.is_null() && !is_interpreter_slot(slot) {
-            publish_with_args(ns, dunder, arity, slot, wrapper, call_args);
+            publish_with_args(reload(), dunder, arity, slot, wrapper, call_args);
         }
     }
     // `slotdefs` carries `TPSLOT(__setattr__, tp_setattr, NULL, NULL, "")` and
@@ -5740,21 +5745,27 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     // here resolves the dunder instead, so the fallback is a wrapper.
     unsafe {
         if (*tp).tp_getattro.is_null() && !(*tp).tp_getattr.is_null() {
-            publish(ns, "__getattribute__", 2, (*tp).tp_getattr, slot_getattr);
+            publish(
+                reload(),
+                "__getattribute__",
+                2,
+                (*tp).tp_getattr,
+                slot_getattr,
+            );
         }
         if (*tp).tp_setattro.is_null() && !(*tp).tp_setattr.is_null() {
-            publish(ns, "__setattr__", 3, (*tp).tp_setattr, slot_setattr);
-            publish(ns, "__delattr__", 2, (*tp).tp_setattr, slot_delattr);
+            publish(reload(), "__setattr__", 3, (*tp).tp_setattr, slot_setattr);
+            publish(reload(), "__delattr__", 2, (*tp).tp_setattr, slot_delattr);
         }
     }
     // The deletion shares its slot with the assignment above and goes in with
     // it, there being no spelling for a type that has only one of them.
     let descr_set = unsafe { (*tp).tp_descr_set };
     if !descr_set.is_null() && !is_interpreter_slot(descr_set) {
-        publish(ns, "__delete__", 2, descr_set, slot_descr_delete);
+        publish(reload(), "__delete__", 2, descr_set, slot_descr_delete);
     }
     if unsafe { !(*tp).tp_richcompare.is_null() } {
-        install_comparisons(ns, tp);
+        install_comparisons(reload(), tp);
     }
     let asynchronous: [(
         &'static str,
@@ -5767,10 +5778,10 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     ];
     for (dunder, pick, wrapper) in asynchronous {
         if !pick(tp).is_null() {
-            publish(ns, dunder, 1, pick(tp), wrapper);
+            publish(reload(), dunder, 1, pick(tp), wrapper);
         }
     }
-    install_protocols(ns, tp);
+    install_protocols(reload(), tp);
 
     let mut index = 0isize;
     while unsafe {
@@ -5870,10 +5881,35 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
         );
     }
 
-    if unsafe { !(*tp).tp_doc.is_null() } {
-        let doc = text_or_none(unsafe { (*tp).tp_doc });
-        store_absent(reload(), "__doc__", doc);
+    if let Some((doc, _)) = type_doc(tp) {
+        let w_doc = pyre_object::w_str_new_managed(&doc);
+        store_absent(reload(), "__doc__", w_doc);
     }
+    // `PyType_FromModuleAndSpec` names the module of a heap type in its
+    // dict. A static type answers `__module__` from `tp_name`.
+    if is_heap_type(tp)
+        && let Some((module, _)) = type_name_of(tp).rsplit_once('.')
+    {
+        let w_module = pyre_object::w_str_new_managed(module);
+        store_absent(reload(), "__module__", w_module);
+    }
+}
+
+/// `tp_doc` as `extract_doc` and `extract_txtsig` split it: the text a program
+/// reads, and the signature in front of it.
+fn type_doc(tp: *mut CPyTypeObject) -> Option<(String, Option<String>)> {
+    let (raw, name) = unsafe {
+        if (*tp).tp_doc.is_null() {
+            return None;
+        }
+        (
+            std::ffi::CStr::from_ptr((*tp).tp_doc).to_string_lossy(),
+            std::ffi::CStr::from_ptr((*tp).tp_name).to_string_lossy(),
+        )
+    };
+    let doc = super::methodobject::extract_doc(&raw, &name).unwrap_or("");
+    let signature = super::methodobject::extract_txtsig(&raw, &name);
+    Some((doc.to_owned(), signature.map(str::to_owned)))
 }
 
 // ── `tp_getattro`, `tp_setattro` and the descriptor slots ───────────────
@@ -6414,9 +6450,8 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             "PyType_Ready(): the type has no tp_name",
         ));
     }
-    // The qualified name is handed on whole: `make_builtin_type_with_base`
-    // publishes the leading component as the type's `__module__`, which is
-    // where `tp_name`'s prefix is meant to end up.
+    // The qualified name is handed on whole: a static type answers `__module__`
+    // from its prefix.
 
     let w_metatype = resolve_metatype(
         tp,
@@ -6534,6 +6569,23 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             );
         }
     };
+    // `W_PyCTypeObject.__init__`: `w_doc` answers `__doc__` of a static type,
+    // whatever its dict says.
+    if let Some((doc, signature)) = type_doc(tp) {
+        let w_doc = match doc.is_empty() {
+            true => pyre_object::w_none(),
+            false => pyre_object::w_str_new_managed(&doc),
+        };
+        let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+        unsafe {
+            if !is_heap_type(tp) {
+                pyre_object::typeobject::w_type_set_w_doc(w_type, w_doc);
+            }
+            if let Some(signature) = signature {
+                pyre_object::w_type_set_text_signature(w_type, &signature);
+            }
+        }
+    }
     // `W_TypeObject.ready` publishes the type through `base.__subclasses__()`,
     // so it runs after every flag above is written.
     if !unsafe {

@@ -118,4 +118,44 @@ eq('supplied value', m.Filled.extra, 'supplied')
 m.set_on_type_dict(m.Filled, 'extra', 'replaced')
 eq('supplied value replaced', m.Filled().extra, 'replaced')
 
+# ── the entries the type adds for itself ───────────────────────────────
+
+for kind, in_dict in (
+    (m.Subject, True), (m.Slotted, False), (m.Child, False), (m.Bare, False),
+):
+    label = kind.__name__
+    eq('%s has __module__' % label, '__module__' in kind.__dict__, in_dict)
+    eq('%s.__module__' % label, kind.__module__, 'cpyext_type_dict')
+eq('a static type names no module for an instance',
+   hasattr(m.Slotted(), '__module__'), False)
+eq('supplied __module__', (m.Filled.__dict__['__module__'], m.Filled.__module__),
+   ('supplied', 'cpyext_type_dict'))
+
+for kind, entry in (
+    (m.Subject, 'documented'), (m.Slotted, 'documented'), (m.Filled, 'supplied'),
+):
+    label = kind.__name__
+    eq('%s doc entry' % label, kind.__dict__['__doc__'], entry)
+    eq('%s.__doc__' % label, kind.__doc__, 'documented')
+    eq('%s.__text_signature__' % label, kind.__text_signature__, '(x, /)')
+
+new = m.Slotted.__dict__['__new__']
+eq('kind of __new__', type(new).__name__, 'builtin_function_or_method')
+eq('__new__ is the entry', new is m.Slotted.__new__, True)
+eq('__new__ belongs to the type', new.__self__ is m.Slotted, True)
+eq('__new__ builds', type(new(m.Slotted)) is m.Slotted, True)
+eq('__new__ builds a subtype', type(new(m.Bare)) is m.Bare, True)
+for args, want in (
+    ((), 'cpyext_type_dict.Slotted.__new__(): not enough arguments'),
+    ((3,), 'cpyext_type_dict.Slotted.__new__(X): X is not a type object (int)'),
+    ((int,), 'cpyext_type_dict.Slotted.__new__(int): '
+             'int is not a subtype of cpyext_type_dict.Slotted'),
+):
+    try:
+        new(*args)
+    except TypeError as exc:
+        eq('__new__%r' % (args,), str(exc), want)
+    else:
+        raise AssertionError('__new__%r did not raise' % (args,))
+
 print('cpyext-type-dict-ok')
