@@ -58490,8 +58490,7 @@ fn niche_option_transparent_newtype_over_raw_ptr_stays_tagged() {
 /// `h` is a function-local primitive, so that address is
 /// `rffi.scoped_alloc` / `lltype.malloc(flavor='raw')`: one Char-varsize
 /// cell for the storage scope (`jtransform.py` `_rewrite_raw_malloc` /
-/// `OS_RAW_MALLOC_VARSIZE_CHAR`). A per-call `Tuple<i64>` spill was the
-/// pre-#2491 shape.
+/// `OS_RAW_MALLOC_VARSIZE_CHAR`).
 #[test]
 fn raw_scalar_coerced_mut_borrow_spills_the_word() {
     for coerce in [RawScalarCoerce::RawMutDeref, RawScalarCoerce::PtrToPtr] {
@@ -58662,13 +58661,6 @@ fn assert_coerced_raw_scalar_spill(graph: &FunctionGraph, coerce: RawScalarCoerc
         length_n,
         Some(8),
         "{coerce:?}: i64 cell is eight bytes\n{dump}"
-    );
-    assert!(
-        ops.iter().all(|op| !matches!(
-            &op.kind,
-            OpKind::RawMalloc { owner, .. } if owner == super::address::RAW_SCALAR_SPILL_OWNER
-        )),
-        "{coerce:?}: the local is not a per-call Tuple<i64> spill\n{dump}"
     );
     let malloc_block = graph
         .blocks
@@ -89742,14 +89734,7 @@ fn mem_zeroed_opaque(def_id: u64, output: serde_json::Value) -> serde_json::Valu
 }
 
 fn is_struct_cell_malloc(kind: &OpKind) -> bool {
-    match kind {
-        OpKind::RawMalloc {
-            owner,
-            length: None,
-            ..
-        } if owner != super::address::RAW_SCALAR_SPILL_OWNER => true,
-        _ => false,
-    }
+    matches!(kind, OpKind::RawMalloc { length: None, .. })
 }
 
 fn assert_one_raw_struct_cell<'a>(graph: &'a FunctionGraph, zero: bool) -> (&'a Variable, &'a str) {

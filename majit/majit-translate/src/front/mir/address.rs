@@ -5,13 +5,10 @@ use super::*;
 use majit_charon_reader::ullbc::{FunDecl, TypeDeclKind};
 use std::collections::HashMap;
 
-/// Spill allocation for one borrowed primitive passed to a raw
-/// scalar pointer. `Tuple<i64>` is one signed field: size 8, align 8,
-/// raw gckind (`StructLayout::from_type_strings`).
-pub(in crate::front::mir) const RAW_SCALAR_SPILL_OWNER: &str = "Tuple<i64>";
+/// Widest primitive one raw scalar cell holds.
 pub(in crate::front::mir) const RAW_SCALAR_SPILL_BYTES: usize = 8;
-/// Char-varsize cell for a function-local primitive whose address is
-/// taken as a raw scalar pointer. `jtransform.py` `_rewrite_raw_malloc`
+/// Char-varsize cell for a primitive whose address is taken as a raw
+/// scalar pointer: a local's storage scope, or one call. `jtransform.py` `_rewrite_raw_malloc`
 /// emits `OS_RAW_MALLOC_VARSIZE_CHAR`; `virtualize.py`
 /// `make_virtual_raw_memory` deletes it in traces. The same TYPE as
 /// `ll_slice_len_slot_new`.
@@ -51,8 +48,7 @@ pub(in crate::front::mir) struct RawScalarBorrowSpill {
 pub(in crate::front::mir) struct RawScalarReload {
     pub(in crate::front::mir) ptr: Variable,
     pub(in crate::front::mir) copy_out: bool,
-    /// Per-call `Tuple<i64>` spill. A function-scoped Char-varsize cell
-    /// is freed at `StorageDead` / function exit instead.
+    /// Per-call cell. A function-scoped one is freed at `StorageDead` / function exit instead.
     pub(in crate::front::mir) free: bool,
     /// Borrowed place, after peeling `&mut *p` reborrows. `None` when
     /// the borrow temporary has more than one referent. Aliases of one
@@ -173,11 +169,6 @@ pub(in crate::front::mir) fn emit_raw_struct_cell_malloc(
         kind: OpKind::raw_malloc_with_flags(owner, None, zero, true, false, Vec::new(), None),
     });
     ptr
-}
-
-/// Spill `Tuple<i64>` owner used when TYPE is absent on a per-call cell.
-pub(crate) fn is_raw_scalar_spill_owner(owner: &str) -> bool {
-    owner == RAW_SCALAR_SPILL_OWNER
 }
 
 pub(in crate::front::mir) fn emit_raw_cell_store(
@@ -611,7 +602,7 @@ fn residual_shared_integer_key_is_word(
     false
 }
 
-/// One-word Copy value the residual ABI can store in a `Tuple<i64>`
+/// One-word Copy value the residual ABI can store in a raw scalar
 /// cell: a Charon primitive, or a `repr(transparent)` handle of one
 /// word. A Charon `&` / `*const` is an address and is not this.
 fn tyref_is_residual_scalar_word(
@@ -4320,11 +4311,7 @@ impl<'a> Lowering<'a> {
             let Some((arg_ty, arg_size, _)) = arg_descr else {
                 continue;
             };
-            // `Tuple<i64>` is the spill allocation: one signed field,
-            // 8 bytes, align 8, raw gckind. `CallControl::struct_layout_for`
-            // synthesizes that layout, and `jtransform.py`
-            // `_rewrite_raw_malloc` residualizes `ll_raw_malloc_fixedsize`.
-            // A wider pointee (128-bit) never reaches
+            // The cell is `raw_malloc_varsize_char(itemsize)`. A wider pointee (128-bit) never reaches
             // [`raw_scalar_address_value_type`].
             if itemsize == 0
                 || itemsize > RAW_SCALAR_SPILL_BYTES
@@ -4766,37 +4753,17 @@ impl<'a> Lowering<'a> {
                 });
                 continue;
             }
-            // Call-scoped `Tuple<i64>` (`RAW_SCALAR_SPILL_OWNER`): same
-            // owner main uses. The pointer is still a raw address
-            // (`lltype.malloc(flavor='raw')`); `Unknown` would bank as
-            // `'r'` and `assembler.py` `raw_store` would reject the base.
-            let ptr = self
-                .graph
-                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(ptr.clone()),
-                kind: OpKind::raw_malloc(RAW_SCALAR_SPILL_OWNER, false, None),
-            });
-            mark_raw_scalar_spill_var(&ptr);
-            let offset = self
-                .graph
-                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(offset.clone()),
-                kind: OpKind::ConstInt(0),
-            });
+            let ptr = emit_raw_cell_malloc(&mut self.graph, bb_id, group.itemsize);
             let word = self.raw_cell_copy_in_word(bb_id, group.word, group.place.as_ref());
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: None,
-                kind: OpKind::RawStore {
-                    base: ptr.clone(),
-                    offset,
-                    value: word,
-                    item_ty: group.item_ty.clone(),
-                    itemsize: group.itemsize,
-                    is_item_signed: group.is_item_signed,
-                },
-            });
+            emit_raw_cell_store(
+                &mut self.graph,
+                bb_id,
+                ptr.clone(),
+                word,
+                group.item_ty.clone(),
+                group.itemsize,
+                group.is_item_signed,
+            );
             for index in group.indices {
                 replacements.push((index, ptr.clone()));
             }
