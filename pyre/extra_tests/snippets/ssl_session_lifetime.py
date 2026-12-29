@@ -884,4 +884,65 @@ for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                 assert to_client.pending == 0, case
                 assert outcome(client.read, 1) == (ssl.SSLWantReadError, None), case
 
+# A record that cannot be read names the reason. A peer that does not speak TLS
+# is not sent an alert.
+UNREADABLE = (
+    (b"GET / HTTP/1.0\r\n\r\n", "HTTP_REQUEST", False),
+    (b"POST / HTTP/1.0\r\n\r\n", "HTTP_REQUEST", False),
+    (b"CONNECT localhost:443 HTTP/1.0\r\n\r\n", "HTTPS_PROXY_REQUEST", False),
+    (b"HTTP/1.0 200 OK\r\n\r\n", "WRONG_VERSION_NUMBER", False),
+    (b"\x16\x05\x03\x00\x05abcde", "WRONG_VERSION_NUMBER", False),
+    (b"\x63\x03\x03\x00\x05abcde", "UNEXPECTED_MESSAGE", True),
+    (b"\x17\x03\x03\x00\x05abcde", "UNEXPECTED_MESSAGE", True),
+    (b"\x16\x03\x03\xff\xffab", "RECORD_LAYER_FAILURE", True),
+)
+for server_first in (False, True):
+    for junk, reason, alerted in UNREADABLE:
+        client, server, *bios = bio_pair(client_side(), server_side())
+        to_client, from_client, to_server, from_server = bios
+        assert outcome(client.do_handshake) == (ssl.SSLWantReadError, None)
+        from_client.read()
+        connection, incoming, outgoing = (
+            (server, to_server, from_server) if server_first
+            else (client, to_client, from_client)
+        )
+        incoming.write(junk)
+        case = server_first, junk
+        assert outcome(connection.do_handshake) == (ssl.SSLError, reason), case
+        assert (outgoing.read()[:1] == b"\x15") == alerted, case
+
+# `unwrap` does not drop data that nobody has read, and nothing is written after
+# it.
+for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+    for sizes, taken in (((10,), 4), ((10,), 10), ((10, 20), 10), ((10, 20), 4)):
+        for closed in (False, True):
+            context = client_side()
+            context.maximum_version = version
+            client, server, *bios = bio_pair(context, server_side())
+            assert exchange(client, server, *bios) == {}
+            to_client, from_client, to_server, from_server = bios
+            assert outcome(client.read, 1) == (ssl.SSLWantReadError, None)
+            for size in sizes:
+                server.write(b"x" * size)
+            if closed:
+                assert outcome(server.unwrap) == (ssl.SSLWantReadError, None)
+            to_client.write(from_server.read())
+            assert len(client.read(taken)) == taken
+            case = version, sizes, taken, closed
+            if taken < sum(sizes):
+                assert outcome(client.unwrap) == (
+                    ssl.SSLError, "APPLICATION_DATA_AFTER_CLOSE_NOTIFY"), case
+                assert client.pending() == 0, case
+                assert outcome(client.read, 1) == (ssl.SSLEOFError, None), case
+                assert outcome(client.write, b"x") == (ssl.SSLEOFError, None), case
+                continue
+            if closed:
+                assert client.unwrap() is None, case
+            else:
+                assert outcome(client.unwrap) == (ssl.SSLWantReadError, None), case
+            assert outcome(client.write, b"x") == (
+                ssl.SSLError, "PROTOCOL_IS_SHUTDOWN"), case
+            assert outcome(client.read, 1)[0] is (
+                ssl.SSLZeroReturnError if closed else ssl.SSLWantReadError), case
+
 print("OK")

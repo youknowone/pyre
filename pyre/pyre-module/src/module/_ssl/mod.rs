@@ -2212,8 +2212,10 @@ mod ssl_socket_methods {
                     }
                 }
                 PumpGoal::Shutdown => {
-                    if unsafe { pyre_native::ssl::connection_peer_closed(backend) } {
-                        return PumpExit::Done;
+                    match unsafe { pyre_native::ssl::connection_shutdown_answered(backend) } {
+                        Ok(true) => return PumpExit::Done,
+                        Ok(false) => {}
+                        Err(error) => return PumpExit::Rejected(error),
                     }
                 }
             }
@@ -2380,12 +2382,17 @@ mod ssl_socket_methods {
     ) -> Result<usize, pyre_interpreter::PyError> {
         get_socket(socket)?;
         reject_if_got_eof(socket)?;
-        if socket.shutdown_started.get() {
-            return Err(ssl_error("TLS/SSL connection has been closed"));
-        }
         ensure_connection(socket)?;
         let wait = &TransportWait::new(socket, Some("write"))?;
         let backend = socket.backend.get();
+        if socket.shutdown_started.get()
+            && !unsafe { pyre_native::ssl::connection_has_failed(backend) }
+        {
+            return Err(tls_error(
+                pyre_native::ssl::TLS_ERROR_SSL,
+                "[SSL: PROTOCOL_IS_SHUTDOWN] protocol is shutdown".to_string(),
+            ));
+        }
         // `SSL_write_ex` completes the handshake first.
         if unsafe { pyre_native::ssl::connection_is_handshaking(backend) } {
             drive_handshake(socket, wait)?;
@@ -2601,6 +2608,16 @@ mod ssl_socket_methods {
         let _ = flush_transport(socket, wait);
         latch_eof_code(socket, code);
         tls_error(code, message)
+    }
+
+    /// Whether the peer's close_notify has arrived; an error when data that
+    /// nobody read is in front of it.
+    fn shutdown_answered(
+        socket: &W_SSLSocket,
+        wait: &TransportWait,
+    ) -> Result<bool, pyre_interpreter::PyError> {
+        unsafe { pyre_native::ssl::connection_shutdown_answered(socket.backend.get()) }
+            .map_err(|error| rejection(socket, wait, error))
     }
 
     fn latch_eof_code(socket: &W_SSLSocket, code: i32) {
@@ -3303,7 +3320,7 @@ mod ssl_socket_methods {
                 // `SSLWantReadError` after `read()` saw close_notify.
                 // Other records may come before the close_notify, and
                 // `receive_transport` raises once the BIO is empty.
-                while !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
+                while !shutdown_answered(self, wait)? {
                     receive_transport(self, wait)?;
                 }
                 return Ok(w_none());
@@ -3348,7 +3365,7 @@ mod ssl_socket_methods {
                 // case too, but use the callback-aware transport helpers
                 // instead of the released pump -- which reads to the same
                 // record boundary.
-                while !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
+                while !shutdown_answered(self, wait)? {
                     receive_transport(self, wait)?;
                     flush_transport(self, wait)?;
                 }

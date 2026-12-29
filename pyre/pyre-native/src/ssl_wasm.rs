@@ -631,8 +631,8 @@ pub unsafe fn connection_send_close_notify(_connection: *mut TlsConnection) {}
 pub unsafe fn connection_pending_plaintext(_connection: *mut TlsConnection) -> usize {
     0
 }
-pub unsafe fn connection_peer_closed(_connection: *mut TlsConnection) -> bool {
-    false
+pub unsafe fn connection_shutdown_answered(_connection: *mut TlsConnection) -> TlsResult<bool> {
+    Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
 }
 pub unsafe fn connection_alpn(_connection: *const TlsConnection) -> Option<Vec<u8>> {
     None

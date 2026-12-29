@@ -4336,6 +4336,71 @@ fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
     rustls_error(error)
 }
 
+/// The reason that `ssl3_read_bytes` and the record methods raise for a record
+/// that is not acceptable, or `None` when the error is not about the record.
+/// `record` starts with the header of the refused record; `version` is `None`
+/// until a peer's hello was processed.
+fn record_reason(
+    error: &rustls::Error,
+    record: &[u8],
+    version: Option<rustls::ProtocolVersion>,
+    handshaking: bool,
+) -> Option<&'static str> {
+    use rustls::{ContentType, Error, InvalidMessage};
+    let foreign_version = record.get(1).is_some_and(|major| *major != 3);
+    let protected = version == Some(rustls::ProtocolVersion::TLSv1_3) || !handshaking;
+    Some(match error {
+        Error::InvalidMessage(
+            InvalidMessage::InvalidContentType | InvalidMessage::UnknownProtocolVersion,
+        ) => match version {
+            // `tls_any_validate_record_header`.
+            None if foreign_version => {
+                if [&b"GET "[..], b"POST ", b"HEAD ", b"PUT "]
+                    .iter()
+                    .any(|method| record.starts_with(method))
+                {
+                    "HTTP_REQUEST"
+                } else if record.starts_with(b"CONNE") {
+                    "HTTPS_PROXY_REQUEST"
+                } else {
+                    "WRONG_VERSION_NUMBER"
+                }
+            }
+            None => "UNEXPECTED_MESSAGE",
+            Some(_) if protected || foreign_version => "RECORD_LAYER_FAILURE",
+            Some(_) => "UNEXPECTED_RECORD",
+        },
+        Error::InvalidMessage(
+            InvalidMessage::MessageTooLarge | InvalidMessage::InvalidEmptyPayload,
+        )
+        | Error::DecryptError
+        | Error::PeerSentOversizedRecord => "RECORD_LAYER_FAILURE",
+        Error::InappropriateMessage {
+            got_type: ContentType::ApplicationData,
+            ..
+        } if version.is_some() && !protected => "UNEXPECTED_RECORD",
+        Error::InappropriateMessage { .. } | Error::InappropriateHandshakeMessage { .. } => {
+            "UNEXPECTED_MESSAGE"
+        }
+        _ => return None,
+    })
+}
+
+/// `SSL_AD_NO_ALERT`: a peer that does not speak TLS is not sent an alert.
+fn is_answered_with_alert(reason: Option<&str>) -> bool {
+    !matches!(
+        reason,
+        Some("HTTP_REQUEST" | "HTTPS_PROXY_REQUEST" | "WRONG_VERSION_NUMBER")
+    )
+}
+
+/// `[SSL: REASON] text`, with the text that `SSL_str_reasons` has for most
+/// reasons: the name in lower case.
+fn reason_error(reason: &str) -> (i32, String) {
+    let text = reason.to_ascii_lowercase().replace('_', " ");
+    (TLS_ERROR_SSL, format!("[SSL: {reason}] {text}"))
+}
+
 fn certificate_verify_message(code: i32) -> &'static str {
     match code {
         10 => "certificate has expired",
@@ -4555,12 +4620,26 @@ impl TlsConnection {
                 Ok(read) => read,
                 Err(error) => return Err(rustls_error(error)),
             };
+            let record = self.pending_received_tls_start;
             self.pending_received_tls_start += read;
             match inner.process_new_packets() {
                 Ok(state) => self.peer_sent_close_notify |= state.peer_has_closed(),
                 Err(error) => {
                     self.failed = true;
                     self.peer_sent_fatal_alert |= matches!(error, rustls::Error::AlertReceived(_));
+                    let reason = record_reason(
+                        &error,
+                        &self.pending_received_tls[record..],
+                        inner.protocol_version(),
+                        inner.is_handshaking(),
+                    );
+                    if !is_answered_with_alert(reason) {
+                        // rustls reads during a handshake only when it has
+                        // nothing to send, so this is its alert alone.
+                        inner
+                            .write_tls(&mut std::io::sink())
+                            .map_err(rustls_error)?;
+                    }
                     // Nothing is read after an error.
                     self.pending_received_tls.clear();
                     self.pending_received_tls_start = 0;
@@ -4573,12 +4652,13 @@ impl TlsConnection {
                             .and_then(|builder| builder.take_issuer_error()),
                         _ => None,
                     };
-                    return Err(match issuer_error {
-                        Some(code) => certificate_verify_error(
+                    return Err(match (issuer_error, reason) {
+                        (Some(code), _) => certificate_verify_error(
                             code,
                             certificate_verify_message(code).to_string(),
                         ),
-                        None => rustls_protocol_error(error),
+                        (None, Some(reason)) => reason_error(reason),
+                        (None, None) => rustls_protocol_error(error),
                     });
                 }
             }
@@ -4717,6 +4797,7 @@ impl TlsConnection {
             if read == 0 {
                 return Ok(());
             }
+            let record = self.pending_received_tls_start;
             self.pending_received_tls_start += read;
             match acceptor.accept() {
                 Ok(Some(accepted)) => {
@@ -4727,13 +4808,20 @@ impl TlsConnection {
                 }
                 Ok(None) => self.compact_received_tls(),
                 Err((error, mut alert)) => {
-                    let before = self.pending_tls.len();
-                    let _ = alert.write_all(&mut self.pending_tls);
-                    let chunk = self.pending_tls[before..].to_vec();
+                    let reason =
+                        record_reason(&error, &self.pending_received_tls[record..], None, true);
+                    let mut chunk = Vec::new();
+                    if reason == Some("UNEXPECTED_MESSAGE") {
+                        // rustls leaves this alert to its caller.
+                        chunk.extend_from_slice(&[21, 3, 3, 0, 2, 2, 10]);
+                    } else if is_answered_with_alert(reason) {
+                        alert.write_all(&mut chunk).map_err(rustls_error)?;
+                    }
+                    self.pending_tls.extend_from_slice(&chunk);
                     self.observe_records(true, &chunk);
                     self.acceptor = None;
                     self.failed = true;
-                    return Err(rustls_protocol_error(error));
+                    return Err(reason.map_or_else(|| rustls_protocol_error(error), reason_error));
                 }
             }
         }
@@ -5279,10 +5367,33 @@ pub unsafe fn connection_pending_plaintext(connection: *mut TlsConnection) -> us
         .unwrap_or(0)
 }
 
+/// Whether the peer has answered a close_notify of ours. Plaintext that nobody
+/// read ends the connection: `ssl3_read_bytes` refuses application data once
+/// `SSL_shutdown` reads for the answer.
+///
 /// # Safety
 /// `connection` must point to a live connection.
 #[inline(never)]
-pub unsafe fn connection_peer_closed(connection: *mut TlsConnection) -> bool {
+pub unsafe fn connection_shutdown_answered(connection: *mut TlsConnection) -> TlsResult<bool> {
+    let unread = unsafe { connection_pending_plaintext(connection) };
+    if unread != 0 {
+        use std::io::Read;
+        let connection = unsafe { &mut *connection };
+        connection.failed = true;
+        let active = connection.active_mut()?;
+        active
+            .reader()
+            .read_exact(&mut vec![0; unread])
+            .map_err(rustls_error)?;
+        return Err(reason_error("APPLICATION_DATA_AFTER_CLOSE_NOTIFY"));
+    }
+    Ok(unsafe { connection_peer_closed(connection) })
+}
+
+/// # Safety
+/// `connection` must point to a live connection.
+#[inline(never)]
+unsafe fn connection_peer_closed(connection: *mut TlsConnection) -> bool {
     let connection = unsafe { &mut *connection };
     if connection.peer_sent_close_notify {
         return true;
