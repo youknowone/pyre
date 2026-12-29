@@ -534,6 +534,16 @@ for reader in (0, 1):
     for callback in (False, True):
         read_first(reader, callback)
 
+# The memory for the result comes first: a read that cannot have it asks nothing
+# of the connection.
+client_context, server_context = contexts()
+client, _, bios = connections(client_context, server_context)
+assert raised(client.read, 1 << 62) == (MemoryError, "")
+assert raised(client.read, sys.maxsize) == (OverflowError, "byte string is too large")
+assert bios[1].pending == 0
+assert raised(client.read, 5)[0] is ssl.SSLWantReadError
+assert bios[1].pending > 0
+
 # A fatal alert of the peer is the reason of the error.
 for alert, reason in (
     (40, "SSLV3_ALERT_HANDSHAKE_FAILURE"),

@@ -608,10 +608,14 @@ pub unsafe fn connection_record_is_pending(_connection: *const TlsConnection) ->
 pub unsafe fn connection_record_written(_connection: *mut TlsConnection, _length: usize) -> bool {
     true
 }
+pub fn read_buffer(_size: usize) -> TlsResult<Vec<u8>> {
+    Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
+}
 pub unsafe fn connection_read_plain(
     _connection: *mut TlsConnection,
     _size: usize,
-) -> TlsResult<Vec<u8>> {
+    _output: &mut Vec<u8>,
+) -> TlsResult<()> {
     Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
 }
 pub unsafe fn connection_send_close_notify(_connection: *mut TlsConnection) {}

@@ -4538,27 +4538,31 @@ pub unsafe fn connection_record_written(connection: *mut TlsConnection, length: 
     done
 }
 
+/// The destination of a read of up to `size` bytes. A size that no allocator
+/// can satisfy raises rather than aborting, and `connection_read_plain` does
+/// not grow the buffer. Reserving does not write to the memory.
+#[inline(never)]
+pub fn read_buffer(size: usize) -> TlsResult<Vec<u8>> {
+    let mut output = Vec::new();
+    if output.try_reserve_exact(size).is_err() {
+        return Err((TLS_ERROR_NO_MEMORY, String::new()));
+    }
+    Ok(output)
+}
+
+/// Move up to `size` bytes of plaintext into `output`, a buffer that
+/// [`read_buffer`] made for that size.
+///
 /// # Safety
 /// `connection` must point to a live connection.
 #[inline(never)]
 pub unsafe fn connection_read_plain(
     connection: *mut TlsConnection,
     size: usize,
-) -> TlsResult<Vec<u8>> {
+    output: &mut Vec<u8>,
+) -> TlsResult<()> {
     use std::io::Read;
     let connection = unsafe { &mut *connection };
-    // `_ssl__SSLSocket_read_impl` allocates the destination with
-    // `PyBytes_FromStringAndSize(NULL, len)` before it reaches `SSL_read`, so
-    // a length no allocator can satisfy raises rather than aborting.  The
-    // `resize` below cannot grow past what this reserved, so it cannot abort
-    // either.  It also comes before the queued records are fed in: those
-    // advance the read cursor and latch the peer's close/alert state, and a
-    // refused reservation must not consume them.  Reserving does not write to
-    // the memory.
-    let mut output: Vec<u8> = Vec::new();
-    if output.try_reserve_exact(size).is_err() {
-        return Err((TLS_ERROR_NO_MEMORY, String::new()));
-    }
     connection.process_received_tls()?;
     let active = connection.active_mut()?;
     // `SSL_read` writes the plaintext it has and leaves the rest of the
@@ -4569,8 +4573,11 @@ pub unsafe fn connection_read_plain(
         Ok(state) => state.plaintext_bytes_to_read().max(1),
         Err(_) => size,
     };
+    output.clear();
     output.resize(size.min(buffered), 0);
-    match active.reader().read(&mut output) {
+    let result = active.reader().read(output);
+    output.truncate(*result.as_ref().unwrap_or(&0));
+    match result {
         // A clean close_notify is EOF at the Python stream layer. CPython's
         // SSL_read wrapper returns b"" here; SSLZeroReturnError is reserved
         // for lower-level error reporting paths, not ordinary recv().
@@ -4581,12 +4588,9 @@ pub unsafe fn connection_read_plain(
             if size != 0 {
                 connection.peer_sent_close_notify = true;
             }
-            Ok(Vec::new())
+            Ok(())
         }
-        Ok(read) => {
-            output.truncate(read);
-            Ok(output)
-        }
+        Ok(_) => Ok(()),
         // A session the peer ended with a fatal alert has no more plaintext
         // coming, and `SSL_read` answers `SSL_ERROR_ZERO_RETURN` from
         // `SSL_RECEIVED_SHUTDOWN` rather than asking the transport again.
@@ -4597,7 +4601,7 @@ pub unsafe fn connection_read_plain(
             if error.kind() == std::io::ErrorKind::WouldBlock
                 && connection.peer_sent_fatal_alert =>
         {
-            Ok(Vec::new())
+            Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err((
             TLS_ERROR_WANT_READ,

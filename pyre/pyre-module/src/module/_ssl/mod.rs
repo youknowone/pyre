@@ -2023,7 +2023,7 @@ mod ssl_socket_methods {
                 match pump(backend, fd, &mut [], PumpGoal::Flush, unsafe {
                     &mut *socket.record.get()
                 }) {
-                    PumpExit::Done(_) => return Ok(()),
+                    PumpExit::Done => return Ok(()),
                     PumpExit::Interrupted => {
                         pyre_interpreter::module::signal::interp_signal::checksignals_now()?
                     }
@@ -2073,11 +2073,12 @@ mod ssl_socket_methods {
     }
 
     /// What a released run is driving toward.
-    enum PumpGoal {
+    enum PumpGoal<'a> {
         /// Complete the handshake.
         Handshake,
-        /// Produce up to this many bytes of plaintext.
-        Read(usize),
+        /// Produce up to this many bytes of plaintext, in a buffer that has
+        /// room for them.
+        Read(usize, &'a mut Vec<u8>),
         /// Put every record rustls has queued on the wire.
         Flush,
         /// Exchange close_notify records until the peer has answered ours.
@@ -2086,9 +2087,8 @@ mod ssl_socket_methods {
 
     /// Why a released run gave the interpreter back.
     enum PumpExit {
-        /// The goal is met.  `Read` carries the plaintext it produced; the
-        /// other two carry nothing.
-        Done(Vec<u8>),
+        /// The goal is met.
+        Done,
         /// A server has parsed ClientHello and is waiting for
         /// `configure_accepted_server`, which runs Python.
         NeedsConfig,
@@ -2123,7 +2123,7 @@ mod ssl_socket_methods {
         backend: *mut pyre_native::ssl::TlsConnection,
         fd: pyre_interpreter::rsocket_rffi::Socket,
         buf: &mut [u8],
-        goal: PumpGoal,
+        mut goal: PumpGoal<'_>,
         record: &mut RecordCursor,
     ) -> PumpExit {
         use crate::module::_socket::interp_socket::{socket_recv_raw, socket_send_raw};
@@ -2164,7 +2164,7 @@ mod ssl_socket_methods {
                     // finish. `SSL_read` does not depend on it: a peer that
                     // is writing too may read only once we have.
                     Err(code)
-                        if matches!(goal, PumpGoal::Read(_))
+                        if matches!(goal, PumpGoal::Read(..))
                             && error_is_would_block(code)
                             && !unsafe { pyre_native::ssl::connection_is_handshaking(backend) } =>
                     {
@@ -2173,26 +2173,27 @@ mod ssl_socket_methods {
                     Err(code) => return PumpExit::Failed { write: true, code },
                 }
             }
-            match goal {
-                PumpGoal::Flush => return PumpExit::Done(Vec::new()),
+            match &mut goal {
+                PumpGoal::Flush => return PumpExit::Done,
                 PumpGoal::Handshake => {
                     if !unsafe { pyre_native::ssl::connection_is_handshaking(backend) } {
-                        return PumpExit::Done(Vec::new());
+                        return PumpExit::Done;
                     }
                     if unsafe { pyre_native::ssl::connection_waiting_for_server_config(backend) } {
                         return PumpExit::NeedsConfig;
                     }
                 }
-                PumpGoal::Read(size) => {
-                    match unsafe { pyre_native::ssl::connection_read_plain(backend, size) } {
-                        Ok(data) => return PumpExit::Done(data),
+                PumpGoal::Read(size, output) => {
+                    match unsafe { pyre_native::ssl::connection_read_plain(backend, *size, output) }
+                    {
+                        Ok(()) => return PumpExit::Done,
                         Err((code, _)) if code == pyre_native::ssl::TLS_ERROR_WANT_READ => {}
                         Err(error) => return PumpExit::Rejected(error),
                     }
                 }
                 PumpGoal::Shutdown => {
                     if unsafe { pyre_native::ssl::connection_peer_closed(backend) } {
-                        return PumpExit::Done(Vec::new());
+                        return PumpExit::Done;
                     }
                 }
             }
@@ -2323,7 +2324,7 @@ mod ssl_socket_methods {
                 match pump(backend, fd, &mut pump_buffer, PumpGoal::Handshake, unsafe {
                     &mut *socket.record.get()
                 }) {
-                    PumpExit::Done(_) => {
+                    PumpExit::Done => {
                         settle_received_tls(socket)?;
                         return Ok(());
                     }
@@ -2408,12 +2409,18 @@ mod ssl_socket_methods {
         length: usize,
     ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
         get_socket(socket)?;
-        reject_if_got_eof(socket)?;
-        if length == 0 {
-            return Ok(w_bytes_from_bytes(&[]));
+        // The destination comes before anything is asked of the connection.
+        if !pyre_object::bytesobject::bytes_length_fits(length) {
+            return Err(pyre_interpreter::PyError::overflow_error(
+                "byte string is too large",
+            ));
         }
-        let data = read_plaintext(socket, length)?;
-        Ok(w_bytes_from_bytes(&data))
+        let mut output = tls_result(pyre_native::ssl::read_buffer(length))?;
+        reject_if_got_eof(socket)?;
+        if length != 0 {
+            read_plaintext(socket, length, &mut output)?;
+        }
+        Ok(w_bytes_from_bytes(&output))
     }
 
     /// `_SSLSocket._read_buf`: the export ends after `_read_buf_mem`, and
@@ -2475,7 +2482,8 @@ mod ssl_socket_methods {
         if size == 0 {
             return Ok(0);
         }
-        let data = read_plaintext(socket, size)?;
+        let mut data = tls_result(pyre_native::ssl::read_buffer(size))?;
+        read_plaintext(socket, size, &mut data)?;
         let target = unsafe { buffer.refresh_mut_slice() }?;
         target[..data.len()].copy_from_slice(&data);
         Ok(data.len())
@@ -2485,14 +2493,15 @@ mod ssl_socket_methods {
     fn read_plaintext(
         socket: &W_SSLSocket,
         size: usize,
-    ) -> Result<Vec<u8>, pyre_interpreter::PyError> {
+        output: &mut Vec<u8>,
+    ) -> Result<(), pyre_interpreter::PyError> {
         let wait = &TransportWait::new(socket, Some("read"))?;
         ensure_connection(socket)?;
         // `SSL_read_ex` completes the handshake first.
         if unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
             drive_handshake(socket, wait)?;
         }
-        let data = if let Some((transport, fd)) = pump_transport(socket)? {
+        if let Some((transport, fd)) = pump_transport(socket)? {
             // `SSL_read` under one `PySSL_BEGIN_ALLOW_THREADS`: the
             // plaintext drain, the transport read and the record parsing
             // all run in the released region, so a caller waiting for the
@@ -2507,12 +2516,16 @@ mod ssl_socket_methods {
             let mut buf = vec![0u8; 32 * 1024];
             let backend = socket.backend.get();
             loop {
-                match pump(backend, fd, &mut buf, PumpGoal::Read(size), unsafe {
-                    &mut *socket.record.get()
-                }) {
-                    PumpExit::Done(data) => {
+                match pump(
+                    backend,
+                    fd,
+                    &mut buf,
+                    PumpGoal::Read(size, output),
+                    unsafe { &mut *socket.record.get() },
+                ) {
+                    PumpExit::Done => {
                         settle_received_tls(socket)?;
-                        break data;
+                        break;
                     }
                     PumpExit::NeedsConfig => {
                         // The events the acceptor observed belong to the
@@ -2539,9 +2552,10 @@ mod ssl_socket_methods {
             }
         } else {
             loop {
-                match unsafe { pyre_native::ssl::connection_read_plain(socket.backend.get(), size) }
-                {
-                    Ok(data) => break data,
+                match unsafe {
+                    pyre_native::ssl::connection_read_plain(socket.backend.get(), size, output)
+                } {
+                    Ok(()) => break,
                     Err((code, _)) if code == pyre_native::ssl::TLS_ERROR_WANT_READ => {
                         receive_transport(socket, wait)?;
                         // As in `pump`, a write that could not finish does
@@ -2558,7 +2572,7 @@ mod ssl_socket_methods {
                     }
                 }
             }
-        };
+        }
         // PyPy `_cffi_ssl._stdssl._SSLSocket._read` distinguishes the
         // two clean-close states through `SSL_get_shutdown`: a peer-only
         // `SSL_RECEIVED_SHUTDOWN` is stream EOF and returns zero bytes,
@@ -2567,13 +2581,13 @@ mod ssl_socket_methods {
         // and falls through to `pyssl_error`, which raises
         // `SSLZeroReturnError`.  rustls reports both as `Ok(0)`, so retain
         // the same distinction with the object-owned shutdown flag.
-        if data.is_empty() && socket.shutdown_started.get() {
+        if output.is_empty() && socket.shutdown_started.get() {
             return Err(tls_error(
                 pyre_native::ssl::TLS_ERROR_ZERO_RETURN,
                 "TLS/SSL connection has been closed (EOF)".to_string(),
             ));
         }
-        Ok(data)
+        Ok(())
     }
 
     fn latch_eof_code(socket: &W_SSLSocket, code: i32) {
@@ -2624,7 +2638,7 @@ mod ssl_socket_methods {
                 tls_error(want, message.to_string())
             }
             PumpExit::Rejected((code, message)) => tls_error(code, message),
-            PumpExit::Done(_) | PumpExit::NeedsConfig | PumpExit::Interrupted => {
+            PumpExit::Done | PumpExit::NeedsConfig | PumpExit::Interrupted => {
                 unreachable!("the caller answers every exit that is not a transport failure")
             }
         }
@@ -3291,7 +3305,7 @@ mod ssl_socket_methods {
                         PumpGoal::Shutdown,
                         unsafe { &mut *self.record.get() },
                     ) {
-                        PumpExit::Done(_) => {
+                        PumpExit::Done => {
                             settle_received_tls(self)?;
                             break;
                         }
