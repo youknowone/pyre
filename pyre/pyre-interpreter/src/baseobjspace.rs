@@ -16076,6 +16076,9 @@ pub fn readonly_descr_attr_raise_is_stable(obj: PyObjectRef, name: &str) -> Opti
 /// per-class `GetSetProperty` descriptors and the instance-attribute store
 /// path.  `PY_NULL` means the name is not one this exception kind
 /// declares, so the caller falls back to the instance dict.
+// The `W_BaseException` getset setters; validation and message construction.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
 pub(crate) fn exception_attr_set(
     mut obj: PyObjectRef,
     name: &Wtf8,
@@ -16415,8 +16418,9 @@ pub fn object_setattr(
             instance_getclass(obj)
         } else {
             // For type objects pyre stores attributes in the type's own
-            // dict below; the descriptor walk uses the metaclass MRO so
-            // metatype-installed setters (e.g. on `type`) still fire.
+            // dict via `W_TypeObject.setdictvalue`; the descriptor walk uses
+            // the metaclass MRO so metatype-installed setters (e.g. on `type`)
+            // still fire.
             crate::typedef::r#type(obj).map_or(std::ptr::null_mut(), |p| p.as_ptr())
         };
         if w_type.is_null() {
@@ -16436,98 +16440,6 @@ pub fn object_setattr(
             None
         }
     };
-    // Type objects: store in the type's own namespace (class dict).
-    // PyPy: typeobject.py type.__setattr__ → w_type.dict_w[name] = w_value
-    unsafe {
-        if is_type(obj) {
-            // typeobject.py — only heap types may have their dict mutated.
-            // The name goes through `%R`, so a non-ASCII or quote-bearing one
-            // is escaped rather than wrapped in hand-written quotes, and the
-            // set and the delete refusal read alike.
-            if pyre_object::w_type_is_cpython_immutabletype(obj) {
-                return Err(PyError::type_error(format!(
-                    "cannot set {} attribute of immutable type '{}'",
-                    crate::display::format_wtf8_repr(name),
-                    w_type_get_name(obj)
-                )));
-            }
-            // typeobject.py's metadata setters update the heap type itself;
-            // they are not ordinary inherited class attributes.
-            if name == "__qualname__" {
-                if !crate::baseobjspace::isinstance_str_w(value) {
-                    return Err(PyError::type_error(format!(
-                        "can only assign string to {}.__qualname__, not '{}'",
-                        w_type_get_name(obj),
-                        crate::error::type_name_of(value)
-                    )));
-                }
-                pyre_object::w_type_set_qualname(obj, value);
-                mutated(obj, name);
-                return Ok(w_none());
-            }
-            if name == "__module__" {
-                pyre_object::with_roots!(obj, value => crate::type_dict_store_wtf8(obj, name, value));
-                pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__firstlineno__"));
-                mutated(obj, name);
-                return Ok(w_none());
-            }
-            if crate::type_dict_has_storage(obj) {
-                // CPython 3.14 type_set_annotations stores assignments in
-                // the per-type cache and disables the lazy annotate
-                // callable.  The value is intentionally not inherited via
-                // the MRO.
-                if name == "__annotations__" {
-                    return type_set_annotations(obj, value);
-                }
-                if name == "__annotate__" {
-                    return type_set_annotate(obj, value);
-                }
-                // typeobject.py descr_set__qualname__ stores the
-                // validated text in W_TypeObject.qualname; it never creates
-                // a class-dict entry.
-                if name == "__qualname__" {
-                    if !pyre_object::is_str(value) {
-                        return Err(PyError::type_error(format!(
-                            "can only assign string to {}.__qualname__, not '{}'",
-                            w_type_get_name(obj),
-                            object_functionstr_type_name(value),
-                        )));
-                    }
-                    pyre_object::w_type_set_qualname(obj, value);
-                    return Ok(w_none());
-                }
-                // typeobject.py descr_set___abstractmethods__ —
-                // evaluate truthiness BEFORE mutating the dict so a raising
-                // `__bool__` leaves the type unchanged (CPython
-                // type_set_abstractmethods).
-                let abstract_flag = if name == "__abstractmethods__" {
-                    Some(pyre_object::with_roots!(obj, value => is_true(value))?)
-                } else {
-                    None
-                };
-                // `descr__setattr__` ends in `w_obj.setdictvalue`.  For a
-                // heap type that is `W_TypeObject.setdictvalue`: `write_cell`
-                // absorbs an in-place update and skips `mutated()`.
-                if pyre_object::w_type_is_heaptype(obj) {
-                    pyre_object::with_roots!(obj => crate::objspace::std::classdict::type_setdictvalue_wtf8(
-                        obj,
-                        name,
-                        value,
-                    ))?;
-                } else {
-                    pyre_object::with_roots!(obj, value => crate::type_dict_store_wtf8(obj, name, value));
-                    // `mutated` can block on the subclasses lock, a
-                    // collection point; `obj` is read again below.
-                    pyre_object::with_roots!(obj => mutated(obj, name));
-                }
-                pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
-                if let Some(a) = abstract_flag {
-                    pyre_object::w_type_set_abstract(obj, a);
-                }
-                return Ok(w_none());
-            }
-        }
-    }
     // objectobject.py descr_set___class__
     if name == "__class__" {
         return descr_set___class__(obj, value);
@@ -16548,34 +16460,12 @@ pub fn object_setattr(
     //             return
     //         raiseattrerror(space, w_obj, name, w_descr)
     //
-    // The descriptor + type short-circuits above already handle the
-    // first half of this. What remains is `setdictvalue` + raiseattrerror,
-    // both at the function tail — the exception arms below emulate the
+    // The descriptor walk above is the first half.  Type and module stores
+    // live in `setdictvalue` (`W_TypeObject.setdictvalue`, `W_Root.setdictvalue`
+    // via `Module.getdict`).  The exception arms below emulate the
     // GetSetProperty descriptors of W_BaseException.typedef and so must
     // run before `setdictvalue`, like a descriptor `__set__` would.
     //
-    // Module objects: PyPy `module.py:Module` does not override
-    // `descr__setattr__`, so the call reaches `setdictvalue` (`W_Root.
-    // setdictvalue` → `Module.getdict` → `self.w_dict`) only after the
-    // data-descriptor walk above.  pyre's `getdict` does not surface the
-    // module dict, so store it explicitly here at the `setdictvalue`
-    // position — never before the descriptor walk, or a data descriptor
-    // on the module's type (e.g. the read-only `__dict__` getset) would
-    // be shadowed by the namespace store.  `setitem_str` is the generic
-    // dispatch: an exact `W_DictMultiObject` goes direct, a dict subclass
-    // (`moduledef.py` user-supplied `__builtins__`) routes through
-    // its `__setitem__`.  A module is neither an exception nor a property,
-    // so this early return is order-independent from the arms below; the
-    // shared `setdictvalue` for every other object stays at the tail.
-    unsafe {
-        if is_module(obj) {
-            let w_dict = pyre_object::w_module_get_w_dict(obj);
-            if !w_dict.is_null() {
-                setitem_str_wtf8(w_dict, name, value)?;
-                return Ok(w_none());
-            }
-        }
-    }
     // Exception instances accept arbitrary attribute writes —
     // `pypy/module/exceptions/interp_exceptions.py` declares
     // W_BaseException.typedef with `__dict__ = GetSetProperty(descr_get_dict)`,
@@ -16602,8 +16492,8 @@ pub fn object_setattr(
             return Ok(handled);
         }
     }
-    // descroperation.py:121-122 `if w_obj.setdictvalue(space, name, w_value):
-    // return` — exception extras land in the lazily allocated
+    // descroperation.py `if w_obj.setdictvalue(space, name, w_value): return`
+    // — exception extras land in the lazily allocated
     // `W_BaseException.w_dict` (interp_exceptions.py, 222-225) via
     // the `getdict` exception arm.
     if pyre_object::with_roots!(obj, w_name, w_descr_obj => setdictvalue(obj, name, value))? {
@@ -16970,6 +16860,106 @@ unsafe fn coerce_to_list_for_args(
     fixedview(value, -1)
 }
 
+/// The stores into a type that are not `W_TypeObject.setdictvalue`'s dict
+/// write: the metadata names, a type that is not a heap type, and the
+/// immutable-type refusal. `false` means that no arm took the name.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn type_setdictvalue_special(
+    mut obj: PyObjectRef,
+    name: &Wtf8,
+    mut value: PyObjectRef,
+) -> Result<bool, PyError> {
+    unsafe {
+        // typeobject.py — only heap types may have their dict mutated.
+        // The name goes through `%R`, so a non-ASCII or quote-bearing one
+        // is escaped rather than wrapped in hand-written quotes, and the
+        // set and the delete refusal read alike.
+        if pyre_object::w_type_is_cpython_immutabletype(obj) {
+            return Err(PyError::type_error(format!(
+                "cannot set {} attribute of immutable type '{}'",
+                crate::display::format_wtf8_repr(name),
+                w_type_get_name(obj)
+            )));
+        }
+        // typeobject.py's metadata setters update the heap type itself;
+        // they are not ordinary inherited class attributes.
+        if name == "__qualname__" {
+            if !crate::baseobjspace::isinstance_str_w(value) {
+                return Err(PyError::type_error(format!(
+                    "can only assign string to {}.__qualname__, not '{}'",
+                    w_type_get_name(obj),
+                    crate::error::type_name_of(value)
+                )));
+            }
+            pyre_object::w_type_set_qualname(obj, value);
+            mutated(obj, name);
+            return Ok(true);
+        }
+        if name == "__module__" {
+            pyre_object::with_roots!(obj, value => crate::type_dict_store_wtf8(obj, name, value));
+            pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__firstlineno__"));
+            mutated(obj, name);
+            return Ok(true);
+        }
+        if crate::type_dict_has_storage(obj) {
+            // CPython 3.14 type_set_annotations stores assignments in
+            // the per-type cache and disables the lazy annotate
+            // callable.  The value is intentionally not inherited via
+            // the MRO.
+            if name == "__annotations__" {
+                return type_set_annotations(obj, value).map(|_| true);
+            }
+            if name == "__annotate__" {
+                return type_set_annotate(obj, value).map(|_| true);
+            }
+            // typeobject.py descr_set___abstractmethods__ —
+            // evaluate truthiness BEFORE mutating the dict so a raising
+            // `__bool__` leaves the type unchanged (CPython
+            // type_set_abstractmethods).
+            let abstract_flag = if name == "__abstractmethods__" {
+                Some(pyre_object::with_roots!(obj, value => is_true(value))?)
+            } else {
+                None
+            };
+            // `descr__setattr__` ends in `w_obj.setdictvalue`.  For a
+            // heap type that is `W_TypeObject.setdictvalue`: `write_cell`
+            // absorbs an in-place update and skips `mutated()`.
+            if pyre_object::w_type_is_heaptype(obj) {
+                pyre_object::with_roots!(obj => crate::objspace::std::classdict::type_setdictvalue_wtf8(
+                    obj,
+                    name,
+                    value,
+                ))?;
+            } else {
+                pyre_object::with_roots!(obj, value => crate::type_dict_store_wtf8(obj, name, value));
+                // `mutated` can block on the subclasses lock, a
+                // collection point; `obj` is read again below.
+                pyre_object::with_roots!(obj => mutated(obj, name));
+            }
+            pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+            if let Some(a) = abstract_flag {
+                pyre_object::w_type_set_abstract(obj, a);
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn type_setdictvalue_is_plain(obj: PyObjectRef, name: &Wtf8) -> bool {
+    unsafe {
+        pyre_object::w_type_is_heaptype(obj)
+            && !pyre_object::w_type_is_cpython_immutabletype(obj)
+            && crate::type_dict_has_storage(obj)
+            && name != "__qualname__"
+            && name != "__module__"
+            && name != "__annotations__"
+            && name != "__annotate__"
+            && name != "__abstractmethods__"
+    }
+}
+
 /// baseobjspace.py W_Root.setdictvalue (default).
 ///
 /// ```python
@@ -16980,7 +16970,30 @@ unsafe fn coerce_to_list_for_args(
 ///         return True
 ///     return False
 /// ```
-pub fn setdictvalue(obj: PyObjectRef, name: &Wtf8, value: PyObjectRef) -> Result<bool, PyError> {
+pub fn setdictvalue(
+    mut obj: PyObjectRef,
+    name: &Wtf8,
+    mut value: PyObjectRef,
+) -> Result<bool, PyError> {
+    // typeobject.py W_TypeObject.setdictvalue; the names that
+    // `type_setdictvalue_is_plain` excludes are getsets of `type` upstream.
+    unsafe {
+        if is_type(obj) {
+            if type_setdictvalue_is_plain(obj, name) {
+                pyre_object::with_roots!(obj => crate::objspace::std::classdict::type_setdictvalue_wtf8(
+                    obj,
+                    name,
+                    value,
+                ))?;
+                pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+                return Ok(true);
+            }
+            if pyre_object::with_roots!(obj, value => type_setdictvalue_special(obj, name, value))?
+            {
+                return Ok(true);
+            }
+        }
+    }
     // mapdict.py `MapdictDictSupport.setdictvalue` overrides the
     // `W_Root` default above for every mapdict carrier:
     //
@@ -17000,6 +17013,7 @@ pub fn setdictvalue(obj: PyObjectRef, name: &Wtf8, value: PyObjectRef) -> Result
     if unsafe {
         crate::objspace::std::mapdict::has_mapdict_storage(obj)
             && !crate::objspace::std::mapdict::typedef_owns_dict(obj)
+            && !is_module(obj)
     } {
         let ok =
             unsafe { crate::objspace::std::mapdict::instance_node_setdictvalue(obj, name, value) };
@@ -17007,6 +17021,37 @@ pub fn setdictvalue(obj: PyObjectRef, name: &Wtf8, value: PyObjectRef) -> Result
             return Err(crate::runtime_ops::fetch_memory_error());
         }
         return Ok(ok);
+    }
+    setdictvalue_in_getdict(obj, name, value)
+}
+
+/// `W_Root.setdictvalue` for a receiver whose dict comes from `getdict`.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn setdictvalue_in_getdict(
+    obj: PyObjectRef,
+    name: &Wtf8,
+    value: PyObjectRef,
+) -> Result<bool, PyError> {
+    // Module objects: PyPy `module.py:Module` does not override
+    // `descr__setattr__`, so the call reaches `setdictvalue` (`W_Root.
+    // setdictvalue` → `Module.getdict` → `self.w_dict`) only after the
+    // data-descriptor walk.  pyre's `getdict` does not surface the
+    // module dict, so store it explicitly here at the `setdictvalue`
+    // position — never before the descriptor walk, or a data descriptor
+    // on the module's type (e.g. the read-only `__dict__` getset) would
+    // be shadowed by the namespace store.  `setitem_str` is the generic
+    // dispatch: an exact `W_DictMultiObject` goes direct, a dict subclass
+    // (`moduledef.py` user-supplied `__builtins__`) routes through
+    // its `__setitem__`.
+    unsafe {
+        if is_module(obj) {
+            let w_dict = pyre_object::w_module_get_w_dict(obj);
+            if !w_dict.is_null() {
+                setitem_str_wtf8(w_dict, name, value)?;
+                return Ok(true);
+            }
+        }
     }
     // `getdict` may allocate the instance dict.  A nursery receiver and
     // the stored value both relocate across that window, so they are
