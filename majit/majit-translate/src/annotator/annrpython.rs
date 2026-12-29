@@ -719,15 +719,23 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
         if self.committed.get() {
             // Subject leftovers stay; parked foreign work is re-inserted
             // if absent (`complete_helpers` / `MixLevelHelperAnnotator.finish_annotate`).
+            // A scope that left nothing pending puts the parked list back
+            // whole; the parked list can hold many empty generations.
+            // (`schedulependingblock` pads the list, so its length carries
+            // no meaning.)
             if let Some(parked) = self.parked_pending.take() {
                 if let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut() {
-                    while pending.len() < parked.len() {
-                        pending.push(IndexMap::new());
-                    }
-                    for (g, parked_gen) in parked.into_iter().enumerate() {
-                        for (k, v) in parked_gen {
-                            if !pending[g].contains_key(&k) {
-                                pending[g].insert(k, v);
+                    if pending.iter().all(IndexMap::is_empty) {
+                        *pending = parked;
+                    } else {
+                        while pending.len() < parked.len() {
+                            pending.push(IndexMap::new());
+                        }
+                        for (g, parked_gen) in parked.into_iter().enumerate() {
+                            for (k, v) in parked_gen {
+                                if !pending[g].contains_key(&k) {
+                                    pending[g].insert(k, v);
+                                }
                             }
                         }
                     }
@@ -5379,6 +5387,135 @@ mod tests {
             assert!(pending[0].contains_key(&added_key));
             assert_eq!(pending[0].len(), 2);
         }
+    }
+
+    #[test]
+    fn committed_subject_scope_keeps_leftovers_before_parked_work() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+
+        let leftover_only_graph = mk_graph("leftover_only", 0);
+        let leftover_only = leftover_only_graph.borrow().startblock.clone();
+        let leftover_only_key = BlockKey::of(&leftover_only);
+
+        let parked_shared_graph = mk_graph("parked_shared", 0);
+        let shared = parked_shared_graph.borrow().startblock.clone();
+        let shared_key = BlockKey::of(&shared);
+        let leftover_shared_graph = Rc::new(RefCell::new(FunctionGraph::new(
+            "leftover_shared",
+            shared.clone(),
+        )));
+
+        let parked_only_graph = mk_graph("parked_only", 0);
+        let parked_only = parked_only_graph.borrow().startblock.clone();
+        let parked_only_key = BlockKey::of(&parked_only);
+
+        {
+            let mut pending = ann.genpendingblocks.borrow_mut();
+            pending[0].insert(
+                shared_key.clone(),
+                (shared.clone(), Rc::clone(&parked_shared_graph)),
+            );
+            pending[0].insert(
+                parked_only_key.clone(),
+                (parked_only.clone(), Rc::clone(&parked_only_graph)),
+            );
+        }
+
+        {
+            let scope = ann.enter_subject_scope();
+            {
+                let mut pending = ann.genpendingblocks.borrow_mut();
+                pending[0].insert(
+                    leftover_only_key.clone(),
+                    (leftover_only.clone(), Rc::clone(&leftover_only_graph)),
+                );
+                pending[0].insert(
+                    shared_key.clone(),
+                    (shared.clone(), Rc::clone(&leftover_shared_graph)),
+                );
+            }
+            scope.commit();
+            drop(scope);
+        }
+
+        let pending = ann.genpendingblocks.borrow();
+        assert_eq!(pending.len(), 1);
+        let keys: Vec<_> = pending[0].keys().cloned().collect();
+        assert_eq!(
+            keys,
+            vec![
+                leftover_only_key.clone(),
+                shared_key.clone(),
+                parked_only_key.clone()
+            ],
+            "leftover keys stay first; parked keys that were absent append"
+        );
+        assert!(Rc::ptr_eq(
+            &pending[0].get(&leftover_only_key).unwrap().1,
+            &leftover_only_graph
+        ));
+        assert!(
+            Rc::ptr_eq(
+                &pending[0].get(&shared_key).unwrap().1,
+                &leftover_shared_graph
+            ),
+            "leftover value wins for a key present in both maps"
+        );
+        assert!(Rc::ptr_eq(
+            &pending[0].get(&parked_only_key).unwrap().1,
+            &parked_only_graph
+        ));
+    }
+
+    #[test]
+    fn committed_subject_scope_without_leftovers_restores_parked_generations() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+
+        let parked_g0_graph = mk_graph("parked_g0", 0);
+        let parked_g0 = parked_g0_graph.borrow().startblock.clone();
+        let parked_g0_key = BlockKey::of(&parked_g0);
+        parked_g0.borrow_mut().generation = Some(0);
+        ann.schedulependingblock(&parked_g0_graph, &parked_g0);
+
+        let parked_g3_graph = mk_graph("parked_g3", 0);
+        let parked_g3 = parked_g3_graph.borrow().startblock.clone();
+        let parked_g3_key = BlockKey::of(&parked_g3);
+        parked_g3.borrow_mut().generation = Some(3);
+        ann.schedulependingblock(&parked_g3_graph, &parked_g3);
+
+        {
+            let pending = ann.genpendingblocks.borrow();
+            assert_eq!(pending.len(), 4);
+            let keys0: Vec<_> = pending[0].keys().cloned().collect();
+            let keys3: Vec<_> = pending[3].keys().cloned().collect();
+            assert_eq!(keys0, vec![parked_g0_key.clone()]);
+            assert_eq!(keys3, vec![parked_g3_key.clone()]);
+            assert!(pending[1].is_empty());
+            assert!(pending[2].is_empty());
+        }
+
+        {
+            let scope = ann.enter_subject_scope();
+            scope.commit();
+            drop(scope);
+        }
+
+        let pending = ann.genpendingblocks.borrow();
+        assert_eq!(pending.len(), 4);
+        let keys0: Vec<_> = pending[0].keys().cloned().collect();
+        let keys3: Vec<_> = pending[3].keys().cloned().collect();
+        assert_eq!(keys0, vec![parked_g0_key.clone()]);
+        assert_eq!(keys3, vec![parked_g3_key.clone()]);
+        assert!(pending[1].is_empty());
+        assert!(pending[2].is_empty());
+        assert!(Rc::ptr_eq(
+            &pending[0].get(&parked_g0_key).unwrap().1,
+            &parked_g0_graph
+        ));
+        assert!(Rc::ptr_eq(
+            &pending[3].get(&parked_g3_key).unwrap().1,
+            &parked_g3_graph
+        ));
     }
 
     /// Uncommit must restore a raising graph to a never-annotated
