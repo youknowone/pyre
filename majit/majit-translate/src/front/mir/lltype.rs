@@ -23872,15 +23872,20 @@ fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass
 /// payload (`exceptiontransform.py` `create_exception_handling`), so its
 /// class is the class of every `Ok` source. An `Err` source is the raising
 /// path and contributes `s_ImpossibleValue`.
+///
+/// A `dont_look_inside` function has no jitcode: every call of it is the
+/// residual one, whose native `String` is converted to `STR`. It is `Str`
+/// whatever its body builds.
 pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     llbc: &Llbc,
     fd: &FunDecl,
     spec: crate::ErrorCarrierSpec<'_>,
+    dont_look_inside: &std::collections::HashSet<String>,
 ) -> bool {
     output_returns_rust_heap_string(&fd.signature.output, llbc, spec)
         && fd.has_unstructured_body()
         && matches!(
-            string_return_class_of(llbc, fd.def_id, spec),
+            string_return_class_of(llbc, fd.def_id, spec, dont_look_inside),
             StrReturnClass::Str
         )
 }
@@ -23915,6 +23920,7 @@ fn string_return_class_of(
     llbc: &Llbc,
     start_id: u64,
     spec: crate::ErrorCarrierSpec<'_>,
+    dont_look_inside: &std::collections::HashSet<String>,
 ) -> StrReturnClass {
     let mut worklist = string_return_closure(llbc, start_id, spec);
     if worklist.is_empty() {
@@ -23953,8 +23959,13 @@ fn string_return_class_of(
             let Some(fd) = llbc.fn_by_id(id) else {
                 continue;
             };
-            let (next, call_actuals) =
+            let (body_class, call_actuals) =
                 string_return_class_in_body(llbc, fd, &classes, &formal_seeds);
+            let next = if fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside) {
+                StrReturnClass::Str
+            } else {
+                body_class
+            };
             if classes.get(&id).copied() != Some(next) {
                 classes.insert(id, next);
                 changed = true;

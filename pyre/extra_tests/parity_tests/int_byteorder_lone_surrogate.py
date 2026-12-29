@@ -83,4 +83,18 @@ if sys.implementation.name != "pypy":
         else:
             raise AssertionError(f"{fn.__name__} accepted {ascii(text)}")
 
+
+# A traced conversion reads the same text: ASCII text is used as it is, other
+# digits are normalized first.
+def convert_in_a_hot_loop(ascii_text, digits):
+    for _ in range(3000):
+        assert int(ascii_text, 16) == 0x15
+        assert int(digits, 16) == 0x15
+        assert int(ascii_text) == int(digits) == 15
+        assert float(ascii_text) == float(digits) == 15.0
+        assert complex(ascii_text) == complex(digits) == 15
+
+
+convert_in_a_hot_loop("15", "1\u0665")
+
 print("OK")

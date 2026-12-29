@@ -7384,7 +7384,9 @@ impl SemanticFunctionHeader {
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
         // `return_class_root` as the rust-heap header so that conversion
         // can tell native `String` from an already-STR `Utf8Str*` residual.
-        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier) {
+        if !return_is_str
+            && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier, dont_look_inside)
+        {
             return_is_str = true;
         }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
@@ -13981,7 +13983,12 @@ fn lower_unstructured_body(
         // header. Keep `return_class_root` so residual conversion can
         // prove the native ABI is rust-heap `String`.
         if !lo.graph.return_is_str
-            && fun_decl_string_return_is_ll_str_identity(llbc, fd, static_addrs.error_carrier)
+            && fun_decl_string_return_is_ll_str_identity(
+                llbc,
+                fd,
+                static_addrs.error_carrier,
+                dont_look_inside,
+            )
         {
             lo.graph.return_is_str = true;
         }

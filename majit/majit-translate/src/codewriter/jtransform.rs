@@ -20583,6 +20583,14 @@ impl<'a> Transformer<'a> {
         // `result_kind` matches what every downstream consumer sees,
         // instead of falling back to `'r'` from the Unknown default.
         let result_kind = self.resolve_call_result(op.result.as_ref(), result_ty).kind;
+        // The rtyper writes `Ptr(STR)` on the result; `jtransform_opname`
+        // passes only its register kind as `result_ty`. Read before
+        // `stamp_call_result`, which stamps that kind.
+        let result_is_str = matches!(result_ty, ValueType::Str)
+            || op
+                .result
+                .as_ref()
+                .is_some_and(|v| matches!(stroruni_first_arg_kind(v), StrOrUniKind::Str));
         self.stamp_call_result(graph, op.result.clone(), result_ty);
         // `CallResidual` has no `result_ty`. A rust-heap `String` dest
         // created here after the annotator has no shell; `UnaryOp str`
@@ -20633,7 +20641,8 @@ impl<'a> Transformer<'a> {
         // jtransform.py: `handle_regular_indirect_call` passes
         // `may_call_jitcodes=True`, which forces a trailing `-live-`.
         let convert_rust_heap_string = indirect_targets.is_none()
-            && self.residual_call_needs_rust_heap_string_to_str(target, result_ty);
+            && result_is_str
+            && self.residual_call_returns_rust_heap_string(target);
         let mut descriptor = descriptor;
         if convert_rust_heap_string {
             // The trampoline's `write_raw_owned_header` is
@@ -20771,18 +20780,12 @@ impl<'a> Transformer<'a> {
     }
 
     /// Residual native of a body-identity `-> String` function: the
-    /// result variable is STR, the callee graph still names the rust-heap
-    /// header (`return_class_root`), and this op is a true native residual
-    /// (no jitcode targets). Indirect residual that may call jitcode
-    /// already returns STR from that jitcode.
-    fn residual_call_needs_rust_heap_string_to_str(
-        &self,
-        target: &CallTarget,
-        result_ty: &ValueType,
-    ) -> bool {
-        if !matches!(result_ty, ValueType::Str) {
-            return false;
-        }
+    /// callee graph returns STR and still names the rust-heap header
+    /// (`return_class_root`). The caller checks that the result variable is
+    /// STR and that this op is a true native residual (no jitcode targets).
+    /// Indirect residual that may call jitcode already returns STR from that
+    /// jitcode.
+    fn residual_call_returns_rust_heap_string(&self, target: &CallTarget) -> bool {
         self.callcontrol.as_deref().is_some_and(|cc| {
             cc.target_to_path_and_graph(target)
                 .is_some_and(|(_, g)| g.returns_str_for_rust_string())
@@ -34542,6 +34545,53 @@ mod tests {
             )),
             "conversion helper is the owned residual: {ops:?}"
         );
+    }
+
+    /// `jtransform_opname` passes the register kind of a call result, and the
+    /// rtyper has written `Ptr(STR)` on the variable. The native `String` is
+    /// converted there too. A result that is not `STR` stays the header.
+    #[test]
+    fn residual_rust_heap_string_converts_when_the_result_lltype_is_str() {
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        for (lltype, calls) in [(STRPTR.clone(), 2), (GCREF.clone(), 1)] {
+            let mut callee = FunctionGraph::new("ll_string_new");
+            callee.return_is_str = true;
+            callee.return_class_root = Some("String".into());
+            let mut cc = crate::call::CallControl::new();
+            cc.register_function_graph(
+                crate::parse::CallPath::from_segments(["ll_string_new"]),
+                callee,
+            );
+            let mut graph = FunctionGraph::new("wrap");
+            let result = graph
+                .push_op_var(
+                    graph.startblock,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["ll_string_new"]),
+                        args: crate::model::call_args(
+                            Vec::<crate::flowspace::model::Variable>::new(),
+                        ),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            result.set_concretetype(Some(lltype.clone()));
+            graph.set_return(graph.startblock, Some(result));
+
+            let transformed = Transformer::new(&GraphTransformConfig::default())
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+            let found = transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter(|op| matches!(op.kind, OpKind::CallResidual { .. }))
+                .count();
+            assert_eq!(found, calls, "{lltype:?}: {}", transformed.graph.dump());
+        }
     }
 
     fn residual_call(

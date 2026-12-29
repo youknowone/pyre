@@ -648,6 +648,7 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 fd,
                 self.static_addrs.error_carrier,
+                self.dont_look_inside,
             )
         });
         let string_return_is_ll_str =
