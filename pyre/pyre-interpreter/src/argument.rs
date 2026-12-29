@@ -118,7 +118,7 @@ pub(crate) fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, cra
 /// `self.keyword_names_w + keyword_names_w`): one allocation, then one
 /// `ll_arraycopy` of each list. No oopspec and no hint, so it is traced. The
 /// native allocation does not collect, so both slices stay valid across it.
-fn concat_arrays(
+pub(crate) fn concat_arrays(
     l1: &[PyObjectRef],
     l2: &[PyObjectRef],
 ) -> Result<*mut FixedObjectArray, crate::PyError> {

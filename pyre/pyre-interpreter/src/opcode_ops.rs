@@ -2150,14 +2150,12 @@ pub extern "C" fn bh_exception_new_empty(kind_disc: i64) -> PyObjectRef {
     w_exception_new_empty(kind)
 }
 
-/// `W_BaseException.descr_init` fixes `args_w` as an item array. The
-/// translated Vec argument owns a raw header (`rlist.py ll_newlist`); transfer its
-/// buffer into the native builder and release that header after the call.
+/// `W_BaseException.descr_init` fixes `args_w` as an item array. The argument
+/// is the address of the caller's fixed-size list (`rlist.py
+/// FixedSizeListRepr`), one length-prefixed GcArray.
 pub extern "C" fn bh_exception_args_new(items: i64) -> PyObjectRef {
-    let items_vec = unsafe { (items as *const Vec<PyObjectRef>).read() };
-    let result = pyre_object::interp_exceptions::w_exception_args_new(items_vec);
-    majit_rlib::rffi::ll_raw_free(items);
-    result as PyObjectRef
+    let items = unsafe { majit_ir::helper_fnaddr::object_gcarray_slice::<PyObjectRef>(items) };
+    pyre_object::interp_exceptions::w_exception_args_new(items) as PyObjectRef
 }
 
 /// C-ABI residual bridge for `exc_kind_discriminant`: the caught exception

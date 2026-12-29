@@ -10,7 +10,7 @@ use crate::{
     ArithmeticOpcodeHandler, BranchOpcodeHandler, ConstantOpcodeHandler, ControlFlowOpcodeHandler,
     IterOpcodeHandler, LocalOpcodeHandler, NamespaceOpcodeHandler, OpcodeStepExecutor, PyError,
     PyErrorKind, PyResult, SharedOpcodeHandler, StackOpcodeHandler, StepResult, TruthOpcodeHandler,
-    build_list_from_refs, build_map_from_refs, build_tuple_from_refs, decode_instruction_forward,
+    build_list_from_refs, build_tuple_from_refs, decode_instruction_forward,
     dispatch_pc_past_caches, ensure_range_iter, execute_opcode_step,
 };
 use crate::{locals_w, locals_w_mut};
@@ -3315,14 +3315,31 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(build_tuple_from_refs(items))
     }
 
-    /// `pyopcode.py BUILD_MAP` is `@jit.unroll_safe`.
+    /// `pyopcode.py BUILD_MAP`: `space.newdict()`, `space.setitem` over
+    /// `peekvalue`, `dropvalues`, `pushvalue`.
     #[majit_macros::unroll_safe]
-    fn build_map(
-        &mut self,
-        items: *mut pyre_object::FixedObjectArray,
-    ) -> Result<Self::Value, PyError> {
-        let items = unsafe { (*items).as_slice() };
-        build_map_from_refs(items)
+    fn build_map(&mut self, itemcount: usize) -> Result<(), PyError> {
+        let anchor = FrameAnchor::new(self);
+        let dict = pyre_object::w_dict_new();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(dict);
+        let mut i = itemcount;
+        while i > 0 {
+            i -= 1;
+            let frame = unsafe { &mut *anchor.live() };
+            let w_value = PyFrame::peek_at(frame, 2 * i);
+            let w_key = PyFrame::peek_at(frame, 2 * i + 1);
+            crate::baseobjspace::dict_display_setitem(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                w_key,
+                w_value,
+            )?;
+        }
+        let frame = unsafe { &mut *anchor.live() };
+        frame.dropvalues(2 * itemcount);
+        frame.push(pyre_object::gc_roots::shadow_stack_get(dict_slot));
+        Ok(())
     }
 
     fn store_subscr(

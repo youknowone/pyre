@@ -17628,7 +17628,7 @@ unsafe fn coerce_to_list_for_args(
     value: PyObjectRef,
 ) -> Result<*mut pyre_object::FixedObjectArray, PyError> {
     if value.is_null() {
-        return Ok(pyre_object::interp_exceptions::w_exception_args_new(vec![]));
+        return Ok(pyre_object::interp_exceptions::w_exception_args_new0());
     }
     // `W_BaseException.descr_setargs`: `self.args_w = space.fixedview(w_newargs)`.
     fixedview(value, -1)
@@ -26199,7 +26199,7 @@ pub fn stop_iteration_with_value(value: PyObjectRef) -> PyError {
         // to do both halves `descr_init` does: store `args_w` as a list, so
         // `e.args` materialises a fresh tuple each read, and stamp the
         // `w_value` slot the `value` attrproperty reads.
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![value]);
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new1(value);
         unsafe {
             w_exception_set_args(pyre_object::gc_roots::shadow_stack_get(exc_slot), args_list);
             w_exception_set_value(

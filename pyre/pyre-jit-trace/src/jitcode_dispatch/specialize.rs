@@ -4594,13 +4594,13 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
             // Build the concrete copy before the list emit below records,
             // and pin it across that emit.
             let concrete_value = pinned_obj(&value_pin, concrete_value);
-            let concrete_items = (0..len)
+            let concrete_items: Vec<_> = (0..len)
                 .map(|index| {
                     unsafe { pyre_object::w_tuple_getitem(concrete_value, index as i64) }
                         .unwrap_or(pyre_object::PY_NULL)
                 })
                 .collect();
-            let concrete_list = pyre_object::interp_exceptions::rlist_new(concrete_items);
+            let concrete_list = pyre_object::interp_exceptions::rlist_new(&concrete_items);
             let list_pin = residual_call::owner_root_if_gc(concrete_list as usize);
             let list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &items);
             ctx.trace_ctx.set_opref_concrete(
@@ -9309,12 +9309,12 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     walker_guard_fold_callable(ctx, op.pc, r_args[1], pyre_object::PY_NULL)?;
 
     // The two guards can minor-collect, so the addresses come from the pins.
-    let item_objs = item_pins
+    let item_objs: Vec<_> = item_pins
         .iter()
         .zip(&bound_refs)
         .map(|(pin, &(_, arg_obj))| pinned_obj(pin, arg_obj))
         .collect();
-    let concrete_args = pyre_object::interp_exceptions::rlist_new(item_objs);
+    let concrete_args = pyre_object::interp_exceptions::rlist_new(&item_objs);
     let args_pin = residual_call::owner_root_if_gc(concrete_args as usize);
     let args_op = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &item_ops);
     let concrete_args = pinned_obj(&args_pin, concrete_args as pyre_object::PyObjectRef);

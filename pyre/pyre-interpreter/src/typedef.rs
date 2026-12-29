@@ -5975,8 +5975,10 @@ pub fn ellipsis_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let flat = crate::builtins::passthrough1_positional_slice(w_type, args);
-    ellipsis_descr_new_from(&flat, crate::builtins::arguments_has_keywords(args))
+    crate::passthrough1_call!(w_type, args, |flat| ellipsis_descr_new_from(
+        flat,
+        crate::builtins::arguments_has_keywords(args)
+    ))
 }
 
 fn ellipsis_descr_new_from(
@@ -6085,8 +6087,10 @@ pub fn notimplemented_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let flat = crate::builtins::passthrough1_positional_slice(w_type, args);
-    notimplemented_descr_new_from(&flat, crate::builtins::arguments_has_keywords(args))
+    crate::passthrough1_call!(w_type, args, |flat| notimplemented_descr_new_from(
+        flat,
+        crate::builtins::arguments_has_keywords(args)
+    ))
 }
 
 fn notimplemented_descr_new_from(
@@ -6223,8 +6227,10 @@ pub fn none_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let flat = crate::builtins::passthrough1_positional_slice(w_type, args);
-    none_descr_new_from(&flat, crate::builtins::arguments_has_keywords(args))
+    crate::passthrough1_call!(w_type, args, |flat| none_descr_new_from(
+        flat,
+        crate::builtins::arguments_has_keywords(args)
+    ))
 }
 
 fn none_descr_new_from(
@@ -7022,8 +7028,10 @@ pub fn list_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let flat = crate::builtins::passthrough1_positional_slice(w_self, args);
-    list_init_from(&flat, crate::builtins::arguments_has_keywords(args))
+    crate::passthrough1_call!(w_self, args, |flat| list_init_from(
+        flat,
+        crate::builtins::arguments_has_keywords(args)
+    ))
 }
 
 fn list_init_from(
@@ -27464,8 +27472,10 @@ pub fn object_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let flat = crate::builtins::passthrough1_positional_slice(w_type, args);
-    object_descr_new_from(&flat, crate::builtins::arguments_has_keywords(args))
+    crate::passthrough1_call!(w_type, args, |flat| object_descr_new_from(
+        flat,
+        crate::builtins::arguments_has_keywords(args)
+    ))
 }
 
 fn object_descr_new_from(
@@ -27570,8 +27580,10 @@ pub fn object_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let flat = crate::builtins::passthrough1_positional_slice(w_self, args);
-    object_descr_init_from(&flat, crate::builtins::arguments_has_keywords(args))
+    crate::passthrough1_call!(w_self, args, |flat| object_descr_init_from(
+        flat,
+        crate::builtins::arguments_has_keywords(args)
+    ))
 }
 
 fn object_descr_init_from(
@@ -27651,8 +27663,7 @@ pub fn object_descr_init_subclass_args(
             "{type_name}.__init_subclass__() takes no keyword arguments"
         )));
     }
-    let flat = crate::builtins::passthrough1_positional_slice(w_cls, args);
-    object_descr_init_subclass(&flat)
+    crate::passthrough1_call!(w_cls, args, |flat| object_descr_init_subclass(flat))
 }
 
 fn init_object_type(ns: PyObjectRef) {
@@ -31481,7 +31492,7 @@ pub fn unicode_decode_error(
         pyre_object::interp_exceptions::w_exception_set_end(exc, fields.get(3));
         pyre_object::interp_exceptions::w_exception_set_reason(exc, fields.get(4));
         // W_BaseException.descr_init: args_w = [encoding, object, start, end, reason]
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             fields.get(0),
             fields.get(1),
             fields.get(2),
@@ -31557,7 +31568,7 @@ pub fn unicode_encode_error(
         pyre_object::interp_exceptions::w_exception_set_end(exc, fields.get(3));
         pyre_object::interp_exceptions::w_exception_set_reason(exc, fields.get(4));
         // W_BaseException.descr_init: args_w = [encoding, object, start, end, reason]
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             fields.get(1),
             fields.get(0),
             fields.get(2),
@@ -39304,10 +39315,10 @@ pub fn islice_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     // Positional start/stop/step stay on the slice. Extra keywords belong
     // to an overridden subtype `__init__`.
-    islice_descr_new_from(
-        &crate::builtins::passthrough1_positional_slice(w_type, args),
+    crate::passthrough1_call!(w_type, args, |flat| islice_descr_new_from(
+        flat,
         crate::builtins::arguments_has_keywords(args),
-    )
+    ))
 }
 
 fn init_islice_type(ns: PyObjectRef) {

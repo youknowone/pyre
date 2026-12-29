@@ -633,7 +633,7 @@ impl W_BytesIO {
         let _ = pyre_object::gc_roots::pin_root(w_int_new(this.tell_pos()));
         let dict = crate::baseobjspace::getdict_native(pyre_object::gc_roots::shadow_stack_get(sp));
         let _ = pyre_object::gc_roots::pin_root(if dict.is_null() { w_none() } else { dict });
-        Ok(w_tuple_new(vec![
+        Ok(w_tuple_new_from_slice(&[
             pyre_object::gc_roots::shadow_stack_get(sp + 1),
             pyre_object::gc_roots::shadow_stack_get(sp + 2),
             pyre_object::gc_roots::shadow_stack_get(sp + 3),

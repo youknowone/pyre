@@ -2416,7 +2416,6 @@ two-phase-never-a-subject	ll_min__uint
 two-phase-never-a-subject	pyre_interpreter::objspace::descroperation::invert
 two-phase-never-a-subject	pyre_interpreter::opcode_ops::unary_invert_value
 two-phase-rtype-skipped	pyre_interpreter::baseobjspace::string_iter_descr_next
-two-phase-rtype-skipped	pyre_interpreter::builtins::passthrough1_positional_slice
 two-phase-rtype-skipped	pyre_interpreter::error::<Impl>::clean_strerror
 two-phase-rtype-skipped	pyre_interpreter::gateway::builtin_code_activation_can_run
 two-phase-rtype-skipped	pyre_interpreter::gateway::builtin_code_fastcall_0

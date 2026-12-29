@@ -2481,7 +2481,7 @@ impl PyError {
                 pyre_object::gc_roots::shadow_stack_get(msg_slot),
             );
         }
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(msg_slot),
             pyre_object::gc_roots::shadow_stack_get(details_slot),
         ]);
@@ -2559,7 +2559,7 @@ impl PyError {
             pyre_object::gc_roots::shadow_stack_get(base + 7),
         ]);
         let _ = pyre_object::gc_roots::pin_root(rebuilt_details);
-        let rebuilt_args = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let rebuilt_args = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(base + 2),
             pyre_object::gc_roots::shadow_stack_get(base + 8),
         ]);
@@ -2670,7 +2670,7 @@ impl PyError {
         fields.push(pyre_object::interp_exceptions::w_exception_new_empty(
             pyre_object::interp_exceptions::ExcKind::KeyError,
         ));
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![fields.get(0)]);
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new1(fields.get(0));
         fields.push(args_list as PyObjectRef);
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_args(
@@ -2917,7 +2917,7 @@ impl PyError {
             }
         }
         let args_list = pyre_object::interp_exceptions::w_exception_args_new(
-            pyre_object::gc_roots::shadow_stack_get_slots(&arg_slots),
+            &pyre_object::gc_roots::shadow_stack_get_slots(&arg_slots),
         );
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_args(exc(), args_list);
@@ -2994,7 +2994,7 @@ impl PyError {
         let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(errno as i64));
         let strerror_slot = errno_slot + 1;
         let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new_managed(&strerror));
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(errno_slot),
             pyre_object::gc_roots::shadow_stack_get(strerror_slot),
         ]);
@@ -3062,7 +3062,7 @@ impl PyError {
         let strerror_slot = errno_slot + 1;
         let _ =
             pyre_object::gc_roots::pin_root(pyre_object::w_str_from_wtf8_managed(strerror.clone()));
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(errno_slot),
             pyre_object::gc_roots::shadow_stack_get(strerror_slot),
         ]);
@@ -3378,7 +3378,7 @@ impl PyError {
             let msg = self.wrap_display_message_str();
             let _ = pyre_object::gc_roots::pin_root(msg);
             let msg = pyre_object::gc_roots::shadow_stack_get(msg_slot);
-            let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![msg]);
+            let args_list = pyre_object::interp_exceptions::w_exception_args_new1(msg);
             unsafe { pyre_object::interp_exceptions::w_exception_set_args(exc(), args_list) };
             self.reload(&_roots, handle_slot);
             // `ImportError` / `ModuleNotFoundError` expose the message through a
@@ -4056,7 +4056,7 @@ impl PyError {
         let hook_args_result = pyre_object::with_roots!(
             space, w_object, w_tb, w_type, w_value, w_first_line, w_extra_line_obj,
             w_hook_class => {
-                let seq = pyre_object::w_tuple_new(vec![
+                let seq = pyre_object::w_tuple_new_from_slice(&[
                     w_type, w_value, w_tb, w_first_line, w_object, w_extra_line_obj,
                 ]);
                 crate::call::call_function_impl_result(w_hook_class, &[seq])
