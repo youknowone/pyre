@@ -1147,15 +1147,30 @@ pub fn filter_portal_runner(
     }
 }
 
+/// What `unpack_into`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UnpackIntoJitExit {
+    /// `jitexc.py DoneWithThisFrameVoid`: the portal returns.
+    DoneWithThisFrameVoid,
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        pycode: PyObjectRef,
+        w_gen: PyObjectRef,
+        w_list: PyObjectRef,
+    },
+}
+
 /// jd6 (`generator.py` `unpack_into`) merge-point hook.
-/// `pycode` is the green; `w_gen` and `w_list` are the pinned reds;
-/// `root_base` is the pinned generator-slot Int red.
+/// `pycode` is the green; `w_gen` / `w_list` are the
+/// `reds='auto'` values live at the marker.
 type UnpackIntoMergeFn = fn(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<(), crate::PyError>>;
+) -> Option<Box<UnpackIntoJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static UNPACK_INTO_MERGE_HOOK: UnpackIntoMergeFn);
 
@@ -1163,20 +1178,27 @@ pub fn register_unpack_into_merge_hook(f: UnpackIntoMergeFn) {
     UNPACK_INTO_MERGE_HOOK.set_first(f);
 }
 
-/// Return a completed portal result, or continue the interpreted portal.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameVoid` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UnpackIntoJitDriver::jit_merge_point`.
 #[inline]
 pub fn unpack_into_merge_point(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<(), crate::PyError>> {
+) -> Option<Box<UnpackIntoJitExit>> {
     UNPACK_INTO_MERGE_HOOK
         .get()
-        .and_then(|f| f(pycode, w_gen, w_list, root_base))
+        .and_then(|f| f(pycode, w_gen, w_list))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `unpack_into`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type UnpackIntoPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<(), crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.

@@ -1500,7 +1500,16 @@ fn real_main() {
                     // `unpack_into_w` and cuts at `jit_merge_point`.
                     // The registered jitcode is `unpack_into_w_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `generator_unpack_into_w` calls `unpack_into_w_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "unpack_into_w_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // listobject.py `sortkey_jmp`. greens strategy_type+tp,

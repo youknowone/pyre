@@ -8922,7 +8922,9 @@ mod tests {
         use crate::tuplehash_state::{
             TUPLEHASH_MARKER_REDS, TUPLEHASH_PORTAL_KEY, TupleHashJitState, tuple_hash_live_values,
         };
-        use crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY;
+        use crate::unpack_into_state::{
+            UNPACK_INTO_MARKER_REDS, UNPACK_INTO_PORTAL_KEY, unpack_into_live_values,
+        };
         use crate::unpack_state::{
             UNPACKITERABLE_MARKER_REDS, UNPACKITERABLE_PORTAL_KEY, UnpackJitState,
             unpackiterable_live_values,
@@ -9030,6 +9032,11 @@ mod tests {
                     FILTER_MARKER_REDS.as_slice(),
                     vec![word(obj), word(list_w)],
                     filter_live_values(obj, list_w).to_vec(),
+                ),
+                k if k == UNPACK_INTO_PORTAL_KEY => (
+                    UNPACK_INTO_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w)],
+                    unpack_into_live_values(obj, list_w).to_vec(),
                 ),
                 k if k == LIST_EXTEND_PORTAL_KEY => (
                     LIST_EXTEND_MARKER_REDS.as_slice(),
