@@ -178,6 +178,148 @@ static PyObject *rename_on_type_dict(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+static PyObject *answer_method(PyObject *self, PyObject *args)
+{
+    (void)self;
+    (void)args;
+    return PyUnicode_FromString("method");
+}
+
+static PyObject *answer_repr(PyObject *self)
+{
+    (void)self;
+    return PyUnicode_FromString("slot");
+}
+
+static PyObject *answer_call(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    (void)self;
+    (void)args;
+    (void)kwargs;
+    return PyUnicode_FromString("slot");
+}
+
+static PyObject *answer_getset(PyObject *self, void *closure)
+{
+    (void)self;
+    (void)closure;
+    return PyUnicode_FromString("getset");
+}
+
+static PyMethodDef plain_methods[] = {
+    {"__repr__", answer_method, METH_NOARGS, NULL},
+    {"__call__", answer_method, METH_VARARGS, NULL},
+    {"both", answer_method, METH_NOARGS, NULL},
+    {"given", answer_method, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyMethodDef coexist_methods[] = {
+    {"__repr__", answer_method, METH_NOARGS | METH_COEXIST, NULL},
+    {"__call__", answer_method, METH_VARARGS | METH_COEXIST, NULL},
+    {"given", answer_method, METH_NOARGS | METH_COEXIST, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyMethodDef child_methods[] = {
+    {"__repr__", answer_method, METH_NOARGS, NULL},
+    {"__call__", answer_method, METH_VARARGS, NULL},
+    {NULL, NULL, 0, NULL},
+};
+
+static PyGetSetDef both_getset[] = {
+    {"both", answer_getset, NULL, NULL, NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static PyTypeObject Slotted = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_dict.Slotted",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_repr = answer_repr,
+    .tp_call = answer_call,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_methods = plain_methods,
+    .tp_getset = both_getset,
+    .tp_new = PyType_GenericNew,
+};
+
+static PyTypeObject Coexist = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_dict.Coexist",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_repr = answer_repr,
+    .tp_call = answer_call,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_methods = coexist_methods,
+    .tp_new = PyType_GenericNew,
+};
+
+static PyTypeObject Child = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_dict.Child",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_base = &Slotted,
+    .tp_methods = child_methods,
+};
+
+static PyTypeObject Bare = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_dict.Bare",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_base = &Slotted,
+};
+
+static PyTypeObject Filled = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_dict.Filled",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_repr = answer_repr,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_methods = plain_methods,
+    .tp_getset = both_getset,
+    .tp_new = PyType_GenericNew,
+};
+
+static PyTypeObject FilledCoexist = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_dict.FilledCoexist",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_repr = answer_repr,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_methods = coexist_methods,
+    .tp_new = PyType_GenericNew,
+};
+
+static int supply_dict(PyTypeObject *type)
+{
+    PyObject *dict;
+    PyObject *value;
+
+    dict = PyDict_New();
+    if (dict == NULL) {
+        return -1;
+    }
+    value = PyUnicode_FromString("supplied");
+    if (value == NULL) {
+        Py_DECREF(dict);
+        return -1;
+    }
+    if (PyDict_SetItemString(dict, "given", value) < 0
+        || PyDict_SetItemString(dict, "both", value) < 0
+        || PyDict_SetItemString(dict, "extra", value) < 0
+        || PyDict_SetItemString(dict, "__repr__", value) < 0) {
+        Py_DECREF(value);
+        Py_DECREF(dict);
+        return -1;
+    }
+    Py_DECREF(value);
+    type->tp_dict = dict;
+    return 0;
+}
+
 static PyMethodDef methods[] = {
     {"type_dict", type_dict, METH_O, NULL},
     {"declares", declares, METH_VARARGS, NULL},
@@ -199,6 +341,46 @@ static int type_dict_exec(PyObject *module)
     }
     Py_DECREF(made);
     if (PyType_Ready(&StaticType) < 0) {
+        return -1;
+    }
+    if (supply_dict(&Filled) < 0 || supply_dict(&FilledCoexist) < 0) {
+        return -1;
+    }
+    if (PyType_Ready(&Slotted) < 0) {
+        return -1;
+    }
+    if (PyType_Ready(&Coexist) < 0) {
+        return -1;
+    }
+    if (PyType_Ready(&Child) < 0) {
+        return -1;
+    }
+    if (PyType_Ready(&Bare) < 0) {
+        return -1;
+    }
+    if (PyType_Ready(&Filled) < 0) {
+        return -1;
+    }
+    if (PyType_Ready(&FilledCoexist) < 0) {
+        return -1;
+    }
+    /* Steals the reference PyObject_HEAD_INIT starts the static with. */
+    if (PyModule_AddObject(module, "Slotted", (PyObject *)&Slotted) < 0) {
+        return -1;
+    }
+    if (PyModule_AddObjectRef(module, "Coexist", (PyObject *)&Coexist) < 0) {
+        return -1;
+    }
+    if (PyModule_AddObjectRef(module, "Child", (PyObject *)&Child) < 0) {
+        return -1;
+    }
+    if (PyModule_AddObjectRef(module, "Bare", (PyObject *)&Bare) < 0) {
+        return -1;
+    }
+    if (PyModule_AddObjectRef(module, "Filled", (PyObject *)&Filled) < 0) {
+        return -1;
+    }
+    if (PyModule_AddObjectRef(module, "FilledCoexist", (PyObject *)&FilledCoexist) < 0) {
         return -1;
     }
     return PyModule_AddObjectRef(module, "Static", (PyObject *)&StaticType);

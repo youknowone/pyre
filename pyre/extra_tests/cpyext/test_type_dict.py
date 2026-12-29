@@ -81,4 +81,41 @@ eq('subclass instance reads the base', Derived().shared, 'from the base')
 m.del_from_type_dict(m.Subject, 'shared')
 eq('subclass loses it too', hasattr(Derived, 'shared'), False)
 
+# ── what fills the namespace, and which of two entries stays ───────────
+
+def kind_of(kind, name):
+    value = kind.__dict__.get(name)
+    return value if isinstance(value, str) or value is None else type(value).__name__
+
+
+for name, wants in (
+    ('Slotted', {'__repr__': 'wrapper_descriptor', '__call__': 'wrapper_descriptor',
+                 'both': 'method_descriptor', 'given': 'method_descriptor'}),
+    # `METH_COEXIST` replaces the wrapper of the slot.
+    ('Coexist', {'__repr__': 'method_descriptor', '__call__': 'method_descriptor',
+                 'given': 'method_descriptor'}),
+    # A slot of the base gives the type no wrapper of its own.
+    ('Child', {'__repr__': 'method_descriptor', '__call__': 'method_descriptor',
+               '__new__': None, '__setattr__': None, '__delattr__': None}),
+    ('Bare', {'__repr__': None, '__call__': None, '__new__': None,
+              '__setattr__': None, '__delattr__': None}),
+    # An entry supplied in `tp_dict` stays, except against `METH_COEXIST`.
+    ('Filled', {'given': 'supplied', 'both': 'supplied', 'extra': 'supplied',
+                '__repr__': 'supplied', '__call__': 'method_descriptor'}),
+    ('FilledCoexist', {'given': 'method_descriptor', '__repr__': 'method_descriptor',
+                       'both': 'supplied', 'extra': 'supplied'}),
+):
+    kind = getattr(m, name)
+    for key, want in wants.items():
+        eq('%s.%s' % (name, key), kind_of(kind, key), want)
+    eq('%s keys' % name, sorted(m.type_dict(kind)), sorted(kind.__dict__))
+
+eq('slot of the type', (repr(m.Slotted()), m.Slotted()()), ('slot', 'slot'))
+eq('slot of the base', (repr(m.Bare()), m.Bare()()), ('slot', 'slot'))
+eq('declared over the base', (m.Child().__repr__(), m.Child().__call__()),
+   ('method', 'method'))
+eq('supplied value', m.Filled.extra, 'supplied')
+m.set_on_type_dict(m.Filled, 'extra', 'replaced')
+eq('supplied value replaced', m.Filled().extra, 'replaced')
+
 print('cpyext-type-dict-ok')

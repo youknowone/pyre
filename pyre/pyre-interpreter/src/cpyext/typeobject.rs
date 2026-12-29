@@ -5430,6 +5430,18 @@ fn store(mut ns: PyObjectRef, name: &str, mut value: PyObjectRef) {
     crate::__pyre_store!(ns, name, value);
 }
 
+/// `PyDict_SetDefaultRef` -- a name the namespace already holds keeps its
+/// value.
+fn store_absent(ns: PyObjectRef, name: &str, value: PyObjectRef) {
+    if !holds(ns, name) {
+        store(ns, name, value);
+    }
+}
+
+fn holds(ns: PyObjectRef, name: &str) -> bool {
+    unsafe { pyre_object::w_dict_getitem_str(ns, name) }.is_some()
+}
+
 /// The body a published wrapper routes to.
 type WrapperFn = fn(*const c_void, &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>;
 
@@ -5458,6 +5470,10 @@ fn publish_with_args(
     call: WrapperFn,
     call_args: Option<crate::gateway::WrapperCallArgsFn>,
 ) {
+    // `add_operators` skips a name the namespace already holds.
+    if holds(ns, dunder) {
+        return;
+    }
     let wrapper = Box::leak(Box::new(crate::gateway::WrapperCall {
         slot,
         call,
@@ -5581,6 +5597,35 @@ fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, defined_only:
     }
 }
 
+/// The entries an extension stored in `tp_dict` before it readied the type.
+fn install_supplied_dict(ns: PyObjectRef, tp: *mut CPyTypeObject) {
+    let supplied = unsafe { (*tp).tp_dict };
+    if supplied.is_null() {
+        return;
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(ns);
+    let w_supplied = unsafe { pyobject::from_ref(supplied) };
+    if w_supplied.is_null() || !unsafe { pyre_object::is_dict(w_supplied) } {
+        return;
+    }
+    let entries: Vec<PyObjectRef> = unsafe { pyre_object::w_dict_items(w_supplied) }
+        .into_iter()
+        .flat_map(|(key, value)| [key, value])
+        .collect();
+    let first = pyre_object::gc_roots::pin_roots(&entries);
+    for index in (0..entries.len()).step_by(2) {
+        unsafe {
+            pyre_object::dictmultiobject::w_dict_store(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                pyre_object::gc_roots::shadow_stack_get(first + index),
+                pyre_object::gc_roots::shadow_stack_get(first + index + 1),
+            );
+        }
+    }
+}
+
 /// Fill the namespace the interpreter type is built from.
 fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     let roots = pyre_object::gc_roots::push_roots();
@@ -5588,113 +5633,26 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     let _ = roots.pin_root(ns);
     let reload = || pyre_object::gc_roots::shadow_stack_get(ns_slot);
 
-    if unsafe { !(*tp).tp_doc.is_null() } {
-        let doc = text_or_none(unsafe { (*tp).tp_doc });
-        store(reload(), "__doc__", doc);
-    }
-
-    let mut index = 0isize;
-    while unsafe {
-        !(*tp).tp_methods.is_null() && !(*(*tp).tp_methods.offset(index)).ml_name.is_null()
-    } {
-        let method = unsafe { (*tp).tp_methods.offset(index) };
-        index += 1;
-        let name = unsafe { std::ffi::CStr::from_ptr((*method).ml_name) }
-            .to_string_lossy()
-            .into_owned();
-        // `typeobject.c:type_add_method` — the flags decide the descriptor,
-        // each naming a different receiver.  A row carrying both is refused
-        // before the type is built.
-        let flags = unsafe { (*method).ml_flags };
-        let _ = method_descriptor_type();
-        let _ = classmethod_descriptor_type();
-        let descriptor = if flags.contains(super::methodobject::MethFlags::METH_CLASS) {
-            super::methodobject::W_PyCClassMethodObject::new_unbound(method, PY_NULL)
-        } else {
-            super::methodobject::W_PyCMethodObject::new_unbound(method, PY_NULL)
-        };
-        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(descriptor);
-        // A static row is a function bound to the type, wrapped so that
-        // reading it through the class or an instance yields the function
-        // itself rather than binding a receiver a second time.
-        let descriptor = if flags.contains(super::methodobject::MethFlags::METH_STATIC) {
-            let owner = reload();
-            match super::methodobject::new_pycfunction(method, owner, owner) {
-                Ok(function) => {
-                    let function_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = roots.pin_root(function);
-                    pyre_object::function::w_staticmethod_new(
-                        pyre_object::gc_roots::shadow_stack_get(function_slot),
-                    )
-                }
-                // The name is left unbound rather than bound to something
-                // that would take its first argument as a receiver.
-                Err(error) => {
-                    super::pyerrors::set_pending_error(error);
-                    continue;
-                }
-            }
-        } else {
-            pyre_object::gc_roots::shadow_stack_get(descriptor_slot)
-        };
-        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(descriptor);
-        store(
-            reload(),
-            &name,
-            pyre_object::gc_roots::shadow_stack_get(descriptor_slot),
-        );
-    }
-
-    let mut index = 0isize;
-    while unsafe {
-        !(*tp).tp_members.is_null() && !(*(*tp).tp_members.offset(index)).name.is_null()
-    } {
-        let member = unsafe { (*tp).tp_members.offset(index) };
-        index += 1;
-        let name = unsafe { std::ffi::CStr::from_ptr((*member).name) }
-            .to_string_lossy()
-            .into_owned();
-        let descriptor = new_member_descr(member, PY_NULL);
-        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(descriptor);
-        store(
-            reload(),
-            &name,
-            pyre_object::gc_roots::shadow_stack_get(descriptor_slot),
-        );
-    }
-
-    let mut index = 0isize;
-    while unsafe { !(*tp).tp_getset.is_null() && !(*(*tp).tp_getset.offset(index)).name.is_null() }
-    {
-        let getset = unsafe { (*tp).tp_getset.offset(index) };
-        index += 1;
-        let name = unsafe { std::ffi::CStr::from_ptr((*getset).name) }
-            .to_string_lossy()
-            .into_owned();
-        let descriptor = new_getset_descr(getset, PY_NULL);
-        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(descriptor);
-        store(
-            reload(),
-            &name,
-            pyre_object::gc_roots::shadow_stack_get(descriptor_slot),
-        );
-    }
+    // [3.15-spec] `W_PyCTypeObject.__init__` copies the entries of `tp_dict`
+    // last, so they win over every table. `type_ready_set_dict` keeps the dict
+    // the extension supplied and the tables are added to it: only a
+    // `METH_COEXIST` row replaces an entry. The `FilledCoexist` cases of
+    // `cpyext/test_type_dict.py`, measured on 3.15t, require that. No JIT hint
+    // governs the namespace before the type is published.
+    install_supplied_dict(reload(), tp);
 
     let ns = reload();
-    // A wrapper routes to the slot the receiver's type carries, and by here
-    // `inherit_slots` has copied a base's.  With no slot to route to it can
-    // only refuse, and storing it would cover what the base defines --
-    // `type.__new__` for a metatype, which is the whole of what one is for.
-    // `type_ready_set_new` and `add_operators` publish a wrapper for a slot
-    // the type has and leave an inherited one to the base that declared it.
-    // Every scalar slot a wrapper names, the arity its call shape declares,
-    // and the body that runs it.  A slot filled with an interpreter
-    // trampoline earns no wrapper: the trampoline answers by resolving the
-    // very name this would publish.
+    // `_add_operators` runs before `finish_type_2` inherits a slot, so the
+    // slots here are those the type itself declares: an inherited one is
+    // reached through the wrapper of the base that declared it. A slot filled
+    // with an interpreter trampoline earns no wrapper: the trampoline answers
+    // by resolving the very name this would publish.
+    // `tp_new` is the exception. `inherit_special` has filled it in by now, so
+    // `declares_tp_new` answers for it.
+    let tp_new = match declares_tp_new(tp) {
+        true => unsafe { (*tp).tp_new },
+        false => std::ptr::null(),
+    };
     let scalars: [(
         &'static str,
         u16,
@@ -5706,7 +5664,7 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
             (
                 "__new__",
                 crate::gateway::HOPELESS,
-                (*tp).tp_new,
+                tp_new,
                 slot_new,
                 Some(slot_new_args),
             ),
@@ -5784,6 +5742,109 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
         }
     }
     install_protocols(ns, tp);
+
+    let mut index = 0isize;
+    while unsafe {
+        !(*tp).tp_methods.is_null() && !(*(*tp).tp_methods.offset(index)).ml_name.is_null()
+    } {
+        let method = unsafe { (*tp).tp_methods.offset(index) };
+        index += 1;
+        let name = unsafe { std::ffi::CStr::from_ptr((*method).ml_name) }
+            .to_string_lossy()
+            .into_owned();
+        // `typeobject.c:type_add_method` — the flags decide the descriptor,
+        // each naming a different receiver.  A row carrying both is refused
+        // before the type is built.
+        let flags = unsafe { (*method).ml_flags };
+        let _ = method_descriptor_type();
+        let _ = classmethod_descriptor_type();
+        let descriptor = if flags.contains(super::methodobject::MethFlags::METH_CLASS) {
+            super::methodobject::W_PyCClassMethodObject::new_unbound(method, PY_NULL)
+        } else {
+            super::methodobject::W_PyCMethodObject::new_unbound(method, PY_NULL)
+        };
+        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(descriptor);
+        // A static row is a function bound to the type, wrapped so that
+        // reading it through the class or an instance yields the function
+        // itself rather than binding a receiver a second time.
+        let descriptor = if flags.contains(super::methodobject::MethFlags::METH_STATIC) {
+            let owner = reload();
+            match super::methodobject::new_pycfunction(method, owner, owner) {
+                Ok(function) => {
+                    let function_slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = roots.pin_root(function);
+                    pyre_object::function::w_staticmethod_new(
+                        pyre_object::gc_roots::shadow_stack_get(function_slot),
+                    )
+                }
+                // The name is left unbound rather than bound to something
+                // that would take its first argument as a receiver.
+                Err(error) => {
+                    super::pyerrors::set_pending_error(error);
+                    continue;
+                }
+            }
+        } else {
+            pyre_object::gc_roots::shadow_stack_get(descriptor_slot)
+        };
+        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(descriptor);
+        let descriptor = pyre_object::gc_roots::shadow_stack_get(descriptor_slot);
+        // `type_add_method`: the slot of the same name wins, unless the row
+        // asks to coexist with it.
+        if flags.contains(super::methodobject::MethFlags::METH_COEXIST) {
+            store(reload(), &name, descriptor);
+        } else {
+            store_absent(reload(), &name, descriptor);
+        }
+    }
+
+    // [3.15-spec] `convert_getset_defs` and `convert_member_defs` replace a
+    // method of the same name. `type_add_members` and `type_add_getset` use
+    // `PyDict_SetDefaultRef`, so the method stays. The `both` cases of
+    // `cpyext/test_type_dict.py`, measured on 3.15t, require that.
+    let mut index = 0isize;
+    while unsafe {
+        !(*tp).tp_members.is_null() && !(*(*tp).tp_members.offset(index)).name.is_null()
+    } {
+        let member = unsafe { (*tp).tp_members.offset(index) };
+        index += 1;
+        let name = unsafe { std::ffi::CStr::from_ptr((*member).name) }
+            .to_string_lossy()
+            .into_owned();
+        let descriptor = new_member_descr(member, PY_NULL);
+        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(descriptor);
+        store_absent(
+            reload(),
+            &name,
+            pyre_object::gc_roots::shadow_stack_get(descriptor_slot),
+        );
+    }
+
+    let mut index = 0isize;
+    while unsafe { !(*tp).tp_getset.is_null() && !(*(*tp).tp_getset.offset(index)).name.is_null() }
+    {
+        let getset = unsafe { (*tp).tp_getset.offset(index) };
+        index += 1;
+        let name = unsafe { std::ffi::CStr::from_ptr((*getset).name) }
+            .to_string_lossy()
+            .into_owned();
+        let descriptor = new_getset_descr(getset, PY_NULL);
+        let descriptor_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(descriptor);
+        store_absent(
+            reload(),
+            &name,
+            pyre_object::gc_roots::shadow_stack_get(descriptor_slot),
+        );
+    }
+
+    if unsafe { !(*tp).tp_doc.is_null() } {
+        let doc = text_or_none(unsafe { (*tp).tp_doc });
+        store_absent(reload(), "__doc__", doc);
+    }
 }
 
 // ── `tp_getattro`, `tp_setattro` and the descriptor slots ───────────────
@@ -6047,7 +6108,13 @@ fn stamp_tp_dict(tp: *mut CPyTypeObject, w_type: PyObjectRef) {
     if w_dict.is_null() {
         return;
     }
-    unsafe { (*tp).tp_dict = pyobject::make_ref(w_dict) };
+    // `finish_type_2` gives back the dict the extension supplied, whose entries
+    // the namespace already holds.
+    let namespace = pyobject::make_ref(w_dict);
+    unsafe {
+        let supplied = std::mem::replace(&mut (*tp).tp_dict, namespace);
+        pyobject::decref(supplied);
+    }
 }
 
 fn stamp_objclass_field(descriptor: PyObjectRef, w_type: PyObjectRef) {
@@ -6129,7 +6196,7 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
             "PyType_Ready(): NULL type",
         ));
     }
-    // Before `inherit_slots` copies a base's `tp_new` and the default below
+    // Before `inherit_special` copies a base's `tp_new` and the default below
     // fills the rest: what the metaclass check asks is whether the extension
     // *declared* one, which the field stops answering a few lines from here.
     record_declared_tp_new(tp);
@@ -6234,9 +6301,6 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
         pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(bases_slot)) > 1
     };
     inherit_special(tp, base);
-    if !several_bases {
-        inherit_slots(tp, base, false);
-    }
     if unsafe { (*tp).tp_basicsize } == 0 {
         unsafe { (*tp).tp_basicsize = size_of::<CPyObject>() as isize };
     }
@@ -6274,7 +6338,7 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             .tp_flags
             .contains(TpFlags::PY_TPFLAGS_DISALLOW_INSTANTIATION)
     } {
-        // `inherit_slots` copies a base's `tp_new` for every slot alike, and
+        // `inherit_special` copies a base's `tp_new`, and
         // this is the one slot a type carrying the flag must not have.
         unsafe { (*tp).tp_new = std::ptr::null() };
     } else if unsafe { (*tp).tp_new.is_null() }
@@ -6494,6 +6558,7 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             inherit_suites(tp, base, false);
         }
     } else {
+        inherit_slots(tp, base, false);
         // A heap type names suites of its own, so a slot written to it does
         // not reach the base.
         inherit_suites(tp, base, is_heap_type(tp));
@@ -6532,7 +6597,7 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
 /// The types whose `tp_new` the extension wrote itself.
 ///
 /// [`ready`] fills an unset `tp_new` with `PyType_GenericNew` and
-/// [`inherit_slots`] copies a base's before that, so by the time a metaclass is
+/// [`inherit_special`] copies a base's before that, so by the time a metaclass is
 /// checked the field answers "does this type have a `tp_new`", which is yes for
 /// every readied type.  What the check asks is the narrower question this
 /// records: did the extension declare one.
@@ -6564,7 +6629,7 @@ fn base_is_object(base: *mut CPyTypeObject) -> bool {
 
 /// Whether the base has no constructor at all.
 ///
-/// `inherit_slots` has already handed the subtype the empty slot, which is
+/// `inherit_special` has already handed the subtype the empty slot, which is
 /// what a base refusing instantiation owes it: an instance of the subtype is
 /// one of the base too, and neither is buildable.  The stand-in below would
 /// build one anyway.
@@ -6576,7 +6641,7 @@ fn base_refuses_new(base: *mut CPyTypeObject) -> bool {
 /// Whether the base has a constructor of its own, which `PyType_GenericNew`
 /// would take away.
 ///
-/// `inherit_slots` answers this for a C base by copying its `tp_new`.  It
+/// `inherit_special` answers this for a C base by copying its `tp_new`.  It
 /// cannot answer it for a class this runtime defines, whose mirror carries no
 /// slots at all, so the namespaces are compared instead.  For `object` the two
 /// constructors agree and nothing is lost; for `type` the difference is
