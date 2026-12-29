@@ -54,6 +54,10 @@ const CONST_PREFIX_HINTS: &[(&str, &[&str])] = &[
     // `rffi.py llexternal(random_effects_on_gcobjs=False)` for a function
     // whose body the front end may refuse.
     ("_no_random_effects_on_gcobjs_", &["no_gc_effects"]),
+    // `random_effects_on_gcobjs=True` for a function that calls C code
+    // through a host-registered pointer. `_random_effects_on_gcobjs_` names
+    // the C function itself.
+    ("_fn_random_effects_on_gcobjs_", &["gc_effects"]),
     // `#[jit_may_force]` — harvested like `_jit_cannot_raise_`. RPython
     // has no may-force attribute; `graphanalyze.py` `analyze` returns
     // `top_result()` for an `indirect_call` whose graph set is None, and
