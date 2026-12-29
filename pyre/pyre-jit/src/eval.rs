@@ -6680,7 +6680,6 @@ fn walk_rescan_tls_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)
     walk_jit_exc_value(visitor);
     walk_bh_last_exc_value(visitor);
     walk_guard_exc_value(visitor);
-    pyre_interpreter::stack_check::walk_jit_pending_exception(visitor);
 }
 
 /// The exceptions no thread owns, as one root source.
@@ -11568,9 +11567,6 @@ fn run_compiled_generatorentry(
             if let Some(err) = portal_error_from_exc_ref(word) {
                 return GenentryStep::Done(Err(err));
             }
-            if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
-                return GenentryStep::Done(Err(err));
-            }
             // An exception exit that carries no exception is an invalid
             // finish; `NotEntered` would resume the generator a second time.
             return GenentryStep::Done(Err(genentry_exception_exit_without_exception()));
@@ -12594,9 +12590,6 @@ fn run_compiled_tuple_hash_from_frame(
             if let Some(err) = portal_error_from_exc_ref(word) {
                 return TupleHashRun::Done(Some(Err(err)));
             }
-            if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
-                return TupleHashRun::Done(Some(Err(err)));
-            }
             return TupleHashRun::Done(Some(Err(tuple_hash_exception_exit_without_exception())));
         }
         // A zero accumulator is a valid hash (`DoneWithThisFrameInt(0)`).
@@ -12933,65 +12926,39 @@ fn run_compiled_unpack_iterable(
             }
         }
     };
-    if !matches!(
-        outcome.as_deref(),
-        Some(pyre_interpreter::call::UnpackIterableJitExit::ContinueRunningNormally { .. })
-    ) {
-        let result_slot = match &mut outcome {
-            Some(exit) => match exit.as_mut() {
-                pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr) => {
-                    let slot = pyre_object::gc_roots::shadow_stack_len();
-                    *ptr = roots.pin_root(*ptr);
-                    Some(slot)
-                }
-                pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err) => {
-                    Some(err.pin(&roots))
-                }
-                _ => None,
-            },
-            None => None,
-        };
-        let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
-        let promote = match pending {
-            Err(err) => {
-                let (stop, err) = err.matches_stop_iteration_keep();
-                (!stop).then_some(err)
+    let result_slot = match &mut outcome {
+        Some(exit) => match exit.as_mut() {
+            pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr) => {
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                *ptr = roots.pin_root(*ptr);
+                Some(slot)
             }
-            Ok(()) => None,
-        };
-        if let Some(slot) = result_slot {
-            if let Some(exit) = outcome.as_mut() {
-                match exit.as_mut() {
-                    pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr) => {
-                        *ptr = roots.get(slot);
-                    }
-                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
-                        err,
-                    ) => {
-                        err.reload(&roots, slot);
-                    }
-                    _ => {}
-                }
+            pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err) => {
+                Some(err.pin(&roots))
             }
-        }
-        if let Some(mut err) = promote {
-            if !matches!(
-                outcome.as_deref(),
-                Some(pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(_))
-            ) {
-                err.pin(&roots);
-                outcome = Some(Box::new(
-                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err),
-                ));
-            }
-        }
-    }
+            _ => None,
+        },
+        None => None,
+    };
     crate::call_jit::drain_backend_jit_exc();
     {
         let (driver, _) = driver_pair();
         driver.clear_exception();
     }
     crate::call_jit::clear_residual_call_exception();
+    if let Some(slot) = result_slot {
+        if let Some(exit) = outcome.as_mut() {
+            match exit.as_mut() {
+                pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr) => {
+                    *ptr = roots.get(slot);
+                }
+                pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err) => {
+                    err.reload(&roots, slot);
+                }
+                _ => {}
+            }
+        }
+    }
     majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
     pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
     pyre_interpreter::call::clear_call_error();
@@ -13710,54 +13677,30 @@ fn run_compiled_list_extend(
             }
         }
     };
-    if !matches!(
-        outcome.as_deref(),
-        Some(pyre_interpreter::call::ListExtendJitExit::ContinueRunningNormally { .. })
-    ) {
-        let result_slot = match &mut outcome {
-            Some(exit) => match exit.as_mut() {
-                pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(err) => {
-                    Some(err.pin(&roots))
-                }
-                _ => None,
-            },
-            None => None,
-        };
-        let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
-        let promote = match pending {
-            Err(err) => {
-                let (stop, err) = err.matches_stop_iteration_keep();
-                (!stop).then_some(err)
+    let result_slot = match &mut outcome {
+        Some(exit) => match exit.as_mut() {
+            pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(err) => {
+                Some(err.pin(&roots))
             }
-            Ok(()) => None,
-        };
-        if let Some(slot) = result_slot {
-            if let Some(exit) = outcome.as_mut() {
-                if let pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(err) =
-                    exit.as_mut()
-                {
-                    err.reload(&roots, slot);
-                }
-            }
-        }
-        if let Some(mut err) = promote {
-            if !matches!(
-                outcome.as_deref(),
-                Some(pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(_))
-            ) {
-                err.pin(&roots);
-                outcome = Some(Box::new(
-                    pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(err),
-                ));
-            }
-        }
-    }
+            _ => None,
+        },
+        None => None,
+    };
     crate::call_jit::drain_backend_jit_exc();
     {
         let (driver, _) = driver_pair();
         driver.clear_exception();
     }
     crate::call_jit::clear_residual_call_exception();
+    if let Some(slot) = result_slot {
+        if let Some(exit) = outcome.as_mut() {
+            if let pyre_interpreter::call::ListExtendJitExit::ExitFrameWithExceptionRef(err) =
+                exit.as_mut()
+            {
+                err.reload(&roots, slot);
+            }
+        }
+    }
     majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
     pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
     pyre_interpreter::call::clear_call_error();
@@ -14387,54 +14330,30 @@ fn run_compiled_update_set(
             }
         }
     };
-    if !matches!(
-        outcome.as_deref(),
-        Some(pyre_interpreter::call::UpdateSetJitExit::ContinueRunningNormally { .. })
-    ) {
-        let result_slot = match &mut outcome {
-            Some(exit) => match exit.as_mut() {
-                pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) => {
-                    Some(err.pin(&roots))
-                }
-                _ => None,
-            },
-            None => None,
-        };
-        let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
-        let promote = match pending {
-            Err(err) => {
-                let (stop, err) = err.matches_stop_iteration_keep();
-                (!stop).then_some(err)
+    let result_slot = match &mut outcome {
+        Some(exit) => match exit.as_mut() {
+            pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) => {
+                Some(err.pin(&roots))
             }
-            Ok(()) => None,
-        };
-        if let Some(slot) = result_slot {
-            if let Some(exit) = outcome.as_mut() {
-                if let pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) =
-                    exit.as_mut()
-                {
-                    err.reload(&roots, slot);
-                }
-            }
-        }
-        if let Some(mut err) = promote {
-            if !matches!(
-                outcome.as_deref(),
-                Some(pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(_))
-            ) {
-                err.pin(&roots);
-                outcome = Some(Box::new(
-                    pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err),
-                ));
-            }
-        }
-    }
+            _ => None,
+        },
+        None => None,
+    };
     crate::call_jit::drain_backend_jit_exc();
     {
         let (driver, _) = driver_pair();
         driver.clear_exception();
     }
     crate::call_jit::clear_residual_call_exception();
+    if let Some(slot) = result_slot {
+        if let Some(exit) = outcome.as_mut() {
+            if let pyre_interpreter::call::UpdateSetJitExit::ExitFrameWithExceptionRef(err) =
+                exit.as_mut()
+            {
+                err.reload(&roots, slot);
+            }
+        }
+    }
     majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
     pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
     pyre_interpreter::call::clear_call_error();
@@ -15601,60 +15520,39 @@ fn run_compiled_filter(
             }
         }
     };
-    if !matches!(
-        outcome.as_deref(),
-        Some(pyre_interpreter::call::FilterJitExit::ContinueRunningNormally { .. })
-    ) {
-        let result_slot = match &mut outcome {
-            Some(exit) => match exit.as_mut() {
-                pyre_interpreter::call::FilterJitExit::DoneWithThisFrameRef(ptr) => {
-                    let slot = pyre_object::gc_roots::shadow_stack_len();
-                    *ptr = roots.pin_root(*ptr);
-                    Some(slot)
-                }
-                pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(err) => {
-                    Some(err.pin(&roots))
-                }
-                _ => None,
-            },
-            None => None,
-        };
-        let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
-        let promote = match pending {
-            Err(err) => Some(err),
-            Ok(()) => None,
-        };
-        if let Some(slot) = result_slot {
-            if let Some(exit) = outcome.as_mut() {
-                match exit.as_mut() {
-                    pyre_interpreter::call::FilterJitExit::DoneWithThisFrameRef(ptr) => {
-                        *ptr = roots.get(slot);
-                    }
-                    pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(err) => {
-                        err.reload(&roots, slot);
-                    }
-                    _ => {}
-                }
+    let result_slot = match &mut outcome {
+        Some(exit) => match exit.as_mut() {
+            pyre_interpreter::call::FilterJitExit::DoneWithThisFrameRef(ptr) => {
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                *ptr = roots.pin_root(*ptr);
+                Some(slot)
             }
-        }
-        if let Some(mut err) = promote {
-            if !matches!(
-                outcome.as_deref(),
-                Some(pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(_))
-            ) {
-                err.pin(&roots);
-                outcome = Some(Box::new(
-                    pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(err),
-                ));
+            pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(err) => {
+                Some(err.pin(&roots))
             }
-        }
-    }
+            _ => None,
+        },
+        None => None,
+    };
     crate::call_jit::drain_backend_jit_exc();
     {
         let (driver, _) = driver_pair();
         driver.clear_exception();
     }
     crate::call_jit::clear_residual_call_exception();
+    if let Some(slot) = result_slot {
+        if let Some(exit) = outcome.as_mut() {
+            match exit.as_mut() {
+                pyre_interpreter::call::FilterJitExit::DoneWithThisFrameRef(ptr) => {
+                    *ptr = roots.get(slot);
+                }
+                pyre_interpreter::call::FilterJitExit::ExitFrameWithExceptionRef(err) => {
+                    err.reload(&roots, slot);
+                }
+                _ => {}
+            }
+        }
+    }
     majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
     pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
     pyre_interpreter::call::clear_call_error();
@@ -15832,54 +15730,30 @@ fn run_compiled_unpack_into(
             }
         }
     };
-    if !matches!(
-        outcome.as_deref(),
-        Some(pyre_interpreter::call::UnpackIntoJitExit::ContinueRunningNormally { .. })
-    ) {
-        let result_slot = match &mut outcome {
-            Some(exit) => match exit.as_mut() {
-                pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(err) => {
-                    Some(err.pin(&roots))
-                }
-                _ => None,
-            },
-            None => None,
-        };
-        let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
-        let promote = match pending {
-            Err(err) => {
-                let (stop, err) = err.matches_stop_iteration_keep();
-                (!stop).then_some(err)
+    let result_slot = match &mut outcome {
+        Some(exit) => match exit.as_mut() {
+            pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(err) => {
+                Some(err.pin(&roots))
             }
-            Ok(()) => None,
-        };
-        if let Some(slot) = result_slot {
-            if let Some(exit) = outcome.as_mut() {
-                if let pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(err) =
-                    exit.as_mut()
-                {
-                    err.reload(&roots, slot);
-                }
-            }
-        }
-        if let Some(mut err) = promote {
-            if !matches!(
-                outcome.as_deref(),
-                Some(pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(_))
-            ) {
-                err.pin(&roots);
-                outcome = Some(Box::new(
-                    pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(err),
-                ));
-            }
-        }
-    }
+            _ => None,
+        },
+        None => None,
+    };
     crate::call_jit::drain_backend_jit_exc();
     {
         let (driver, _) = driver_pair();
         driver.clear_exception();
     }
     crate::call_jit::clear_residual_call_exception();
+    if let Some(slot) = result_slot {
+        if let Some(exit) = outcome.as_mut() {
+            if let pyre_interpreter::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(err) =
+                exit.as_mut()
+            {
+                err.reload(&roots, slot);
+            }
+        }
+    }
     majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
     pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
     pyre_interpreter::call::clear_call_error();
@@ -16888,23 +16762,12 @@ fn run_compiled_sortkey(
         }
     }
     // Each `pending_err = …` above `break`s; no collecting call sits
-    // between that store and this tail. Drain and `drain_backend_jit_exc`
-    // collect. A GC object held by a native local is in a shadow-stack
-    // slot across those calls and is re-read after (`shadowstack.py`
-    // `push_roots`; `PyError::pin` / `reload` is `pin_root` then
-    // `from_raw` of the slot).
+    // between that store and this tail. `drain_backend_jit_exc` collects.
+    // A GC object held by a native local is in a shadow-stack slot across
+    // that call and is re-read after (`shadowstack.py` `push_roots`;
+    // `PyError::pin` / `reload` is `pin_root` then `from_raw` of the slot).
     let roots = pyre_object::gc_roots::push_roots();
-    let mut err_slot = pending_err.as_mut().map(|e| e.pin(&roots));
-    match pyre_interpreter::stack_check::drain_jit_pending_exception() {
-        Err(mut err) if err_slot.is_none() => {
-            err_slot = Some(err.pin(&roots));
-            pending_err = Some(err);
-        }
-        Err(_) | Ok(()) => {}
-    }
-    if let (Some(slot), Some(e)) = (err_slot, pending_err.as_mut()) {
-        e.reload(&roots, slot);
-    }
+    let err_slot = pending_err.as_mut().map(|e| e.pin(&roots));
     crate::call_jit::drain_backend_jit_exc();
     if let (Some(slot), Some(e)) = (err_slot, pending_err.as_mut()) {
         e.reload(&roots, slot);
@@ -21329,16 +21192,6 @@ fn execute_assembler(
         }
     }
 
-    // Drain the exception `park_jit_pending_error` parked
-    // (`unpackiterable_driver`). A prologue overflow is not in this
-    // slot: `stack_check_slowpath` publishes it through
-    // `jit_publish_exception` into `pos_exception`, and the assembler's
-    // `_build_stack_check_slowpath` carries `pos_exc_value` out through
-    // `propagate_exception_path`.
-    if let Err(exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
-        return Some(LoopResult::Done(Err(exc)));
-    }
-
     if majit_metainterp::majit_log_enabled() {
         let kind = match &outcome {
             DetailedDriverRunOutcome::Finished { .. } => "finished",
@@ -22400,14 +22253,6 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
             &env,
             || {},
         );
-        // Drain the exception `park_jit_pending_error` parked
-        // (`unpackiterable_driver`). A prologue overflow is already in
-        // `pos_exc_value` (`jit_publish_exception` /
-        // `_build_stack_check_slowpath`), not in this slot.
-        if let Err(exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
-            return Some(Err(exc));
-        }
-
         // compile.py handle_fail parity.
         if let DetailedDriverRunOutcome::GuardFailure {
             ref descr_arc,

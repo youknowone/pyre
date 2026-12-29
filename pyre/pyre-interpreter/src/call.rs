@@ -4225,15 +4225,13 @@ pub fn call_function_impl_result(
     let args_base = _roots.publish(args);
     let roots_moved = _roots.normalize_moved(root_base, 1 + arg_len);
 
-    // A JIT prologue may have published an overflow before entering this
-    // residual dispatcher, so preserve that pending exception.  Do not run a
-    // fresh stack check here: RPython's insert_ll_stackcheck places checks on
-    // recursive graph entries (PyPy marks PyFrame.execute_frame), not in front
-    // of every ObjSpace call.  In particular, CheckSignalAction must still be
-    // able to invoke the non-recursive default_int_handler while the current
-    // Python frame is handling a RecursionError.  Python frame call paths carry
-    // their stack check in funccall_valuestack / the JIT callee prologue.
-    crate::stack_check::drain_jit_pending_exception()?;
+    // Do not run a fresh stack check here: RPython's insert_ll_stackcheck
+    // places checks on recursive graph entries (PyPy marks
+    // PyFrame.execute_frame), not in front of every ObjSpace call.  In
+    // particular, CheckSignalAction must still be able to invoke the
+    // non-recursive default_int_handler while the current Python frame is
+    // handling a RecursionError.  Python frame call paths carry their stack
+    // check in funccall_valuestack / the JIT callee prologue.
 
     let callable = _roots.get(root_base);
     // `baseobjspace.py call_function` carries `args_w` as one
@@ -4244,9 +4242,7 @@ pub fn call_function_impl_result(
     // this orthodox list on the common fixed-arity paths.
     //
     // Only owed when the publish above actually followed a forwarding stub.
-    // The entry stack check cannot collect on its `Ok` leg -- it reads and
-    // clears a thread-local and builds an error on the other one -- so an
-    // unmoved run means the incoming slice already holds the live words, and
+    // An unmoved run means the incoming slice already holds the live words, and
     // rebuilding it would allocate a list per call to copy them.
     // `pop_roots` is a no-op when nothing moved: the incoming slice is still
     // the root. Rebuild only after a forwarding stub.
@@ -4407,7 +4403,6 @@ pub fn call_function_impl_result(
 pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.pin_roots(&[w_func, w_arg]);
-    crate::stack_check::drain_jit_pending_exception()?;
     let mut w_func = _roots.get(root_base);
     let mut w_arg = _roots.get(root_base + 1);
     unsafe {

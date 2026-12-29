@@ -19002,20 +19002,6 @@ fn unpackiterable_impl(
         // signature promises here, outside the traced/blackholed drain body.
         let hint_iterable = if ask_hint { w_iterable() } else { PY_NULL };
         let w_list = _unpackiterable_unknown_length(w_iterator, hint_iterable)?;
-        // `warmspot.py` re-raises `ExitFrameWithExceptionRef` out of
-        // `ll_portal_runner`.  jd1 is entered from a merge-point hook that
-        // returns unit, so a recording walk that ran the raising `next()` for
-        // real parks the error instead; surface it here, at the first host-side
-        // point after the drain.  It cannot be surfaced inside the drain loop:
-        // that body is the jitcode the jd1 walker records, and a `Result` shell
-        // of its own there is a discriminant switch over niladic constructors
-        // with no host symbol — `try_fuse_drain_match`
-        // (majit-translate front/result_exc.rs) rewrites only the one such
-        // shell it recognises, the `match next(w_iterator)` at the loop's core,
-        // and the walker faults executing any other.  The walk leaves a
-        // truncated list when it parked; raising discards it, which is what the
-        // raise means.
-        crate::stack_check::drain_jit_pending_exception()?;
         Ok(drain_collect_items(w_list))
     } else {
         // baseobjspace.py:996-998 — known-length path with shape validation.

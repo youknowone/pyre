@@ -9374,11 +9374,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::module::_weakref::interp__weakref::callable_proxy_type,
     );
 
-    // Stack-overflow / JIT-pending-exception bookkeeping accessors, all
-    // `#[dont_look_inside]` (PYRE_STACKTOOBIG static / TL_JIT_PENDING_EXCEPTION
-    // thread-local reads with no extractable graph).  The slowpath is
-    // already a C-ABI residual the backend calls directly; the wrappers
-    // become residual Calls.
+    // Stack-overflow bookkeeping accessors, all `#[dont_look_inside]`
+    // (PYRE_STACKTOOBIG static reads with no extractable graph).  The
+    // slowpath is already a C-ABI residual the backend calls directly;
+    // the wrappers become residual Calls.
     cp1!(
         &mut entries,
         "pyre_interpreter::stack_check::pyre_stack_too_big_slowpath",
@@ -9388,11 +9387,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::stack_check::stack_check",
         crate::stack_check::stack_check_jit_abi,
-    );
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::stack_check::drain_jit_pending_exception",
-        crate::stack_check::drain_jit_pending_exception_jit_abi,
     );
     // `ncells` / `npure_cellvars` take a `CodeObject` and carry
     // `#[elidable_cannot_raise]`.  `call.rs:has_cannot_raise_assertion`
