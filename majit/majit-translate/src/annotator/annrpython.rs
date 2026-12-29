@@ -89,20 +89,22 @@ struct AnnotatedScope {
 /// and [`evict`](Self::evict) so an open scope cannot miss a change.
 pub struct AnnotatedBlocks {
     blocks: IndexMap<BlockKey, Option<GraphRef>>,
-    scope: Option<AnnotatedScope>,
+    /// A scope opens and closes under a shared borrow of the map.
+    scope: RefCell<Option<AnnotatedScope>>,
 }
 
 impl AnnotatedBlocks {
     pub fn new() -> Self {
         Self {
             blocks: IndexMap::new(),
-            scope: None,
+            scope: RefCell::new(None),
         }
     }
 
     /// True when `key` was in `annotated` at the current scope's entry.
     pub fn was_annotated_at_entry(&self, key: &BlockKey) -> bool {
-        let Some(scope) = self.scope.as_ref() else {
+        let scope = self.scope.borrow();
+        let Some(scope) = scope.as_ref() else {
             return self.blocks.contains_key(key);
         };
         scope.removed.contains(key) || (self.blocks.contains_key(key) && !scope.added.contains(key))
@@ -111,7 +113,7 @@ impl AnnotatedBlocks {
     pub fn insert(&mut self, key: BlockKey, value: Option<GraphRef>) -> Option<Option<GraphRef>> {
         let absent = !self.blocks.contains_key(&key);
         if absent
-            && let Some(scope) = self.scope.as_mut()
+            && let Some(scope) = self.scope.get_mut().as_mut()
             && !scope.removed.swap_remove(&key)
         {
             scope.added.insert(key.clone());
@@ -122,7 +124,7 @@ impl AnnotatedBlocks {
     pub fn shift_remove(&mut self, key: &BlockKey) -> Option<Option<GraphRef>> {
         let old = self.blocks.shift_remove(key);
         if old.is_some()
-            && let Some(scope) = self.scope.as_mut()
+            && let Some(scope) = self.scope.get_mut().as_mut()
             && !scope.added.swap_remove(key)
         {
             scope.removed.insert(key.clone());
@@ -131,11 +133,11 @@ impl AnnotatedBlocks {
     }
 
     /// Install an empty scope and return the previous one.
-    fn open_scope(&mut self) -> Option<AnnotatedScope> {
-        self.scope.replace(AnnotatedScope {
+    fn open_scope(&self) -> Option<AnnotatedScope> {
+        self.scope.replace(Some(AnnotatedScope {
             added: IndexSet::new(),
             removed: IndexSet::new(),
-        })
+        }))
     }
 
     /// Restore `saved` and, when it is a scope, note this closed scope's
@@ -143,10 +145,9 @@ impl AnnotatedBlocks {
     ///
     /// Runs for committed and uncommitted scopes alike: an outer scope
     /// covers the changes made inside this one.
-    fn close_scope(&mut self, saved: Option<AnnotatedScope>) {
-        let closed = self.scope.take();
-        self.scope = saved;
-        if let Some(outer) = self.scope.as_mut()
+    fn close_scope(&self, saved: Option<AnnotatedScope>) {
+        let closed = self.scope.replace(saved);
+        if let Some(outer) = self.scope.borrow_mut().as_mut()
             && let Some(closed) = closed
         {
             for key in closed.added {
@@ -168,7 +169,7 @@ impl AnnotatedBlocks {
             if !self.blocks.contains_key(key) {
                 continue;
             }
-            if let Some(scope) = self.scope.as_mut()
+            if let Some(scope) = self.scope.get_mut().as_mut()
                 && !scope.added.swap_remove(key)
             {
                 scope.removed.insert(key.clone());
@@ -831,6 +832,7 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                 // not present at entry would take those too.
                 let had_new = annotated
                     .scope
+                    .borrow()
                     .as_ref()
                     .is_some_and(|s| !s.added.is_empty());
                 if had_new {
@@ -843,23 +845,27 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     // annotations). `unpoison_failed_subject_callees`
                     // is the single unfix.
                     let evicted: IndexSet<BlockKey> = match self.ann.fixed_graphs.try_borrow() {
-                        Ok(fixed) => annotated
-                            .scope
-                            .as_ref()
-                            .map(|s| {
-                                s.added
-                                    .iter()
-                                    .filter(|k| {
-                                        !annotated
-                                            .blocks
-                                            .get(*k)
-                                            .and_then(Option::as_ref)
-                                            .is_some_and(|gr| fixed.contains_key(&GraphKey::of(gr)))
-                                    })
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        Ok(fixed) => {
+                            let scope = annotated.scope.borrow();
+                            scope
+                                .as_ref()
+                                .map(|s| {
+                                    s.added
+                                        .iter()
+                                        .filter(|k| {
+                                            !annotated
+                                                .blocks
+                                                .get(*k)
+                                                .and_then(Option::as_ref)
+                                                .is_some_and(|gr| {
+                                                    fixed.contains_key(&GraphKey::of(gr))
+                                                })
+                                        })
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        }
                         Err(_) => IndexSet::new(),
                     };
                     for k in &evicted {
@@ -895,7 +901,7 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             }
         }
         if let Some(saved) = self.saved_annotated_scope.take()
-            && let Ok(mut annotated) = self.ann.annotated.try_borrow_mut()
+            && let Ok(annotated) = self.ann.annotated.try_borrow()
         {
             annotated.close_scope(saved);
         }
@@ -2082,7 +2088,7 @@ impl RPythonAnnotator {
             .immutable_cache_journal
             .borrow_mut()
             .replace(Vec::new());
-        let saved_annotated_scope = Some(self.annotated.borrow_mut().open_scope());
+        let saved_annotated_scope = Some(self.annotated.borrow().open_scope());
         let links_followed_len_at_entry = self.links_followed.borrow().len();
         AddedBlocksGuard {
             ann: self,
@@ -5267,6 +5273,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn annotated_scope_closes_under_a_shared_borrow() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph_a = mk_graph("a", 0);
+        let block_a = graph_a.borrow().startblock.clone();
+        let key_a = BlockKey::of(&block_a);
+        let graph_b = mk_graph("b", 0);
+        let block_b = graph_b.borrow().startblock.clone();
+        let key_b = BlockKey::of(&block_b);
+
+        let outer = ann.enter_added_blocks_scope();
+        ann.annotated
+            .borrow_mut()
+            .insert(key_a.clone(), Some(Rc::clone(&graph_a)));
+        ann.all_blocks
+            .borrow_mut()
+            .insert(key_a.clone(), block_a.clone());
+
+        let inner = {
+            let _hold = ann.annotated.borrow();
+            ann.enter_added_blocks_scope()
+        };
+        ann.annotated
+            .borrow_mut()
+            .insert(key_b.clone(), Some(Rc::clone(&graph_b)));
+        ann.all_blocks
+            .borrow_mut()
+            .insert(key_b.clone(), block_b.clone());
+        inner.commit();
+        {
+            let _hold = ann.annotated.borrow();
+            drop(inner);
+        }
+        drop(outer);
+
+        assert!(
+            !ann.annotated.borrow().contains_key(&key_a),
+            "uncommitted outer scope must evict A"
+        );
+        assert!(
+            !ann.annotated.borrow().contains_key(&key_b),
+            "uncommitted outer scope must evict B"
+        );
+        assert!(
+            !ann.all_blocks.borrow().contains_key(&key_a),
+            "uncommitted outer scope must evict A from all_blocks"
+        );
+        assert!(
+            !ann.all_blocks.borrow().contains_key(&key_b),
+            "uncommitted outer scope must evict B from all_blocks"
+        );
     }
 
     #[test]
