@@ -686,19 +686,37 @@ impl W_Pickler {
         let configured_dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
         // `persistent_id` resolves to a subclass method override or the
-        // instance value set through the getter (its getter raises while
-        // unset, so a base pickler resolves to `PY_NULL`); `reducer_override`
-        // is a subclass hook only (absent on a base pickler).  An explicit
-        // `persistent_id = None` / `reducer_override = None` is kept as the
+        // instance value set through the getter (unset, it is the base method);
+        // `reducer_override` is a subclass hook only (absent on a base
+        // pickler).  An explicit `persistent_id = None` /
+        // `reducer_override = None` is kept as the
         // hook: `dump` then calls `None(obj)` and raises `TypeError`, matching
         // `_pickle` (only deleting/leaving it unset disables the hook).
-        // `findattr_result` propagates a hook property's own error instead of
-        // panicking; each resolved hook is pinned before the next lookup.
-        let pers_func = pyre_interpreter::baseobjspace::findattr_result(
+        // Each resolved hook is pinned before the next lookup.
+        // [3.15-spec] the base type has the method, so an AttributeError is the
+        // getter's own and propagates; the base method of this pickler is dropped
+        // here, so `save` does not call it for every object <->
+        // `interp_pickle.py W_Pickler.__init__` uses `space.findattr`; evidence:
+        // v3.15.0 `Modules/_pickle.c dump` (`PyObject_GetAttr`, then the
+        // `PyCFunction_GET_SELF` / `PyCFunction_GET_FUNCTION` test).
+        let pers_func = pyre_interpreter::baseobjspace::getattr_str(
             pyre_object::gc_roots::shadow_stack_get(self_slot),
             "persistent_id",
-        )?
-        .unwrap_or(pyre_object::PY_NULL);
+        )?;
+        let is_base_method = unsafe {
+            pyre_object::is_method(pers_func)
+                && pyre_object::w_method_get_self(pers_func)
+                    == pyre_object::gc_roots::shadow_stack_get(self_slot)
+                && pyre_interpreter::runtime_ops::type_dict_lookup(
+                    type_object(),
+                    "__persistent_id_default",
+                ) == Some(pyre_object::w_method_get_func(pers_func))
+        };
+        let pers_func = if is_base_method {
+            pyre_object::PY_NULL
+        } else {
+            pers_func
+        };
         let _ = pyre_object::gc_roots::pin_root(pers_func);
         let pers_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let reducer_override = pyre_interpreter::baseobjspace::findattr_result(
