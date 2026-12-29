@@ -42,8 +42,8 @@ pub fn ensure_provider() {
     {
         use rustls::crypto::aws_lc_rs;
         let ext = CryptoExt {
-            all_cipher_suites: Some(aws_lc_rs::ALL_CIPHER_SUITES),
-            default_cipher_suites: Some(aws_lc_rs::DEFAULT_CIPHER_SUITES),
+            all_cipher_suites: Some(CIPHER_SUITES),
+            default_cipher_suites: Some(CIPHER_SUITES),
             all_kx_groups: Some(aws_lc_rs::ALL_KX_GROUPS),
             any_supported_key: Some(aws_lc_rs::sign::any_supported_type),
             ticketer: aws_lc_rs::Ticketer::new,
@@ -151,11 +151,12 @@ pub struct Context {
     // one stat per directory once the contents are stable.
     capath_cache: Mutex<Option<(Vec<CapathStamp>, Arc<Vec<Vec<u8>>>)>>,
     crls: Vec<CertificateRevocationListDer<'static>>,
-    cipher_suites: Option<Vec<rustls::SupportedCipherSuite>>,
-    /// TLS 1.3 suites from `SSLContext.set_ciphersuites`.  Independent of
+    /// `SSL_CTX.cipher_list`, the TLS 1.2 suites in the order of preference.
+    cipher_suites: Vec<rustls::SupportedCipherSuite>,
+    /// `SSL_CTX.tls13_ciphersuites`, in the order of preference.  Independent of
     /// `cipher_suites` so `SSL_CTX_set_cipher_list` cannot drop TLS 1.3 and
     /// `SSL_CTX_set_ciphersuites` cannot drop TLS 1.2.
-    tls13_cipher_suites: Option<Vec<rustls::SupportedCipherSuite>>,
+    tls13_cipher_suites: Vec<rustls::SupportedCipherSuite>,
     kx_groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
     /// Schemes from `SSLContext.set_server_sigalgs` (`SSL_CTX_set1_sigalgs_list`).
     server_sigalgs: Option<Vec<rustls::SignatureScheme>>,
@@ -324,8 +325,10 @@ impl Context {
             capaths: Vec::new(),
             capath_cache: Mutex::new(None),
             crls: Vec::new(),
-            cipher_suites: None,
-            tls13_cipher_suites: None,
+            cipher_suites: parse_cipher_string(DEFAULT_CIPHER_STRING)
+                .expect("the default cipher string selects ciphers"),
+            tls13_cipher_suites: parse_ciphersuites(DEFAULT_CIPHERSUITES)
+                .expect("the default ciphersuites are known"),
             kx_groups: None,
             server_sigalgs: None,
             client_sigalgs: None,
@@ -1456,6 +1459,30 @@ pub fn oid_by_name(name: &str) -> Option<OidInfo> {
     host_ssl::oid::find_by_name(name).map(oid_info)
 }
 
+/// `PY_SSL_DEFAULT_CIPHER_STRING`, which every new context applies.
+const DEFAULT_CIPHER_STRING: &str = "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:\
+                                     !aNULL:!eNULL:!aDSS:!SHA1:!AESCCM";
+/// `TLS_DEFAULT_CIPHERSUITES`.
+const DEFAULT_CIPHERSUITES: &str =
+    "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+
+/// The suites of the provider in the order of `ssl_create_cipher_list`, which
+/// is the order of the ciphers that one word of a cipher string selects.
+static CIPHER_SUITES: &[rustls::SupportedCipherSuite] = {
+    use rustls::crypto::aws_lc_rs::cipher_suite::*;
+    &[
+        TLS13_AES_256_GCM_SHA384,
+        TLS13_CHACHA20_POLY1305_SHA256,
+        TLS13_AES_128_GCM_SHA256,
+        TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    ]
+};
+
 #[derive(Clone, Copy)]
 struct CipherInfo {
     name: &'static str,
@@ -1463,29 +1490,18 @@ struct CipherInfo {
     bits: i32,
     aead: bool,
     symmetric: &'static str,
-    digest: &'static str,
     kea: &'static str,
     auth: &'static str,
 }
 
+/// What `cipher_to_dict` reports of each entry of [`CIPHER_SUITES`].
 const CIPHERS: &[CipherInfo] = &[
-    CipherInfo {
-        name: "TLS_AES_128_GCM_SHA256",
-        protocol: "TLSv1.3",
-        bits: 128,
-        aead: true,
-        symmetric: "aes-128-gcm",
-        digest: "sha256",
-        kea: "kx-any",
-        auth: "auth-any",
-    },
     CipherInfo {
         name: "TLS_AES_256_GCM_SHA384",
         protocol: "TLSv1.3",
         bits: 256,
         aead: true,
         symmetric: "aes-256-gcm",
-        digest: "sha384",
         kea: "kx-any",
         auth: "auth-any",
     },
@@ -1495,19 +1511,17 @@ const CIPHERS: &[CipherInfo] = &[
         bits: 256,
         aead: true,
         symmetric: "chacha20-poly1305",
-        digest: "sha256",
         kea: "kx-any",
         auth: "auth-any",
     },
     CipherInfo {
-        name: "ECDHE-ECDSA-AES128-GCM-SHA256",
-        protocol: "TLSv1.2",
+        name: "TLS_AES_128_GCM_SHA256",
+        protocol: "TLSv1.3",
         bits: 128,
         aead: true,
         symmetric: "aes-128-gcm",
-        digest: "sha256",
-        kea: "kx-ecdhe",
-        auth: "auth-ecdsa",
+        kea: "kx-any",
+        auth: "auth-any",
     },
     CipherInfo {
         name: "ECDHE-ECDSA-AES256-GCM-SHA384",
@@ -1515,7 +1529,42 @@ const CIPHERS: &[CipherInfo] = &[
         bits: 256,
         aead: true,
         symmetric: "aes-256-gcm",
-        digest: "sha384",
+        kea: "kx-ecdhe",
+        auth: "auth-ecdsa",
+    },
+    CipherInfo {
+        name: "ECDHE-RSA-AES256-GCM-SHA384",
+        protocol: "TLSv1.2",
+        bits: 256,
+        aead: true,
+        symmetric: "aes-256-gcm",
+        kea: "kx-ecdhe",
+        auth: "auth-rsa",
+    },
+    CipherInfo {
+        name: "ECDHE-ECDSA-CHACHA20-POLY1305",
+        protocol: "TLSv1.2",
+        bits: 256,
+        aead: true,
+        symmetric: "chacha20-poly1305",
+        kea: "kx-ecdhe",
+        auth: "auth-ecdsa",
+    },
+    CipherInfo {
+        name: "ECDHE-RSA-CHACHA20-POLY1305",
+        protocol: "TLSv1.2",
+        bits: 256,
+        aead: true,
+        symmetric: "chacha20-poly1305",
+        kea: "kx-ecdhe",
+        auth: "auth-rsa",
+    },
+    CipherInfo {
+        name: "ECDHE-ECDSA-AES128-GCM-SHA256",
+        protocol: "TLSv1.2",
+        bits: 128,
+        aead: true,
+        symmetric: "aes-128-gcm",
         kea: "kx-ecdhe",
         auth: "auth-ecdsa",
     },
@@ -1525,49 +1574,30 @@ const CIPHERS: &[CipherInfo] = &[
         bits: 128,
         aead: true,
         symmetric: "aes-128-gcm",
-        digest: "sha256",
-        kea: "kx-ecdhe",
-        auth: "auth-rsa",
-    },
-    CipherInfo {
-        name: "ECDHE-RSA-AES256-GCM-SHA384",
-        protocol: "TLSv1.2",
-        bits: 256,
-        aead: true,
-        symmetric: "aes-256-gcm",
-        digest: "sha384",
         kea: "kx-ecdhe",
         auth: "auth-rsa",
     },
 ];
 
 #[inline(never)]
-pub fn cipher_count() -> usize {
-    CIPHERS.len()
-}
-#[inline(never)]
 pub fn cipher_name(index: usize) -> &'static str {
     CIPHERS[index].name
 }
 #[inline(never)]
 pub fn cipher_id(index: usize) -> i64 {
-    #[cfg(feature = "host_env")]
-    {
-        if let Some(suite) = suite_by_openssl_name(CIPHERS[index].name) {
-            return i64::from(cipher::describe(&suite).id);
-        }
-    }
-    index as i64
+    0x0300_0000 | i64::from(u16::from(CIPHER_SUITES[index].suite()))
 }
 #[inline(never)]
 pub fn cipher_description(index: usize) -> String {
     #[cfg(feature = "host_env")]
     {
-        if let Some(suite) = suite_by_openssl_name(CIPHERS[index].name) {
-            return cipher::describe(&suite).description;
-        }
+        ensure_provider();
+        cipher::describe(&CIPHER_SUITES[index]).description
     }
-    CIPHERS[index].name.to_string()
+    #[cfg(not(feature = "host_env"))]
+    {
+        CIPHERS[index].name.to_string()
+    }
 }
 #[inline(never)]
 pub fn cipher_protocol(index: usize) -> &'static str {
@@ -1586,10 +1616,6 @@ pub fn cipher_symmetric(index: usize) -> &'static str {
     CIPHERS[index].symmetric
 }
 #[inline(never)]
-pub fn cipher_digest(index: usize) -> &'static str {
-    CIPHERS[index].digest
-}
-#[inline(never)]
 pub fn cipher_kea(index: usize) -> &'static str {
     CIPHERS[index].kea
 }
@@ -1604,35 +1630,8 @@ pub fn validate_cipher_string(pattern: &str) -> Result<(), &'static str> {
 }
 
 #[inline(never)]
-pub fn default_cipher_string() -> String {
-    #[cfg(feature = "host_env")]
-    {
-        ensure_provider();
-        cipher::default_cipher_string()
-    }
-    #[cfg(not(feature = "host_env"))]
-    {
-        "rustls default cipher suites".to_string()
-    }
-}
-
-fn suite_by_openssl_name(name: &str) -> Option<rustls::SupportedCipherSuite> {
-    ensure_provider();
-    #[cfg(feature = "host_env")]
-    {
-        CryptoExt::get_ext()
-            .all_ciphers_or_default()
-            .iter()
-            .copied()
-            .find(|suite| cipher::describe(suite).name == name)
-    }
-    #[cfg(not(feature = "host_env"))]
-    {
-        rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
-            .iter()
-            .copied()
-            .find(|suite| openssl_cipher_name(*suite) == Some(name))
-    }
+pub fn default_cipher_string() -> &'static str {
+    DEFAULT_CIPHER_STRING
 }
 
 /// OpenSSL's name for each cipher suite rustls can negotiate.
@@ -1643,7 +1642,8 @@ fn suite_by_openssl_name(name: &str) -> Option<rustls::SupportedCipherSuite> {
 /// rustls upgrade cannot silently change either.
 ///
 /// A suite absent from this table is neither selectable nor reportable, so a
-/// provider gaining one has to be named here as well as in [`CIPHERS`].
+/// provider gaining one has to be named here as well as in [`CIPHER_SUITES`]
+/// and [`CIPHERS`].
 fn openssl_cipher_name(suite: rustls::SupportedCipherSuite) -> Option<&'static str> {
     #[cfg(feature = "host_env")]
     {
@@ -1685,7 +1685,7 @@ fn cipher_pattern_matches(suite: rustls::SupportedCipherSuite, pattern: &str) ->
         "AES256" => name.contains("AES256"),
         "AESGCM" => name.contains("AES") && name.contains("GCM"),
         "CHACHA20" => name.contains("CHACHA20"),
-        "ECDHE" | "KECDHE" => name.contains("ECDHE"),
+        "ECDH" | "ECDHE" | "KECDHE" => name.contains("ECDHE"),
         "ECDSA" | "AECDSA" => name.contains("ECDSA"),
         "RSA" | "ARSA" | "KRSA" => name.contains("RSA"),
         "NULL" | "ANULL" | "ENULL" => false,
@@ -1697,49 +1697,41 @@ fn cipher_pattern_matches(suite: rustls::SupportedCipherSuite, pattern: &str) ->
     }
 }
 
-/// Whether the cipher named by [`cipher_name`] survives this context's
-/// `set_ciphers()` / `set_ciphersuites()` filters.  TLS 1.3 suites ignore
-/// `SSL_CTX_set_cipher_list` and follow `SSL_CTX_set_ciphersuites`.
+/// `SSL_CTX_get_ciphers`: the table indexes of the ciphers of this context, in
+/// the order of preference and with the suites of TLS 1.3 first.
 ///
 /// # Safety
 /// `context` must point to a live [`Context`].
 #[inline(never)]
-pub unsafe fn context_cipher_enabled(context: *const Context, index: usize) -> bool {
+pub unsafe fn context_ciphers(context: *const Context) -> Vec<usize> {
     let context = unsafe { &*context };
-    let entry = CIPHERS[index];
-    if entry.protocol == "TLSv1.3" {
-        return match &context.tls13_cipher_suites {
-            Some(selected) => selected
+    let suites = context.tls13_cipher_suites.iter();
+    suites
+        .chain(&context.cipher_suites)
+        .filter_map(|suite| {
+            CIPHER_SUITES
                 .iter()
-                .any(|suite| openssl_cipher_name(*suite) == Some(entry.name)),
-            None => true,
-        };
-    }
-    let Some(selected) = &context.cipher_suites else {
-        return true;
-    };
-    selected
-        .iter()
-        .any(|suite| openssl_cipher_name(*suite) == Some(entry.name))
+                .position(|known| known.suite() == suite.suite())
+        })
+        .collect()
 }
 
+/// The TLS 1.2 suites that an OpenSSL cipher string selects, in its order.
 fn parse_cipher_string(pattern: &str) -> Result<Vec<rustls::SupportedCipherSuite>, &'static str> {
     ensure_provider();
     #[cfg(feature = "host_env")]
     {
-        let (selected, _) = cipher::CipherList::parse_to_rustls(pattern)
-            .ok()
-            .filter(|(suites, _)| suites.iter().any(|suite| suite.tls13().is_none()))
-            .ok_or("No cipher can be selected.")?;
-        Ok(cipher::restore_default_tls13(
-            selected,
-            CryptoExt::get_ext().default_ciphers_or_provider(),
-        ))
+        let (mut selected, _) = cipher::CipherList::parse_to_rustls(pattern)
+            .map_err(|_| "No cipher can be selected.")?;
+        selected.retain(|suite| suite.tls13().is_none());
+        if selected.is_empty() {
+            Err("No cipher can be selected.")
+        } else {
+            Ok(selected)
+        }
     }
     #[cfg(not(feature = "host_env"))]
     {
-        let provider =
-            rustls::crypto::CryptoProvider::get_default().expect("the _ssl provider is installed");
         let mut selected = Vec::new();
         let mut exclusions = Vec::new();
         for raw in pattern.split(':') {
@@ -1752,7 +1744,7 @@ fn parse_cipher_string(pattern: &str) -> Result<Vec<rustls::SupportedCipherSuite
                 continue;
             }
             let parts: Vec<&str> = token.split('+').collect();
-            for suite in &provider.cipher_suites {
+            for suite in CIPHER_SUITES {
                 if parts
                     .iter()
                     .all(|part| cipher_pattern_matches(*suite, part))
@@ -1777,8 +1769,8 @@ fn parse_cipher_string(pattern: &str) -> Result<Vec<rustls::SupportedCipherSuite
     }
 }
 
-/// Apply OpenSSL's TLS <= 1.2 cipher-list selection. TLS 1.3 suites remain
-/// provider defaults, matching `SSL_CTX_set_cipher_list` semantics.
+/// Apply OpenSSL's TLS <= 1.2 cipher-list selection. The TLS 1.3 suites stay
+/// as they are, matching `SSL_CTX_set_cipher_list` semantics.
 ///
 /// # Safety
 /// `context` must point to a live [`Context`].
@@ -1787,7 +1779,7 @@ pub unsafe fn context_set_cipher_list(
     context: *mut Context,
     pattern: &str,
 ) -> Result<(), &'static str> {
-    unsafe { (*context).cipher_suites = Some(parse_cipher_string(pattern)?) };
+    unsafe { (*context).cipher_suites = parse_cipher_string(pattern)? };
     unsafe { (&*context).invalidate_policy() };
     Ok(())
 }
@@ -1822,7 +1814,10 @@ fn parse_ciphersuites(pattern: &str) -> Result<Vec<rustls::SupportedCipherSuite>
             continue;
         }
         saw_token = true;
-        let Some(suite) = suite_by_openssl_name(name).filter(|suite| suite.tls13().is_some())
+        let Some(suite) = CIPHER_SUITES
+            .iter()
+            .copied()
+            .find(|suite| suite.tls13().is_some() && openssl_cipher_name(*suite) == Some(name))
         else {
             continue;
         };
@@ -1850,7 +1845,7 @@ pub unsafe fn context_set_ciphersuites(
     context: *mut Context,
     pattern: &str,
 ) -> Result<(), &'static str> {
-    unsafe { (*context).tls13_cipher_suites = Some(parse_ciphersuites(pattern)?) };
+    unsafe { (*context).tls13_cipher_suites = parse_ciphersuites(pattern)? };
     unsafe { (&*context).invalidate_policy() };
     Ok(())
 }
@@ -2818,34 +2813,22 @@ fn capath_certificates(context: &Context) -> Arc<Vec<Vec<u8>>> {
     certificates
 }
 
-fn provider_for_context(context: &Context) -> Arc<rustls::crypto::CryptoProvider> {
+/// The provider restricted to the ciphers and groups of the context. A suite of
+/// a version that is not enabled is not offered, as `ssl_cipher_disabled` has it.
+fn provider_for_context(
+    context: &Context,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<rustls::crypto::CryptoProvider> {
     let mut provider = rustls::crypto::CryptoProvider::get_default()
         .expect("the _ssl provider is installed")
         .as_ref()
         .clone();
-    let tls12: Vec<_> = match &context.cipher_suites {
-        Some(selected) => selected
-            .iter()
-            .copied()
-            .filter(|suite| suite.tls13().is_none())
-            .collect(),
-        None => provider
-            .cipher_suites
-            .iter()
-            .copied()
-            .filter(|suite| suite.tls13().is_none())
-            .collect(),
-    };
-    let tls13: Vec<_> = match &context.tls13_cipher_suites {
-        Some(selected) => selected.clone(),
-        None => provider
-            .cipher_suites
-            .iter()
-            .copied()
-            .filter(|suite| suite.tls13().is_some())
-            .collect(),
-    };
-    provider.cipher_suites = tls13.into_iter().chain(tls12).collect();
+    let suites = context.tls13_cipher_suites.iter();
+    provider.cipher_suites = suites
+        .chain(&context.cipher_suites)
+        .filter(|suite| versions.contains(&suite.version()))
+        .copied()
+        .collect();
     if let Some(groups) = &context.kx_groups {
         provider.kx_groups = groups.clone();
     }
@@ -4051,10 +4034,11 @@ fn completed_certified_keys(
 fn client_config(
     context: &Context,
 ) -> NativeResult<(rustls::ClientConfig, Arc<VerifiedChainBuilder>)> {
-    let provider = provider_for_context(context);
+    let versions = enabled_versions(context)?;
+    let provider = provider_for_context(context, versions);
     let supported = provider.signature_verification_algorithms;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(enabled_versions(context)?)
+        .with_protocol_versions(versions)
         .map_err(|error| (0, format!("[SSL] invalid TLS configuration: {error}")))?;
     let (roots, root_der, deferred_roots) = verification_roots(context);
     let chain_builder = if context.verify_mode == CERT_NONE {
@@ -4133,10 +4117,11 @@ fn server_config(
             "[SSL] server-side connection requires a certificate and private key".to_string(),
         ));
     }
-    let provider = provider_for_context(context);
+    let versions = enabled_versions(context)?;
+    let provider = provider_for_context(context, versions);
     let supported = provider.signature_verification_algorithms;
     let builder = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(enabled_versions(context)?)
+        .with_protocol_versions(versions)
         .map_err(|error| (0, format!("[SSL] invalid TLS configuration: {error}")))?;
     let (roots, root_der, deferred_roots) = verification_roots(context);
     let certified_keys = restrict_certified_keys(
@@ -4190,6 +4175,7 @@ fn server_config(
     let mut config = wants_server_cert.with_cert_resolver(Arc::new(MultiCertResolver {
         keys: certified_keys,
     }));
+    config.ignore_client_order = context.options & SslOp::CIPHER_SERVER_PREFERENCE.bits() != 0;
     config.alpn_protocols = context.alpn_protocols.clone();
     config.session_storage = context.server_session_store.clone();
     config.ticketer = context.server_ticketer.clone();
@@ -5962,11 +5948,9 @@ pub unsafe fn connection_shared_ciphers(
 ) -> Option<Vec<usize>> {
     let peer_ciphers = unsafe { &*connection }.peer_ciphers.as_ref()?;
     Some(
-        (0..cipher_count())
-            .filter(|&index| {
-                peer_ciphers.contains(&(cipher_id(index) as u16))
-                    && unsafe { context_cipher_enabled(context, index) }
-            })
+        unsafe { context_ciphers(context) }
+            .into_iter()
+            .filter(|&index| peer_ciphers.contains(&u16::from(CIPHER_SUITES[index].suite())))
             .collect(),
     )
 }
@@ -6390,6 +6374,86 @@ mod tests {
         }
     }
 
+    unsafe fn cipher_names(context: *const Context) -> Vec<&'static str> {
+        let ciphers = unsafe { context_ciphers(context) };
+        ciphers.into_iter().map(cipher_name).collect()
+    }
+
+    #[test]
+    fn ciphers_keep_the_order_of_the_cipher_string() {
+        ensure_provider();
+        for (index, suite) in CIPHER_SUITES.iter().enumerate() {
+            assert_eq!(openssl_cipher_name(*suite), Some(cipher_name(index)));
+        }
+        let ctx = context_new(PROTOCOL_TLS_CLIENT).unwrap();
+        unsafe {
+            assert_eq!(
+                cipher_names(ctx),
+                [
+                    "TLS_AES_256_GCM_SHA384",
+                    "TLS_CHACHA20_POLY1305_SHA256",
+                    "TLS_AES_128_GCM_SHA256",
+                    "ECDHE-ECDSA-AES256-GCM-SHA384",
+                    "ECDHE-RSA-AES256-GCM-SHA384",
+                    "ECDHE-ECDSA-AES128-GCM-SHA256",
+                    "ECDHE-RSA-AES128-GCM-SHA256",
+                    "ECDHE-ECDSA-CHACHA20-POLY1305",
+                    "ECDHE-RSA-CHACHA20-POLY1305",
+                ]
+            );
+            context_set_ciphersuites(ctx, "").unwrap();
+            for (list, names) in [
+                (
+                    "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384",
+                    ["ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES256-GCM-SHA384"],
+                ),
+                (
+                    "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256",
+                    ["ECDHE-RSA-AES256-GCM-SHA384", "ECDHE-RSA-AES128-GCM-SHA256"],
+                ),
+                (
+                    "ECDHE+CHACHA20",
+                    [
+                        "ECDHE-ECDSA-CHACHA20-POLY1305",
+                        "ECDHE-RSA-CHACHA20-POLY1305",
+                    ],
+                ),
+            ] {
+                context_set_cipher_list(ctx, list).unwrap();
+                assert_eq!(cipher_names(ctx), names, "{list}");
+            }
+            context_free(ctx);
+        }
+    }
+
+    #[cfg(feature = "host_env")]
+    #[test]
+    fn a_tls12_server_picks_the_cipher_by_its_preference() {
+        const AES128: &str = "ECDHE-RSA-AES128-GCM-SHA256";
+        const AES256: &str = "ECDHE-RSA-AES256-GCM-SHA384";
+        for (preference, expected) in [(true, AES256), (false, AES128)] {
+            unsafe {
+                let (client_ctx, server_ctx, client, server) = tls13_pair(|client, server| {
+                    context_set_maximum_version(client, 0x303);
+                    context_set_cipher_list(client, &format!("{AES128}:{AES256}")).unwrap();
+                    context_set_cipher_list(server, &format!("{AES256}:{AES128}")).unwrap();
+                    if !preference {
+                        let options = SslOp::DEFAULT - SslOp::CIPHER_SERVER_PREFERENCE;
+                        context_set_options(server, options.bits());
+                    }
+                });
+                handshake_pair(client, server, server_ctx).unwrap();
+                for connection in [client, server] {
+                    assert_eq!(connection_cipher(connection).unwrap().0, expected);
+                }
+                let shared = connection_shared_ciphers(server, server_ctx).unwrap();
+                let shared: Vec<_> = shared.into_iter().map(cipher_name).collect();
+                assert_eq!(shared, [AES256, AES128]);
+                free_pair(client_ctx, server_ctx, client, server);
+            }
+        }
+    }
+
     #[test]
     fn set_ciphersuites_rejects_unknown_only_lists() {
         let ctx = context_new(PROTOCOL_TLS_CLIENT).unwrap();
@@ -6404,10 +6468,10 @@ mod tests {
             );
             assert!(context_set_ciphersuites(ctx, "").is_ok());
             assert!(context_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:XXX").is_ok());
-            assert!(context_cipher_enabled(ctx, 0));
-            context_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256").unwrap();
-            assert!(context_cipher_enabled(ctx, 0));
-            assert!(!context_cipher_enabled(ctx, 1));
+            assert_eq!(
+                cipher_names(ctx)[..2],
+                ["TLS_AES_128_GCM_SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384"]
+            );
             context_free(ctx);
         }
     }

@@ -267,8 +267,8 @@ pub unsafe fn context_cert_store_stats(_context: *const Context) -> (usize, usiz
 pub unsafe fn context_ca_certs(_context: *const Context) -> Vec<Vec<u8>> {
     Vec::new()
 }
-pub unsafe fn context_cipher_enabled(_context: *const Context, _index: usize) -> bool {
-    false
+pub unsafe fn context_ciphers(_context: *const Context) -> Vec<usize> {
+    Vec::new()
 }
 pub unsafe fn context_set_cipher_list(
     _context: *mut Context,
@@ -443,9 +443,6 @@ pub fn oid_by_name(name: &str) -> Option<OidInfo> {
     host_ssl::oid::find_by_name(name).map(oid_info)
 }
 
-pub fn cipher_count() -> usize {
-    0
-}
 pub fn cipher_name(_index: usize) -> &'static str {
     ""
 }
@@ -467,9 +464,6 @@ pub fn cipher_aead(_index: usize) -> bool {
 pub fn cipher_symmetric(_index: usize) -> &'static str {
     ""
 }
-pub fn cipher_digest(_index: usize) -> &'static str {
-    ""
-}
 pub fn cipher_kea(_index: usize) -> &'static str {
     ""
 }
@@ -479,8 +473,8 @@ pub fn cipher_auth(_index: usize) -> &'static str {
 pub fn validate_cipher_string(_pattern: &str) -> Result<(), &'static str> {
     Err(UNAVAILABLE)
 }
-pub fn default_cipher_string() -> String {
-    String::new()
+pub fn default_cipher_string() -> &'static str {
+    ""
 }
 
 pub struct NativeSession {

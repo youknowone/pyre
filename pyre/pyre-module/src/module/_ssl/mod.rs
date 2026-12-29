@@ -1392,17 +1392,14 @@ mod context_methods {
                 .map_err(ssl_error)
         }
 
-        /// The suites this context can actually negotiate, so a `set_ciphers()`
-        /// filter is visible to configuration auditing rather than only to
-        /// connection creation.
+        /// The suites this context can actually negotiate in the order of
+        /// preference, so a `set_ciphers()` list is visible to configuration
+        /// auditing rather than only to connection creation.
         fn get_ciphers(&self) -> PyObjectRef {
             // Each dict is freshly allocated and building the next one allocates
             // again, so they are pinned as they arrive.
             let mut ciphers = pyre_object::gc_roots::RootedItems::new();
-            for index in 0..pyre_native::ssl::cipher_count() {
-                if !unsafe { pyre_native::ssl::context_cipher_enabled(self.backend, index) } {
-                    continue;
-                }
+            for index in unsafe { pyre_native::ssl::context_ciphers(self.backend) } {
                 let name = pyre_native::ssl::cipher_name(index);
                 let bits = pyre_native::ssl::cipher_bits(index);
                 let description = pyre_native::ssl::cipher_description(index);
@@ -1434,11 +1431,8 @@ mod context_methods {
                         "symmetric",
                         w_str_new_managed(pyre_native::ssl::cipher_symmetric(index)),
                     );
-                    dict_put(
-                        dict_slot,
-                        "digest",
-                        w_str_new_managed(pyre_native::ssl::cipher_digest(index)),
-                    );
+                    // The digest of an AEAD cipher is part of the cipher.
+                    dict_put(dict_slot, "digest", w_none());
                     dict_put(
                         dict_slot,
                         "kea",
@@ -3833,7 +3827,7 @@ pyre_interpreter::py_module! {
         "OPENSSL_VERSION_NUMBER" => w_int_new(0x3000_0000),
         "OPENSSL_VERSION_INFO" => w_tuple_new(vec![w_int_new(3), w_int_new(0), w_int_new(0), w_int_new(0), w_int_new(15)]),
         "_OPENSSL_API_VERSION" => w_tuple_new(vec![w_int_new(3), w_int_new(0), w_int_new(0), w_int_new(0), w_int_new(15)]),
-        "_DEFAULT_CIPHERS" => w_str_new(&pyre_native::ssl::default_cipher_string()),
+        "_DEFAULT_CIPHERS" => w_str_new(pyre_native::ssl::default_cipher_string()),
         "HAS_SNI" => w_bool_from(true),
         "HAS_ECDH" => w_bool_from(true),
         "HAS_NPN" => w_bool_from(false),

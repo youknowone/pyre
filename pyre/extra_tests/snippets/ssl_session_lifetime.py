@@ -1071,6 +1071,30 @@ assert client.shared_ciphers() is None
 assert [(name, bits) for name, _, bits in server.shared_ciphers()] == [
     ("ECDHE-RSA-AES256-GCM-SHA384", 256), ("ECDHE-RSA-AES128-GCM-SHA256", 128)]
 
+# A context keeps the ciphers in the order of its cipher string, and the server
+# picks by its own order unless OP_CIPHER_SERVER_PREFERENCE is off.
+AES128, AES256 = "ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES256-GCM-SHA384"
+for client_order, server_order, preference, expected in (
+    ((AES128, AES256), (AES256, AES128), True, AES256),
+    ((AES128, AES256), (AES256, AES128), False, AES128),
+    ((AES256, AES128), (AES128, AES256), True, AES128),
+    ((AES256, AES128), (AES128, AES256), False, AES256),
+):
+    client_context, server_context = client_side(), server_side()
+    client_context.maximum_version = ssl.TLSVersion.TLSv1_2
+    for context, order in (client_context, client_order), (server_context, server_order):
+        context.set_ciphers(":".join(order))
+        ciphers = context.get_ciphers()
+        assert [cipher["name"] for cipher in ciphers] == [
+            "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_AES_128_GCM_SHA256", *order]
+        assert {cipher["digest"] for cipher in ciphers} == {None}
+    if not preference:
+        server_context.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE
+    ends = bio_pair(client_context, server_context)
+    assert exchange(*ends) == {}
+    assert ends[0].cipher()[0] == ends[1].cipher()[0] == expected
+
 for curve, expected in (
     (1, (TypeError, "expected str, bytes or os.PathLike object, not int")),
     (None, (TypeError, "expected str, bytes or os.PathLike object, not NoneType")),
