@@ -8913,7 +8913,7 @@ mod tests {
         use crate::extend_state::{
             LIST_EXTEND_MARKER_REDS, LIST_EXTEND_PORTAL_KEY, list_extend_live_values,
         };
-        use crate::filter_state::FILTER_PORTAL_KEY;
+        use crate::filter_state::{FILTER_MARKER_REDS, FILTER_PORTAL_KEY, filter_live_values};
         use crate::genentry_state::GENENTRY_PORTAL_KEY;
         use crate::sortkey_state::{
             SORTKEY_MARKER_REDS, SORTKEY_PORTAL_KEY, SortkeyJitState, sortkey_live_values,
@@ -9025,6 +9025,11 @@ mod tests {
                     UNPACKITERABLE_MARKER_REDS.as_slice(),
                     vec![word(obj), word(list_w)],
                     unpackiterable_live_values(obj, list_w).to_vec(),
+                ),
+                k if k == FILTER_PORTAL_KEY => (
+                    FILTER_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w)],
+                    filter_live_values(obj, list_w).to_vec(),
                 ),
                 k if k == LIST_EXTEND_PORTAL_KEY => (
                     LIST_EXTEND_MARKER_REDS.as_slice(),

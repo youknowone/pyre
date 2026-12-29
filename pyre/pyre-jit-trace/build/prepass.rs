@@ -1465,7 +1465,16 @@ fn real_main() {
                     // `_filter_jitdriver` and cuts at `jit_merge_point`.
                     // The registered jitcode is `filter_jitdriver_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `filter_jitdriver` calls `filter_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "filter_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `generator.py` `_create_unpack_into` for `unpack_into_w`.

@@ -19205,8 +19205,7 @@ struct FilterJitDriver;
 impl FilterJitDriver {
     /// `functional.py` `_filter_jitdriver`
     /// `filter_jitdriver.jit_merge_point(reverse=..., callable_greenkey=..., greenkey=...)`.
-    ///
-    /// Return the portal result when compiled execution completes.
+    /// Marker reds are `w_iterable`, `w_predicate` (`reds='auto'`).
     #[inline]
     fn jit_merge_point(
         &self,
@@ -19215,15 +19214,13 @@ impl FilterJitDriver {
         greenkey: PyObjectRef,
         w_iterable: PyObjectRef,
         w_predicate: PyObjectRef,
-        root_base: i64,
-    ) -> Option<Result<PyObjectRef, crate::PyError>> {
+    ) -> Option<Box<crate::call::FilterJitExit>> {
         crate::call::filter_merge_point(
             reverse,
             callable_greenkey,
             greenkey,
             w_iterable,
             w_predicate,
-            root_base,
         )
     }
 }
@@ -19252,7 +19249,7 @@ fn filter_jitdriver(w_iterable: PyObjectRef, w_predicate: PyObjectRef, reverse: 
     let _ = pyre_object::gc_roots::pin_root(callable_greenkey);
     let callable_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let greenkey = iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(root_base));
-    filter_jitdriver_portal(
+    crate::call::filter_portal_runner(
         i64::from(reverse),
         pyre_object::gc_roots::shadow_stack_get(callable_slot),
         greenkey,
@@ -19263,8 +19260,7 @@ fn filter_jitdriver(w_iterable: PyObjectRef, w_predicate: PyObjectRef, reverse: 
 
 /// Split-portal body of `_filter_jitdriver`: the loop that starts at
 /// `jit_merge_point`. Pin order `[w_iterable, w_predicate, callable_greenkey,
-/// greenkey]`. `pred_slot` is the pinned predicate so the merge-point reds
-/// stay Int slots, matching `_do_extend_jitdriver`.
+/// greenkey]`; marker reds are `w_iterable` and `w_predicate`.
 ///
 /// `functional.py` `_filter_jitdriver` returns the first object for which
 /// `pred ^ reverse`; `space.next` StopIteration propagates.
@@ -19276,45 +19272,84 @@ pub fn filter_jitdriver_portal(
     w_predicate: PyObjectRef,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base =
-        pyre_object::gc_roots::pin_roots(&[w_iterable, w_predicate, callable_greenkey, greenkey])
-            as i64;
-    let pred_slot = root_base + 1;
+    let base =
+        pyre_object::gc_roots::pin_roots(&[w_iterable, w_predicate, callable_greenkey, greenkey]);
+    let mut reverse = reverse;
     loop {
-        if let Some(result) = filter_driver.jit_merge_point(
+        if let Some(exit) = filter_driver.jit_merge_point(
             reverse,
-            pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
-            pyre_object::gc_roots::shadow_stack_get((root_base + 3) as usize),
-            pyre_object::gc_roots::shadow_stack_get(root_base as usize),
-            pyre_object::gc_roots::shadow_stack_get(pred_slot as usize),
-            root_base,
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+            pyre_object::gc_roots::shadow_stack_get(base + 3),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         ) {
-            return result;
+            match *exit {
+                crate::call::FilterJitExit::DoneWithThisFrameRef(w_obj) => {
+                    return Ok(w_obj);
+                }
+                crate::call::FilterJitExit::ExitFrameWithExceptionRef(err) => {
+                    return Err(err);
+                }
+                crate::call::FilterJitExit::ContinueRunningNormally {
+                    reverse: next_reverse,
+                    callable_greenkey,
+                    greenkey,
+                    w_iterable,
+                    w_predicate,
+                } => {
+                    // The portal starts at the merge point (`split_before_jit_merge_point`):
+                    // continuing the loop with the new values is `portal_ptr(*args)`
+                    // after `warmspot.py handle_jitexception` unwound this activation.
+                    // Each store can collect, so the four values are rooted together first
+                    // (`framework.py gct_direct_call` push_roots / pop_roots).
+                    {
+                        let _fresh = pyre_object::gc_roots::push_roots();
+                        let fresh = pyre_object::gc_roots::pin_roots(&[
+                            w_iterable,
+                            w_predicate,
+                            callable_greenkey,
+                            greenkey,
+                        ]);
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base,
+                            pyre_object::gc_roots::shadow_stack_get(fresh),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 1,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 1),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 2,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 2),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 3,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 3),
+                        );
+                    }
+                    reverse = next_reverse;
+                    continue;
+                }
+            }
         }
-        let w_obj = next(pyre_object::gc_roots::shadow_stack_get(root_base as usize))?;
+        let w_obj = next(pyre_object::gc_roots::shadow_stack_get(base))?;
         let _item_roots = pyre_object::gc_roots::push_roots();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        let w_obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot as usize);
-        let pred = if w_predicate.is_null() {
-            is_true(pyre_object::gc_roots::shadow_stack_get(w_obj_slot))?
+        let item = pyre_object::gc_roots::pin_roots(&[w_obj]);
+        let pred = if pyre_object::gc_roots::shadow_stack_get(base + 1).is_null() {
+            is_true(pyre_object::gc_roots::shadow_stack_get(item))?
         } else {
-            let _ = pyre_object::gc_roots::pin_root(w_predicate);
-            let predicate_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             // `baseobjspace.py call_function(w_predicate, w_obj)`: RPython
             // specialises `*args_w` at `nargs == 1`. The slice dispatcher
             // is residual (`contains_loop`); this specialised graph is
             // look_inside (`funccall` / `funccall_flat_from_args`).
             let w_pred = crate::call::call_function_1(
-                pyre_object::gc_roots::shadow_stack_get(predicate_slot),
-                pyre_object::gc_roots::shadow_stack_get(w_obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(item),
             )?;
-            let _ = pyre_object::gc_roots::pin_root(w_pred);
-            let pred_result_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            is_true(pyre_object::gc_roots::shadow_stack_get(pred_result_slot))?
+            is_true(w_pred)?
         };
         if pred ^ (reverse != 0) {
-            return Ok(pyre_object::gc_roots::shadow_stack_get(w_obj_slot));
+            return Ok(pyre_object::gc_roots::shadow_stack_get(item));
         }
     }
 }

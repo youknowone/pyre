@@ -1038,20 +1038,37 @@ pub fn list_extend_portal_runner(
     }
 }
 
-/// jd4 (`functional.py` `filter_jitdriver`) merge-point hook.
+/// What `filter_jitdriver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum FilterJitExit {
+    /// `jitexc.py DoneWithThisFrameRef`: the portal returns the matching object.
+    DoneWithThisFrameRef(PyObjectRef),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds. All three
+    /// greens are carried: nothing recomputes them.
+    ContinueRunningNormally {
+        reverse: i64,
+        callable_greenkey: PyObjectRef,
+        greenkey: PyObjectRef,
+        w_iterable: PyObjectRef,
+        w_predicate: PyObjectRef,
+    },
+}
+
+/// jd5 (`functional.py` `filter_jitdriver`) merge-point hook.
 /// `reverse` is the Int green (0 for `filter`, 1 for `filterfalse`);
 /// `callable_greenkey` is `_try_fetch_pycode` or `type(predicate)`;
-/// `greenkey` is `iterator_greenkey`; `w_iterable` and `w_predicate` are
-/// the pinned reds; `root_base` is the pinned iterator-slot Int red.
-///
+/// `greenkey` is `iterator_greenkey`; `w_iterable` / `w_predicate` are the
+/// `reds='auto'` values live at the marker.
 type FilterMergeFn = fn(
     reverse: i64,
     callable_greenkey: PyObjectRef,
     greenkey: PyObjectRef,
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<PyObjectRef, crate::PyError>>;
+) -> Option<Box<FilterJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static FILTER_MERGE_HOOK: FilterMergeFn);
 
@@ -1059,7 +1076,12 @@ pub fn register_filter_merge_hook(f: FilterMergeFn) {
     FILTER_MERGE_HOOK.set_first(f);
 }
 
-/// Return a completed portal result, or continue the interpreted portal.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameRef` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `FilterJitDriver::jit_merge_point`.
 #[inline]
 pub fn filter_merge_point(
     reverse: i64,
@@ -1067,8 +1089,7 @@ pub fn filter_merge_point(
     greenkey: PyObjectRef,
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<PyObjectRef, crate::PyError>> {
+) -> Option<Box<FilterJitExit>> {
     FILTER_MERGE_HOOK.get().and_then(|f| {
         f(
             reverse,
@@ -1076,12 +1097,14 @@ pub fn filter_merge_point(
             greenkey,
             w_iterable,
             w_predicate,
-            root_base,
         )
     })
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `filter_jitdriver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type FilterPortalRunnerFn = fn(
     i64,
     PyObjectRef,

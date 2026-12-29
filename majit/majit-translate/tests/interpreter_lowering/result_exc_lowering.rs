@@ -1664,6 +1664,29 @@ fn update_set_portal_has_no_leftover_result_exc_shell() {
     );
 }
 
+/// `filter_jitdriver_portal`'s merge-point reds are the Python objects
+/// `w_iterable` and `w_predicate`. The root bracket is erased, and the
+/// `if let Some(exit) = jit_merge_point(...)` must not leave a Result
+/// `__discriminant` FieldRead.
+#[test]
+fn filter_portal_reds_are_objects() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::filter_jitdriver_portal",
+    )
+    .expect("lower filter_jitdriver_portal");
+    let leftover_roots = leftover_root_ops(&graph);
+    assert!(
+        leftover_roots.is_empty(),
+        "filter_jitdriver_portal's root brackets must be erased, so its reds are the objects: {leftover_roots:?}"
+    );
+    let leftover_shell = leftover_result_shell_ops(&graph);
+    assert!(
+        leftover_shell.is_empty(),
+        "filter_jitdriver_portal leftover Result shell ops: {leftover_shell:?}"
+    );
+}
+
 /// `unpackiterable_portal`'s `if let Some(exit) = jit_merge_point(...)`
 /// must not leave a Result `__discriminant` FieldRead. That getfield
 /// is of a host niche tag (`read_int_at_mem(0x1)`). The marker is
