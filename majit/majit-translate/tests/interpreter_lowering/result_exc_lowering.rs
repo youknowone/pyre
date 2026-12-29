@@ -3715,6 +3715,31 @@ fn unpack_portal_runner_dyn_call_return_carries_payload() {
     );
 }
 
+/// `ExecutionContext::enter` stores `f_backref` / `topframeref` as field
+/// operations. Source translation erases `gc_store_write_barrier`; a
+/// residual `try_gc_write_barrier`, `bh_probe_note_gc_store`, or
+/// `pin_frame_across_topframeref_barrier` would allocate the callee frame.
+#[test]
+fn executioncontext_enter_has_no_frame_forcing_barrier_calls() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::executioncontext::<Impl>::enter",
+    )
+    .expect("lower ExecutionContext::enter");
+    for leaf in [
+        "try_gc_write_barrier",
+        "gc_store_write_barrier",
+        "bh_probe_note_gc_store",
+        "pin_frame_across_topframeref_barrier",
+    ] {
+        assert_eq!(
+            count_call_leaves(&graph, leaf),
+            0,
+            "enter must not call {leaf}"
+        );
+    }
+}
+
 /// Tail-return `opt.ok_or_else(err_fn)` as FunctionPath
 /// `core::option::<Impl>::ok_or_else`.
 #[test]

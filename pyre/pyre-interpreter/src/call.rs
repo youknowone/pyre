@@ -192,13 +192,20 @@ thread_local! {
     static FRAME_ENTRY_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Read the bootstrap recursion state used before an execution context is
+/// Read the bootstrap recursion depth used before an execution context is
 /// installed.  PyPy's translated hot path owns this state on its live
 /// execution context; this Rust TLS is only the pre-context fallback and has
 /// no source-translatable object graph.
 #[majit_macros::dont_look_inside]
-pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
-    DETACHED_RECURSION.with(|c| c.get())
+pub fn detached_recursion_depth() -> usize {
+    DETACHED_RECURSION.with(|c| c.get().0)
+}
+
+/// Read the bootstrap accounted activation used before an execution context
+/// is installed. Twin of [`detached_recursion_depth`].
+#[majit_macros::dont_look_inside]
+pub fn detached_accounted_activation() -> *mut PyFrame {
+    DETACHED_RECURSION.with(|c| c.get().1)
 }
 
 /// Write the bootstrap recursion state used before an execution context is
@@ -206,7 +213,7 @@ pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
 /// execution-context write in [`recursion_state_set`] remains visible to the
 /// translator.
 #[majit_macros::dont_look_inside]
-fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
+pub fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
     DETACHED_RECURSION.with(|c| c.set((depth, accounted)));
 }
 
@@ -219,7 +226,7 @@ fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
 #[inline]
 fn recursion_state_get(home: RecursionHome) -> (usize, *mut PyFrame) {
     if home.is_null() {
-        detached_recursion_state_get()
+        (detached_recursion_depth(), detached_accounted_activation())
     } else {
         unsafe { ((*home).py_recursion_depth, (*home).accounted_activation()) }
     }
@@ -229,8 +236,7 @@ fn recursion_state_get(home: RecursionHome) -> (usize, *mut PyFrame) {
 #[inline]
 fn recursion_depth_set(home: RecursionHome, depth: usize) {
     if home.is_null() {
-        let (_, accounted) = detached_recursion_state_get();
-        detached_recursion_state_set(depth, accounted);
+        detached_recursion_state_set(depth, detached_accounted_activation());
     } else {
         unsafe { (*home).py_recursion_depth = depth };
     }
@@ -327,26 +333,31 @@ pub fn enter_recursive_frame(frame: *const PyFrame) -> RecursionDepthGuard {
 
 /// Read `py_recursion_depth` for the traced `execute_frame` arm.
 ///
-/// One residual word so unique look-inside leftover is `>i`.
-/// `dont_look_inside`: `rstack.py stack_check` stays residual
-/// (`driver.py task_stackcheckinsertion_lltype` / `insert_ll_stackcheck`
-/// after `make_jitcodes`). This is that seam split into word-returning
-/// pieces. `#[inline(never)]` keeps rustc from splicing a CAST into
-/// callers.
+/// Field read of the `ExecutionContext`, seen by the tracer.
+/// `#[inline(never)]` keeps this a graph edge so rustc does not splice
+/// a CAST into callers.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn recursion_saved_depth() -> usize {
-    recursion_state_get(recursion_home()).0
+    let home = recursion_home();
+    if home.is_null() {
+        detached_recursion_depth()
+    } else {
+        unsafe { (*home).py_recursion_depth }
+    }
 }
 
 /// Read `accounted_activation` as a frame pointer.
 ///
-/// Unique look-inside leftover is `>r`; the dest is an r register the
-/// JIT and blackhole root and forward. Twin of [`recursion_saved_depth`].
+/// Field read of the `ExecutionContext`, seen by the tracer. Twin of
+/// [`recursion_saved_depth`].
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn recursion_accounted_activation() -> *mut PyFrame {
-    recursion_state_get(recursion_home()).1
+    let home = recursion_home();
+    if home.is_null() {
+        detached_accounted_activation()
+    } else {
+        unsafe { (*home).accounted_activation() }
+    }
 }
 
 /// Charge this frame if it is not already the accounted claim.
@@ -355,8 +366,9 @@ pub fn recursion_accounted_activation() -> *mut PyFrame {
 /// set(saved_depth + 1, frame) }`) without a shadow-stack pin or a
 /// restore record. `executioncontext.py ExecutionContext.enter` keeps
 /// the previous value in a frame-local.
+///
+/// Field writes of the `ExecutionContext`, seen by the tracer.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, accounted: *mut PyFrame) {
     let home = recursion_home();
     let key = frame as *mut PyFrame;
@@ -368,11 +380,10 @@ pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, account
 /// Write both activation slots back from the locals saved at the
 /// activation boundary (`executioncontext.py ExecutionContext.leave`).
 ///
-/// Unique look-inside leftover of the traced `execute_frame` finally.
+/// Field writes of the `ExecutionContext`, seen by the tracer.
 /// `finally_cleanups_to_returnblock` / `is_exception_tail_cleanup`
 /// replay this call on the raise edge.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn restore_recursive_frame(saved_depth: usize, accounted: *mut PyFrame) {
     recursion_state_set(recursion_home(), saved_depth, accounted);
 }
@@ -1520,11 +1531,12 @@ pub fn set_last_exec_ctx(ctx: *const crate::PyExecutionContext) {
 /// `bh_call_fn_impl` cold path, for example) pair this with
 /// `set_last_exec_ctx` to restore the prior value on return.
 ///
-/// `dont_look_inside`: the `LAST_EXEC_CTX` thread-local `.with` read has no
-/// extractable graph (front::mir const-folds the `ThreadLocal` global to
-/// None), so the call stays a residual read via the registered fnaddr
-/// (`@dont_look_inside`, `rlib/jit.py`), the `take_call_error` twin.
-#[majit_macros::dont_look_inside]
+/// `pypy/module/thread/threadlocals.py` `raw_thread_local =
+/// rthread.ThreadLocalReference(ExecutionContext, loop_invariant=True)`;
+/// `jtransform.py rewrite_op_threadlocalref_get` gives the read
+/// `EF_LOOPINVARIANT`. The TLS read has no extractable graph
+/// (front::mir const-folds the `ThreadLocal` global to None).
+#[majit_macros::loop_invariant]
 pub fn take_last_exec_ctx() -> *const crate::PyExecutionContext {
     LAST_EXEC_CTX.with(|c| c.get())
 }
@@ -1611,7 +1623,8 @@ impl Drop for ForcePlainEvalGuard {
 /// Check if force-plain-eval mode is active.
 ///
 /// `dont_look_inside`: the `FORCE_PLAIN_EVAL` thread-local `.with` read has
-/// no extractable graph, same as `take_last_exec_ctx`.
+/// no extractable graph (front::mir const-folds the `ThreadLocal` global to
+/// None).
 #[majit_macros::dont_look_inside]
 pub fn is_force_plain_eval() -> bool {
     FORCE_PLAIN_EVAL.with(|c| c.get() > 0)
