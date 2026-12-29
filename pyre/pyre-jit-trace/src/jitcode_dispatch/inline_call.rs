@@ -15428,8 +15428,13 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     returned
                 }
                 Some((raised @ DispatchOutcome::SubRaise { .. }, _))
-                    if state.operator_tail
-                        == Some(crate::operator_continuation::OperatorTail::Getattr) =>
+                    if matches!(
+                        state.operator_tail,
+                        Some(
+                            crate::operator_continuation::OperatorTail::Getattr
+                                | crate::operator_continuation::OperatorTail::GetattrHook
+                        )
+                    ) =>
                 {
                     fbw_bump_executed_effect("loop_callee_portal");
                     fbw_bump_heap_writing_effect("loop_callee_portal");
@@ -16039,8 +16044,60 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     // means the callee attempt cannot be discarded and re-executed
                     // without risking a double".  Abort rather than decline so
                     // `convert_and_run_from_pyjitpl` (`blackhole.py`) resumes
-                    // the live framestack past the call.
+                    // the live framestack past the call. GetattrHook records the
+                    // rest of the read as that level's helper instead: `space.get`
+                    // has already returned, and `bh_getattr_hook_tail` makes the
+                    // call.
                     if fbw_executed_effect_count() != state.executed_effects_before {
+                        if state.operator_tail
+                            == Some(crate::operator_continuation::OperatorTail::GetattrHook)
+                        {
+                            let Some(w_lookup) = state.format_receiver else {
+                                return Err(DispatchError::callee_inline_unsupported(op.pc));
+                            };
+                            match super::residual_call::record_operator_tail_residual(
+                                ctx,
+                                op,
+                                state.dst,
+                                state.dst_bank,
+                                crate::operator_continuation::OperatorTail::GetattrHook,
+                                value,
+                                w_lookup,
+                            )? {
+                                super::residual_call::OperatorTailResidual::Raised(raised) => {
+                                    return Ok(Some(raised));
+                                }
+                                super::residual_call::OperatorTailResidual::Returned(returned) => {
+                                    let concrete_for_shadow =
+                                        concrete_from_recorded_opref(ctx, returned);
+                                    write_ref_reg(
+                                        ctx,
+                                        op.pc,
+                                        state.dst,
+                                        returned,
+                                        concrete_for_shadow,
+                                    )?;
+                                    residual_call::note_residual_dest_populated(
+                                        ctx,
+                                        state.dst_bank == 'v'
+                                            || residual_call::dest_concrete_is_reconstructable(
+                                                concrete_for_shadow,
+                                            ),
+                                    );
+                                    return Ok(Some((DispatchOutcome::Continue, op.next_pc)));
+                                }
+                                super::residual_call::OperatorTailResidual::NotRun => {
+                                    return abort_operator_tail_after_return(
+                                        ctx,
+                                        op.pc,
+                                        operator_tail_caller.as_ref(),
+                                        crate::operator_continuation::OperatorTail::GetattrHook,
+                                        value,
+                                        state.format_receiver,
+                                    );
+                                }
+                            }
+                        }
                         return Err(DispatchError::callee_inline_unsupported(op.pc));
                     }
                     *result = Some((value, concrete_for_shadow));
@@ -16245,7 +16302,8 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // formatted value from `callee_args[0]`; TypeCallNew passes the
     // `(w_type, *args)` tuple here because that box is not a callee argument.
     // BinopLast passes the `(lhs, rhs, w_op_tag)` operand tuple the same way.
-    // Getattr passes the `(w_obj, w_type, w_name)` lookup tuple the same way.
+    // Getattr and GetattrHook pass the `(w_obj, w_type, w_name)` lookup tuple
+    // the same way.
     operator_tail_receiver: Option<OpRef>,
     varkw_extra: &[VarkwExtra],
     scope_already_bound: bool,
@@ -16776,11 +16834,13 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // TypeCallNew threads the `(w_type, *args)` tuple `descr_call` keeps
     // for `__init__`. BinopLast threads the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
+    // Getattr and GetattrHook thread the `(w_obj, w_type, w_name)` lookup tuple.
     let format_receiver = match operator_tail {
         Some(crate::operator_continuation::OperatorTail::Format) => callee_args.first().copied(),
         Some(crate::operator_continuation::OperatorTail::TypeCallNew) => operator_tail_receiver,
         Some(crate::operator_continuation::OperatorTail::BinopLast) => operator_tail_receiver,
         Some(crate::operator_continuation::OperatorTail::Getattr) => operator_tail_receiver,
+        Some(crate::operator_continuation::OperatorTail::GetattrHook) => operator_tail_receiver,
         _ => None,
     };
     if let Some(tail) = operator_tail
@@ -16884,9 +16944,12 @@ pub(crate) fn try_walker_inline_resolved_user_call<Sym: WalkSym>(
     )
 }
 
-/// An accessor call under an attribute read. The read resumes in
-/// `OperatorTail::Getattr`, which finishes `space.getattr` when the
-/// accessor raises.
+/// An accessor call under an attribute read. The read resumes in `tail`,
+/// which finishes `space.getattr` when the accessor raises. `Getattr` is the
+/// accessor itself; `GetattrHook` is the call after `space.get` of a
+/// `__getattr__` hook. `intermediate_result` hands the callee's return back
+/// without writing the opcode destination, so the caller can make the
+/// following call.
 fn try_walker_inline_accessor_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
@@ -16908,6 +16971,8 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
     entry_is_call_boundary: bool,
     mut lookup: AttributeErrorInlineContext,
     mut hook_type: Option<pyre_object::PyObjectRef>,
+    tail: crate::operator_continuation::OperatorTail,
+    intermediate_result: Option<&mut Option<(OpRef, ConcreteValue)>>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     let mut arg_pins = residual_call::PinnedConcretes::new(&arg_concretes);
     let mut callee_arg_pins = residual_call::PinnedConcretes::new(&callee_arg_concretes);
@@ -16978,11 +17043,7 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
         tuple_op,
         majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(&w_lookup_pin, w_lookup) as usize)),
     );
-    if !super::residual_call::operator_tail_resume_image_capturable(
-        ctx,
-        crate::operator_continuation::OperatorTail::Getattr,
-        Some(tuple_op),
-    ) {
+    if !super::residual_call::operator_tail_resume_image_capturable(ctx, tail, Some(tuple_op)) {
         return Ok(None);
     }
     arg_pins.refresh(&mut arg_concretes);
@@ -17031,11 +17092,11 @@ fn try_walker_inline_accessor_call<Sym: WalkSym>(
         entry_is_call_boundary,
         false,
         None,
-        None,
+        intermediate_result,
         false,
         false,
         attribute_error_context,
-        Some(crate::operator_continuation::OperatorTail::Getattr),
+        Some(tail),
         None,
         Vec::new(),
         None,
@@ -17167,7 +17228,8 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // formatted value from `callee_args[0]`; TypeCallNew passes the
     // `(w_type, *args)` tuple here because that box is not a callee argument.
     // BinopLast passes the `(lhs, rhs, w_op_tag)` operand tuple the same way.
-    // Getattr passes the `(w_obj, w_type, w_name)` lookup tuple the same way.
+    // Getattr and GetattrHook pass the `(w_obj, w_type, w_name)` lookup tuple
+    // the same way.
     operator_tail_receiver: Option<OpRef>,
     // The scope vector is already the frame `_match_signature` wrote.
     // Defaults, the vararg pack, and the kwargs dict stay as those slots.
@@ -21753,6 +21815,8 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
             name_concrete: interned_name,
         },
         None,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22014,6 +22078,8 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
             name_concrete: attr_name,
         },
         hook_type,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22143,6 +22209,8 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
             name_concrete: attr_name,
         },
         hook_type,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22381,6 +22449,8 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
             name_concrete: attr_name,
         },
         hook_type,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22795,6 +22865,8 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
                 name_concrete: name_obj,
             },
             None,
+            crate::operator_continuation::OperatorTail::Getattr,
+            None,
         )?;
         if inlined.is_none() {
             cut_declined_subwalk(ctx, pre_fold_pos);
@@ -23038,6 +23110,8 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
             name_concrete: name_obj,
         },
         None,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -23055,9 +23129,9 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
 /// recording only `__get__` would publish the bound callable where the hook
 /// returns the call's value.
 ///
-/// `__get__` is handed off through `intermediate_result` and then called.
-/// That hand-off aborts when `__get__` committed an effect, because a later
-/// decline would re-enter this `LOAD_ATTR` and run the effect again.
+/// A guard that fails inside `__get__` resumes in
+/// `OperatorTail::GetattrHook`, which makes the call. When `__get__` had a
+/// side effect, the call is recorded as that level's helper.
 #[allow(clippy::too_many_arguments)]
 fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -23084,15 +23158,7 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    // A guard that fails inside `__get__` resumes after this `LOAD_ATTR` with
-    // the bound callable as the result: no resume level performs the call that
-    // follows `space.get`. A branch makes that failure ordinary, so the body
-    // must be straight-line until such a level exists. The class test of a
-    // `raise` counts as straight-line because both arms raise; a handler in
-    // the body can catch that raise and return, so the two together decline.
-    if !sub_jitcode_body_facts_for_code(w_code).is_some_and(|facts| {
-        facts.exc_override_straight_line && !(facts.contains_raise && facts.has_exception_table)
-    }) {
+    if sub_jitcode_body_facts_for_code(w_code).is_none_or(|facts| facts.owns_loop_header) {
         return Ok(None);
     }
 
@@ -23160,7 +23226,7 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
         });
     }
     let mut handed: Option<(OpRef, ConcreteValue)> = None;
-    let got = match try_walker_inline_resolved_user_call_inner(
+    let got = match try_walker_inline_accessor_call(
         ctx,
         op,
         code,
@@ -23183,18 +23249,10 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
         None,
         None,
         true,
-        false,
+        attr_ctx,
         None,
+        crate::operator_continuation::OperatorTail::GetattrHook,
         Some(&mut handed),
-        false,
-        false,
-        Some(attr_ctx),
-        None,
-        None,
-        Vec::new(),
-        None,
-        None,
-        false,
     ) {
         Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         other => {
@@ -23232,11 +23290,16 @@ fn finish_getattr_hook_through_get_after_inline<Sym: WalkSym>(
     };
     // `__get__` raised, or the opcode otherwise finished. That outcome is
     // the attribute access; calling a return value that does not exist
-    // would drop it.
+    // would drop it. `handed == None` with `Continue` means the opcode is
+    // finished: the helper wrote the destination, or a handler in this
+    // frame caught the raise.
     if !matches!(outcome, DispatchOutcome::Continue) {
         return Ok(Some((outcome, next_pc)));
     }
-    let Some((bound_op, ConcreteValue::Ref(bound_fn))) = handed else {
+    let Some((bound_op, bound_concrete)) = handed else {
+        return Ok(Some((outcome, next_pc)));
+    };
+    let ConcreteValue::Ref(bound_fn) = bound_concrete else {
         cut_declined_subwalk(ctx, pre_fold_pos);
         return Ok(None);
     };
@@ -23282,6 +23345,8 @@ fn finish_getattr_hook_through_get_after_inline<Sym: WalkSym>(
         None,
         true,
         attr_ctx,
+        None,
+        crate::operator_continuation::OperatorTail::Getattr,
         None,
     )?;
     if called.is_none() {

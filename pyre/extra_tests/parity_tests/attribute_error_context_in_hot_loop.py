@@ -130,6 +130,27 @@ class GD:
     __getattr__ = StraightGet()
 
 
+class BranchGet:
+    def __get__(self, obj, owner):
+        if obj is None:
+            return self
+        if obj.n % 3 == 0:
+            raise AttributeError("inner")
+        return obj._q
+
+
+class GB:
+    def __init__(self):
+        self.n = 0
+
+    def _q(self, name):
+        if self.n % 5 == 0:
+            raise AttributeError("inner")
+        return "v"
+
+    __getattr__ = BranchGet()
+
+
 def expect_inner(exc, receiver, name):
     assert exc.name == name, (exc.name, name)
     assert exc.obj is receiver
@@ -218,6 +239,18 @@ def getattr_through_get_loop():
             assert v == "v"
 
 
+def getattr_through_branching_get_loop():
+    h = GB()
+    for i in range(1, N):
+        h.n = i
+        try:
+            v = h.q
+        except AttributeError as e:
+            expect_inner(e, h, "q")
+        else:
+            assert v == "v"
+
+
 def looping_data_loop():
     h = C()
     for i in range(1, N):
@@ -275,6 +308,7 @@ metaclass_property_loop()
 builtin_getattr_loop()
 getattr_hook_loop()
 getattr_through_get_loop()
+getattr_through_branching_get_loop()
 looping_data_loop()
 named_stays_loop()
 value_error_loop()

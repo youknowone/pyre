@@ -85,6 +85,24 @@
 //!               ref_return         r0
 //! ```
 //!
+//! GetattrHook is `descroperation.py get_and_call_function` after `space.get`
+//! of a `__getattr__` hook, under `getattr`. The returned object is called
+//! with the name. An exception of either one goes out with the receiver and
+//! the name. Two frames are left and this level stands for both:
+//!
+//! ```text
+//!   0:          inline_call_r_r <placeholder> -> r0
+//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_type, w_name)]
+//!               catch_exception    handler
+//!               residual_call_r_r  bh_getattr_hook_tail(r0, r1) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//!   handler:    last_exc_value     -> r0
+//!               residual_call_r_r  bh_getattr_except(r1, r0) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//! ```
+//!
 //! Pushed as a paused parent level under the caller (`InlineFrame::parents`,
 //! outermost-first), so the chain is `caller -> tail -> __len__ -> ...` and
 //! the tail keeps its own depth when the dunder body inlines a callee of its
@@ -114,7 +132,8 @@
 //! same gap for `pycode.py PyCode.funcrun`: it stays until the walker can
 //! enter `call::funcrun_obj`'s generated graph, with `parse_into_scope` below
 //! it and the callee's own frame above it.  Getattr stays until the walker can
-//! enter `getattr`'s own graph.  The blocker is
+//! enter `getattr`'s own graph.  GetattrHook stays until the walker can enter
+//! `getattr`'s own graph.  The blocker is
 //! documented on `try_walker_orthodox_descent`: a mid-descent decline does
 //! not rewind an effect the sub-walk already executed.
 
@@ -164,10 +183,15 @@ pub(crate) enum OperatorTail {
     /// an AttributeError and names the receiver and attribute in one that
     /// leaves.
     Getattr,
+    /// `descroperation.py get_and_call_function` after `space.get` of a
+    /// `__getattr__` hook, under `getattr`. The returned object is called
+    /// with the name. An exception of either one goes out with the receiver
+    /// and the name. Two frames are left and this level stands for both.
+    GetattrHook,
 }
 
 impl OperatorTail {
-    const ALL: [OperatorTail; 8] = [
+    const ALL: [OperatorTail; 9] = [
         OperatorTail::Len,
         OperatorTail::Truth,
         OperatorTail::Format,
@@ -176,6 +200,7 @@ impl OperatorTail {
         OperatorTail::Bool,
         OperatorTail::FuncRun,
         OperatorTail::Getattr,
+        OperatorTail::GetattrHook,
     ];
 
     fn slot(self) -> usize {
@@ -188,6 +213,7 @@ impl OperatorTail {
             OperatorTail::Bool => 5,
             OperatorTail::FuncRun => 6,
             OperatorTail::Getattr => 7,
+            OperatorTail::GetattrHook => 8,
         }
     }
 
@@ -201,6 +227,7 @@ impl OperatorTail {
             OperatorTail::Bool => "bool_tail",
             OperatorTail::FuncRun => "funcrun_tail",
             OperatorTail::Getattr => "getattr_tail",
+            OperatorTail::GetattrHook => "getattr_hook_tail",
         }
     }
 
@@ -208,7 +235,8 @@ impl OperatorTail {
     /// Format's formatted value, TypeCallNew's `(w_type, *args)` tuple,
     /// BinopLast's `(lhs, rhs, w_op_tag)` operand tuple, Getattr's
     /// `(w_obj, w_type, w_name)` lookup tuple (`w_type` is None when no
-    /// `__getattr__` applies). In r1 and r2: FuncRun's function and its scope
+    /// `__getattr__` applies), GetattrHook's same tuple (`w_type` is always
+    /// None). In r1 and r2: FuncRun's function and its scope
     /// array. In r3: the function's code, read before the arguments are bound.
     pub(crate) fn extra_refs(self) -> usize {
         match self {
@@ -216,20 +244,22 @@ impl OperatorTail {
             OperatorTail::Format
             | OperatorTail::TypeCallNew
             | OperatorTail::BinopLast
-            | OperatorTail::Getattr => 1,
+            | OperatorTail::Getattr
+            | OperatorTail::GetattrHook => 1,
             OperatorTail::FuncRun => 3,
         }
     }
 
     /// Argument registers of the tail's helper. FuncRun does not read r0: the
     /// matcher's return says only that the scope is bound. Getattr has no call
-    /// on the normal path.
+    /// on the normal path. GetattrHook calls the bound object with the name.
     fn call_args(self) -> &'static [u16] {
         match self {
             OperatorTail::Len | OperatorTail::Truth | OperatorTail::Bool => &[DUNDER_RESULT_REG],
-            OperatorTail::Format | OperatorTail::TypeCallNew | OperatorTail::BinopLast => {
-                &[DUNDER_RESULT_REG, RECEIVER_REG]
-            }
+            OperatorTail::Format
+            | OperatorTail::TypeCallNew
+            | OperatorTail::BinopLast
+            | OperatorTail::GetattrHook => &[DUNDER_RESULT_REG, RECEIVER_REG],
             OperatorTail::FuncRun => &[RECEIVER_REG, SCOPE_REG, CODE_REG],
             OperatorTail::Getattr => &[],
         }
@@ -237,15 +267,15 @@ impl OperatorTail {
 
     /// The helper the level runs when its callee raised, with
     /// [`RECEIVER_REG`] and the exception as arguments, and its effects.
-    /// FuncRun's helper always raises; Getattr's may return the answer of
-    /// `__getattr__`.
+    /// FuncRun's helper always raises, and so does GetattrHook's, whose
+    /// `w_type` is None; Getattr's may return the answer of `__getattr__`.
     pub(crate) fn except_call(self) -> Option<(i64, majit_ir::EffectInfo)> {
         match self {
             OperatorTail::FuncRun => {
                 let helper = pyre_interpreter::residual_word_addr!(2, bh_funcrun_argerr) as i64;
                 Some((helper, can_raise_effect()))
             }
-            OperatorTail::Getattr => {
+            OperatorTail::Getattr | OperatorTail::GetattrHook => {
                 let helper = pyre_interpreter::residual_word_addr!(2, bh_getattr_except) as i64;
                 Some((helper, majit_ir::EffectInfo::MOST_GENERAL))
             }
@@ -276,6 +306,9 @@ impl OperatorTail {
             OperatorTail::FuncRun => {
                 Some(pyre_interpreter::residual_word_addr!(3, bh_funcrun_tail) as i64)
             }
+            OperatorTail::GetattrHook => {
+                Some(pyre_interpreter::residual_word_addr!(2, bh_getattr_hook_tail) as i64)
+            }
             OperatorTail::Getattr => None,
         }
     }
@@ -295,15 +328,16 @@ impl OperatorTail {
     /// can call arbitrary Python. These tails can
     /// force frames and read or write any field, as
     /// `CallControl.getcalldescr`'s random-effects analysis records.
-    /// Getattr has no call on the normal path. The other tails only validate
-    /// their result or raise an error.
+    /// Getattr has no call on the normal path. GetattrHook calls the bound
+    /// object. The other tails only validate their result or raise an error.
     pub(crate) fn effect_info(self) -> majit_ir::EffectInfo {
         match self {
             OperatorTail::Len
             | OperatorTail::TypeCallNew
             | OperatorTail::Bool
             | OperatorTail::FuncRun
-            | OperatorTail::Getattr => majit_ir::EffectInfo::MOST_GENERAL,
+            | OperatorTail::Getattr
+            | OperatorTail::GetattrHook => majit_ir::EffectInfo::MOST_GENERAL,
             _ => can_raise_effect(),
         }
     }
@@ -329,7 +363,8 @@ const DUNDER_RESULT_REG: u16 = 0;
 /// across `__init__`. BinopLast: the `(lhs, rhs, w_op_tag)` tuple
 /// `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
 /// Getattr: the `(w_obj, w_type, w_name)` tuple `descroperation.py getattr`
-/// keeps for `__getattr__` and `enrich_attribute_error`. FuncRun: the function
+/// keeps for `__getattr__` and `enrich_attribute_error`. GetattrHook: the
+/// same tuple, with `w_type` always None. FuncRun: the function
 /// being called.
 const RECEIVER_REG: u16 = 1;
 
@@ -580,6 +615,31 @@ pub extern "C" fn bh_getattr_except(
     }
 }
 
+/// `descroperation.py get_and_call_function` after `space.get` of a
+/// `__getattr__` hook, under `getattr`. The returned object is called with
+/// the name. An exception of either one goes out with the receiver and the
+/// name.
+pub extern "C" fn bh_getattr_hook_tail(
+    w_impl: pyre_object::PyObjectRef,
+    w_lookup: pyre_object::PyObjectRef,
+) -> i64 {
+    if w_lookup.is_null() || unsafe { !pyre_object::is_tuple(w_lookup) } {
+        return w_impl as i64;
+    }
+    let items = unsafe { pyre_object::w_tuple_items_copy_as_vec(w_lookup) };
+    if items.len() != 3 {
+        return w_impl as i64;
+    }
+    match pyre_interpreter::baseobjspace::getattr_hook_after_get(w_impl, items[0], items[2]) {
+        Ok(value) => value as i64,
+        Err(err) => {
+            use majit_ir::helper_fnaddr::ResidualError;
+            err.publish_residual();
+            0
+        }
+    }
+}
+
 static LEVELS: [Memo<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()] =
     [const { Memo::new() }; OperatorTail::ALL.len()];
 
@@ -667,7 +727,8 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     // `descroperation.py binop_impl` names for the unsupported-operand
     // TypeError. Getattr keeps r1 live, the `(w_obj, w_type, w_name)` tuple
     // `descroperation.py getattr` names for `__getattr__` and
-    // `enrich_attribute_error`. FuncRun keeps r1 to r3 live, the function,
+    // `enrich_attribute_error`. GetattrHook keeps the same r1 live, with
+    // `w_type` always None. FuncRun keeps r1 to r3 live, the function,
     // its scope and its code, for the call and the handler. An in-dunder abort
     // still fills r0 through `_setup_return_value_r` (`blackhole.py`). The
     // residual's trailing `-live-` keeps its answer for the return:
@@ -696,6 +757,8 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
             // format`). TypeCallNew: that box and the `(w_type, *args)` tuple
             // (`typeobject.py descr_call`). BinopLast: that box and the
             // `(lhs, rhs, w_op_tag)` tuple (`descroperation.py binop_impl`).
+            // GetattrHook: that box and the `(w_obj, w_type, w_name)` tuple
+            // (`descroperation.py get_and_call_function` under `getattr`).
             // FuncRun: the function, the scope array and the code
             // (`pycode.py funcrun`).
             // The result bank is the caller's own call-result register.
@@ -850,10 +913,10 @@ mod tests {
             // a handler adds `catch_exception`, `last_exc_value` and the
             // handler's own call, `-live-` and return. Getattr has no call on
             // the normal path, so it is those handler ops without the tail
-            // residual.
+            // residual. GetattrHook has both the tail residual and the handler.
             let ops = match tail {
                 OperatorTail::Getattr => 8,
-                OperatorTail::FuncRun => 10,
+                OperatorTail::FuncRun | OperatorTail::GetattrHook => 10,
                 _ => 5,
             };
             assert_eq!(
@@ -907,8 +970,8 @@ mod tests {
     }
 
     /// `blackhole.py handle_exception_in_frame` reads the handler behind the
-    /// `-live-` the level resumes at. FuncRun and Getattr handle an exception
-    /// of their callee, and no level handles one of its own helper.
+    /// `-live-` the level resumes at. FuncRun, Getattr and GetattrHook handle
+    /// an exception of their callee, and no level handles one of its own helper.
     #[test]
     fn funcrun_and_getattr_handle_an_exception_of_their_callee() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -920,7 +983,10 @@ mod tests {
             let handler = |pc: usize| crate::jitcode_dispatch::find_catch_for_exc_resume(code, pc);
             assert_eq!(
                 handler(resume_pc).is_some(),
-                matches!(tail, OperatorTail::FuncRun | OperatorTail::Getattr),
+                matches!(
+                    tail,
+                    OperatorTail::FuncRun | OperatorTail::Getattr | OperatorTail::GetattrHook
+                ),
                 "{tail:?}: handler behind the resume `-live-`",
             );
             assert_eq!(handler(after_call_pc), None, "{tail:?}: after its own call");
@@ -931,7 +997,8 @@ mod tests {
     /// carry the dunder result. Format also names r1, the formatted
     /// receiver. TypeCallNew names r1, the `(w_type, *args)` tuple.
     /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` operand tuple. Getattr
-    /// names r1, the `(w_obj, w_type, w_name)` lookup tuple. FuncRun
+    /// names r1, the `(w_obj, w_type, w_name)` lookup tuple. GetattrHook names
+    /// the same r1, with `w_type` always None. FuncRun
     /// names r1 to r3, the function, its scope and its code. An in-dunder abort
     /// still fills r0 through `_setup_return_value_r`.
     #[test]
@@ -1136,6 +1203,42 @@ mod tests {
             published,
             value_err.as_raw() as pyre_object::PyObjectRef,
             "a ValueError leaves as the same object",
+        );
+        cell.with(|c| c.set(0));
+    }
+
+    /// A `w_impl` that is not callable publishes the TypeError the residual's
+    /// exception guard reads, and returns 0.
+    #[test]
+    fn the_getattr_hook_tail_calls_the_bound_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
+        cell.with(|c| c.set(0));
+
+        let _roots = pyre_object::gc_roots::push_roots();
+        let w_obj = pyre_object::w_int_new(0);
+        let w_name = pyre_object::w_str_new("attr");
+        let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_name]);
+        let w_lookup = pyre_object::w_tuple_new(vec![
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::w_none(),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+        ]);
+        let lookup_slot = pyre_object::gc_roots::pin_roots(&[w_lookup]);
+        let impl_slot = pyre_object::gc_roots::pin_roots(&[pyre_object::w_int_new(0)]);
+        assert_eq!(
+            bh_getattr_hook_tail(
+                pyre_object::gc_roots::shadow_stack_get(impl_slot),
+                pyre_object::gc_roots::shadow_stack_get(lookup_slot),
+            ),
+            0
+        );
+        assert_ne!(
+            cell.with(|c| c.get()),
+            0,
+            "a non-callable w_impl must publish where `handler_residual_call_r_r` reads it",
         );
         cell.with(|c| c.set(0));
     }

@@ -9109,6 +9109,32 @@ pub fn getattr_except(
     }
 }
 
+/// What `space.getattr` still does after `space.get(w_descr, w_obj)` of a
+/// `__getattr__` hook answered `w_impl`: call it with the name, and give an
+/// AttributeError that leaves the receiver and the name.
+/// `descroperation.py get_and_call_function` (`space.call_args(w_impl, args)`)
+/// under `getattr`.
+pub fn getattr_hook_after_get(
+    w_impl: PyObjectRef,
+    obj: PyObjectRef,
+    w_name: PyObjectRef,
+) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let operands = pyre_object::gc_roots::pin_roots(&[w_impl, obj, w_name]);
+    match crate::call::call_function_impl_result(
+        pyre_object::gc_roots::shadow_stack_get(operands),
+        &[pyre_object::gc_roots::shadow_stack_get(operands + 2)],
+    ) {
+        Ok(value) => Ok(value),
+        Err(err) => getattr_except(
+            pyre_object::gc_roots::shadow_stack_get(operands + 1),
+            pyre_object::PY_NULL,
+            pyre_object::gc_roots::shadow_stack_get(operands + 2),
+            err,
+        ),
+    }
+}
+
 /// `_PyObject_LookupAttr` — the full `space.getattr` protocol for a caller
 /// about to swallow the AttributeError (`hasattr`, `getattr` with a default):
 /// a terminal module miss skips the `__spec__` shadowing diagnosis.

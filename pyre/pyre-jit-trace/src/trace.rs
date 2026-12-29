@@ -2849,8 +2849,10 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
         // Helper `MIFrame`s and paused tails stay in the walk:
         // `pyjitpl.py finishframe_exception` inspects every frame for
         // `catch_exception`. Among the tails `OperatorTail::FuncRun`
-        // (`argument.py parse_into_scope` `except ArgErr`) and
+        // (`argument.py parse_into_scope` `except ArgErr`),
         // `OperatorTail::Getattr` (`objspace.py getattr` after the accessor)
+        // and `OperatorTail::GetattrHook` (`descroperation.py
+        // get_and_call_function` after `space.get` of a `__getattr__` hook)
         // have one.
         if middle_is_codeless_level(middle) {
             let Some(middle_pjc) = crate::state::pyjitcode_for_jitcode_index(middle.jitcode_index)

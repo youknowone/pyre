@@ -315,4 +315,37 @@ caught_loop(Caught(), [ValueError], N)
 caught_loop(Caught(), [ValueError, ValueError("instance")], N)
 caught_loop(Caught(), [ValueError("instance"), KeyError], N)
 
+
+class CountsHook:
+    def __get__(self, obj, owner):
+        obj.gets += 1
+        if obj.n % 3 == 0:
+            return first
+        if obj.n % 7 == 0:
+            raise KeyError(obj.n)
+        return second
+
+
+class Counted:
+    n = gets = 0
+    __getattr__ = CountsHook()
+
+
+def counted_loop(subject, n):
+    for i in range(1, n):
+        subject.n = i
+        try:
+            got = subject.missing
+        except KeyError as exc:
+            assert exc.args == (i,) and i % 3 and i % 7 == 0
+        else:
+            if i % 3 == 0:
+                assert got == ("first", "missing")
+            else:
+                assert got == ("second", "missing")
+    assert subject.gets == n - 1
+
+
+counted_loop(Counted(), N)
+
 print("OK")
