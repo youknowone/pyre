@@ -8921,7 +8921,10 @@ mod tests {
             TUPLEHASH_MARKER_REDS, TUPLEHASH_PORTAL_KEY, TupleHashJitState, tuple_hash_live_values,
         };
         use crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY;
-        use crate::unpack_state::UnpackJitState;
+        use crate::unpack_state::{
+            UNPACKITERABLE_MARKER_REDS, UNPACKITERABLE_PORTAL_KEY, UnpackJitState,
+            unpackiterable_live_values,
+        };
         use crate::update_set_state::{
             UPDATE_SET_MARKER_REDS, UPDATE_SET_PORTAL_KEY, update_set_live_values,
         };
@@ -8965,7 +8968,7 @@ mod tests {
 
             let descriptor = match key.as_str() {
                 k if k == PYPYJIT_PORTAL_KEY => PyreJitState::pypyjit_driver_descriptor(),
-                "baseobjspace::unpackiterable_portal" => {
+                k if k == UNPACKITERABLE_PORTAL_KEY => {
                     UnpackJitState::unpackiterable_driver_descriptor()
                 }
                 k if k == GENENTRY_PORTAL_KEY => PyreJitState::generatorentry_driver_descriptor(),
@@ -8992,10 +8995,6 @@ mod tests {
             );
 
             let positions = driver.red_marker_positions.as_deref();
-            if key == "baseobjspace::unpackiterable_portal" {
-                assert_eq!(positions, None, "`{key}` reds are portal locals");
-                continue;
-            }
             let positions =
                 positions.unwrap_or_else(|| panic!("`{key}` detected reds are marker operands"));
             // Marker operands and the values the runtime seeds, both in their
@@ -9019,6 +9018,11 @@ mod tests {
                     UPDATE_SET_MARKER_REDS.as_slice(),
                     vec![word(obj), word(list_w), word(w_item), Value::Int(1)],
                     update_set_live_values(obj, list_w, w_item, 1).to_vec(),
+                ),
+                k if k == UNPACKITERABLE_PORTAL_KEY => (
+                    UNPACKITERABLE_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w)],
+                    unpackiterable_live_values(obj, list_w).to_vec(),
                 ),
                 _ => {
                     let identity: Vec<u32> = (0..driver.red_args_types.len() as u32).collect();

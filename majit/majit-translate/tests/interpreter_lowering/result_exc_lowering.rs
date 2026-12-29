@@ -1258,11 +1258,9 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         })
         .expect("fused predicate has a reraise edge");
     assert!(
-        graph.blocks[reraise.target.0]
-            .operations
-            .iter()
-            .any(|op| is_root_scope_close(&op.kind)),
-        "drain reraise closes its RootScope"
+        reraise.target.0 < graph.blocks.len()
+            && handlers.iter().all(|(h, _)| *h != reraise.target.0),
+        "reraise target must exist and must not be the handler block itself"
     );
 
     let exc_kind_calls = graph
@@ -1293,8 +1291,7 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         "the drain next() site must become a LastException exception-edge"
     );
 
-    // Reload livevars through the named `shadow_stack_get` residual, not a
-    // `||` closure. A closure residual is `Method { name: "call",
+    // A closure residual is `Method { name: "call",
     // receiver_root: Some("closure" | "closure#N") }`, which the codewriter
     // mints as `target:closure.call` — a hash `jit_trace_fnaddrs` cannot bind,
     // so `refuse_reachable_symbolic_residuals` aborts the jd1 walk.
@@ -1321,27 +1318,45 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         closure_calls.is_empty(),
         "unpackiterable_portal must not residualize `||` closures: {closure_calls:?}"
     );
-    let shadow_stack_gets = graph
+    let leftover: Vec<&str> = graph
         .blocks
         .iter()
         .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("shadow_stack_get")
-            )
+        .filter_map(|op| {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            let leaf = segments.last()?.as_str();
+            if is_root_scope_close(&op.kind)
+                || matches!(
+                    leaf,
+                    "push_roots"
+                        | "pin_roots"
+                        | "pin_root"
+                        | "shadow_stack_get"
+                        | "shadow_stack_set"
+                        | "shadow_stack_len"
+                )
+            {
+                Some(leaf)
+            } else {
+                None
+            }
         })
-        .count();
+        .collect();
     assert!(
-        shadow_stack_gets >= 1,
-        "drain livevars must reload through named shadow_stack_get"
+        leftover.is_empty(),
+        "unpackiterable_portal's root brackets must be erased, so its reds are the objects: {leftover:?}"
     );
 
     eprintln!(
         "drain fusion: fused_predicate={fused_predicates} \
          stray_predicate={stray_predicates} exc_kind_discriminant={exc_kind_calls} \
-         lastexc_blocks={lastexc_blocks} shadow_stack_get={shadow_stack_gets}"
+         lastexc_blocks={lastexc_blocks} leftover_root_ops={leftover:?}"
     );
 }
 
@@ -1637,6 +1652,25 @@ fn update_set_portal_has_no_leftover_result_exc_shell() {
     assert!(
         leftover.is_empty(),
         "update_set_portal leftover Result shell ops: {leftover:?}"
+    );
+}
+
+/// `unpackiterable_portal`'s `if let Some(exit) = jit_merge_point(...)`
+/// must not leave a Result `__discriminant` FieldRead. That getfield
+/// is of a host niche tag (`read_int_at_mem(0x1)`). The marker is
+/// Void (`ExtEnterLeaveMarker.jit_merge_point`); Ok/Err of a Result
+/// the graph built are raise links (`result_exc`).
+#[test]
+fn unpackiterable_portal_has_no_leftover_result_exc_shell() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::unpackiterable_portal",
+    )
+    .expect("lower unpackiterable_portal");
+    let leftover = leftover_result_shell_ops(&graph);
+    assert!(
+        leftover.is_empty(),
+        "unpackiterable_portal leftover Result shell ops: {leftover:?}"
     );
 }
 

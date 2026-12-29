@@ -1319,10 +1319,20 @@ fn real_main() {
                     autoreds: true,
                     virtualizables: vec![],
                     red_types: vec![],
-                    // Already the split body; `rewrite_jit_merge_point` lives
-                    // in `_unpackiterable_unknown_length` at source level.
-                    split_portal: false,
-                    extends: None,
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_unpackiterable_unknown_length` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `unpackiterable_portal_portal`.
+                    split_portal: true,
+                    // `_unpackiterable_unknown_length` calls `unpack_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "unpack_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `generator.py` `generatorentry_driver`. Greens `pycode`,

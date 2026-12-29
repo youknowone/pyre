@@ -706,20 +706,30 @@ pub fn get_stats_snapshot() -> JitStatsSnapshotData {
     }
 }
 
-/// jd1 (`unpackiterable_driver`) merge-point hook. pyre-interpreter cannot
-/// import pyre-jit (its upper crate), so the JIT registers this at boot and the
-/// `unpackiterable_driver.jit_merge_point` marker calls through it. Mirrors the
-/// `SET_JIT_PARAM_HOOK` / `DISPATCH_OVERRIDE` inversion pattern.
-/// `greenkey` is the merge-point green; `w_iterator` and `items` are the two
-/// `reds='auto'` values the JIT walk backs its InputArgs with.
-///
-/// `warmspot.py rewrite_can_enter_jits` inserts `can_enter_jit` at the start
-/// of a portal that has none; this hook is that `maybe_enter_jit` body.
+/// What `unpackiterable_driver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UnpackIterableJitExit {
+    /// `jitexc.py DoneWithThisFrameRef`: the portal returns the list.
+    DoneWithThisFrameRef(PyObjectRef),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        greenkey: PyObjectRef,
+        w_iterator: PyObjectRef,
+        items: PyObjectRef,
+    },
+}
+
+/// jd1 (`baseobjspace.py` `unpackiterable_driver`) merge-point hook.
+/// `greenkey` is `iterator_greenkey`; `w_iterator` / `items` are the
+/// `reds='auto'` values live at the marker.
 type UnpackMergeFn = fn(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
-) -> Option<Result<PyObjectRef, crate::PyError>>;
+) -> Option<Box<UnpackIterableJitExit>>;
 // `FnPtrCell` (`global_hook!`), not `OnceLock<fn>`: RPython keeps a function
 // pointer in a prebuilt global that a traced graph reads with one getfield.
 // `FnPtrCell` is that one word at offset 0 (`is_fnptrcell_get`); `OnceLock`'s
@@ -730,16 +740,18 @@ pub fn register_unpack_merge_hook(f: UnpackMergeFn) {
     UNPACK_MERGE_HOOK.set_first(f);
 }
 
-/// Called from `UnpackIterableJitDriver::jit_merge_point`. `None` until the
-/// JIT installs the hook, or when the warm state stays in the interpreter.
-/// `Some` is the portal result: the trace, compiled drain, or abort
-/// blackhole already finished the unpack (`tuple_hash_merge_point`).
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameRef` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UnpackIterableJitDriver::jit_merge_point`.
 #[inline]
 pub fn unpack_merge_point(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
-) -> Option<Result<PyObjectRef, crate::PyError>> {
+) -> Option<Box<UnpackIterableJitExit>> {
     UNPACK_MERGE_HOOK
         .get()
         .and_then(|f| f(greenkey, w_iterator, items))
@@ -1142,10 +1154,10 @@ pub fn unpack_into_w_portal_runner(
     }
 }
 
-/// `warmspot.py rewrite_jit_merge_point`: the original portal graph ends in
-/// `return portal_runner(*args)`. pyre-interpreter cannot import pyre-jit, so
-/// the JIT registers the runner at boot. Without a hook the split portal
-/// body runs directly — the no-JIT path.
+/// `warmspot.py rewrite_jit_merge_point` for `unpackiterable_driver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type UnpackPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.

@@ -629,9 +629,10 @@ fn unpackiterable_portal_reachable_symbolic_residual_scan_is_empty() {
     let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::state::ensure_finish_setup();
-    let canonical =
-        crate::jitcode_runtime::portal_jitcode_for_key("baseobjspace::unpackiterable_portal")
-            .expect("the build-time table registers the unpackiterable portal");
+    let canonical = crate::jitcode_runtime::portal_jitcode_for_key(
+        crate::unpack_state::UNPACKITERABLE_PORTAL_KEY,
+    )
+    .expect("the build-time table registers the unpackiterable portal");
     let portal = crate::jitcode_runtime::get_runtime_jitcode_by_index(canonical.index())
         .expect("the unpackiterable portal index resolves to a runtime jitcode");
 

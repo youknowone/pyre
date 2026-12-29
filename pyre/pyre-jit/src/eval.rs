@@ -9615,56 +9615,17 @@ fn drive_portal_metatrace(
     }
 }
 
-/// `JitCell.get_jitcell(*greenargs)` on `jitdrivers_sd[UNPACKITERABLE_JD_INDEX]`.
-fn unpackiterable_resolve_jit_cell(
-    hash: u64,
-    greenkey: pyre_object::PyObjectRef,
-) -> majit_metainterp::warmstate::ResolvedJitCell {
-    let (driver, _) = driver_pair();
-    pyre_jit_trace::unpack_state::unpackiterable_resolve_jit_cell(
-        &driver
-            .shared_meta()
-            .warm_state_for_driver(pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX),
-        hash,
-        greenkey,
-    )
-}
-
-/// jd1 (`unpackiterable_driver`) merge-point hook body. On the hot iterator
-/// type, drives one `JitCodeMachine` trace of the extracted
-/// `unpackiterable_portal` loop with the extracted `reds='auto'` banks.
+/// `unpackiterable_driver.jit_merge_point` runtime hook.
 ///
-/// The walk executes the drain's residuals concretely, so it depends on the
-/// drain lowering to the fused exception-edge shape: when
-/// `front::result_exc::try_fuse_drain_match` declines, the `StopIteration`
-/// ctor/eq residuals survive with `symbolic_fnaddr_for_path` addresses and the
-/// walk calls a hash (`EXC_BAD_ACCESS`). `unpackiterable_drain_match_fuses_to_kind_test`
-/// guards that the fusion still fires.
-///
-/// The loop is `warmspot.py handle_jitexception`'s `while True`: the first
-/// thing `portal_ptr(*args)` does is reach this merge point again, so
-/// `ContinueRunningNormally` repeats the decision here and native stack use
-/// does not grow with the number of guard failures.
+/// `warmspot.py` `rewrite_can_enter_jits` inserts `can_enter_jit` at a
+/// portal that has none in source. This hook is that `maybe_enter_jit` body.
 fn unpack_merge_point_jit(
-    mut greenkey: pyre_object::PyObjectRef,
-    mut w_iterator: pyre_object::PyObjectRef,
-    mut items: pyre_object::PyObjectRef,
-) -> Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>> {
+    greenkey: pyre_object::PyObjectRef,
+    w_iterator: pyre_object::PyObjectRef,
+    items: pyre_object::PyObjectRef,
+) -> Option<Box<pyre_interpreter::call::UnpackIterableJitExit>> {
     if !driver_jit_enabled() {
         return None;
-    }
-    if std::env::var_os("PYRE_JD1_DEBUG").is_some() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static HITS: AtomicU64 = AtomicU64::new(0);
-        let n = HITS.fetch_add(1, Ordering::Relaxed);
-        if n < 3 || n.is_multiple_of(500) {
-            eprintln!(
-                "[jd1] hook hit #{n} gk_null={} it_null={} items_null={}",
-                greenkey.is_null(),
-                w_iterator.is_null(),
-                items.is_null(),
-            );
-        }
     }
     // Untranslated body of the `can_enter_jit` that `rewrite_can_enter_jits`
     // inserts at the portal startblock (`warmspot.py`, reds='auto' has none).
@@ -9674,88 +9635,163 @@ fn unpack_merge_point_jit(
     // portal goes through `ll_portal_runner` / this insert, which may start
     // a trace — the same as PyPy. Same-green reentry is the door's
     // `maybe_compile_and_run` answer (`AlreadyTracing` on the matched cell).
-
-    let mut root_base = pyre_jit_trace::unpack_state::jd1_root_base().1;
-    loop {
-        match unpack_maybe_compile_and_run(greenkey, w_iterator, items, root_base) {
-            Err(args) => {
-                root_base = args.root_base as i64;
-                w_iterator = pyre_object::gc_roots::shadow_stack_get(args.root_base);
-                items = pyre_object::gc_roots::shadow_stack_get(args.items_slot);
-                greenkey = pyre_object::gc_roots::shadow_stack_get(args.root_base + 2);
-            }
-            Ok(None) => return None,
-            Ok(result) => return result,
-        }
-    }
-}
-
-/// `warmstate.py maybe_compile_and_run` at `unpackiterable_driver`'s merge
-/// point. `Ok(None)` leaves the iteration to the interpreter.
-fn unpack_maybe_compile_and_run(
-    greenkey: pyre_object::PyObjectRef,
-    w_iterator: pyre_object::PyObjectRef,
-    items: pyre_object::PyObjectRef,
-    root_base: i64,
-) -> Result<
-    Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>>,
-    UnpackIterableContinue,
-> {
     if w_iterator.is_null() || items.is_null() {
-        return Ok(None);
+        return None;
     }
-    let pin = majit_metainterp::GreenRefPin::pin_one(greenkey as usize);
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[greenkey, w_iterator, items]);
+    let pin = majit_metainterp::GreenRefPin::pin_one(roots.get(base) as usize);
+    let (driver, _) = driver_pair();
+    let jd_no = pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX;
     let hash = pyre_jit_trace::unpack_state::unpackiterable_green_hash(
         pin.get() as pyre_object::PyObjectRef
     );
-    let resolved = unpackiterable_resolve_jit_cell(hash, pin.get() as pyre_object::PyObjectRef);
+    let greenargs = [pin.get() as i64];
+    let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
+        jd_no,
+        hash,
+        &greenargs,
+        pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES.as_slice(),
+    );
     let matched_cell = Some(resolved.clone());
-    let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
-    let (hot, compiled_key, procedure_token) = {
-        let (driver, _) = driver_pair();
-        let jd_no = pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX;
-        let reds = confirm_reds_if_installed(
-            driver,
-            jd_no,
-            pyre_jit_trace::unpack_state::jd1_live_values_at(root_base),
-        );
-        let greenargs = [pin.get() as i64];
+    let cell_key = resolved.cell_key().unwrap_or(hash);
+    let reds = confirm_reds_if_installed(
+        driver,
+        jd_no,
+        pyre_jit_trace::unpack_state::unpackiterable_live_values(
+            roots.get(base + 1),
+            roots.get(base + 2),
+        ),
+    );
+    let greenargs = [pin.get() as i64];
+    let (hot, compiled_key, procedure_token) =
         driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
             resolved,
             pin.save(),
             0,
             Some((
-                &greenargs,
+                greenargs.as_slice(),
                 pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES.as_slice(),
             )),
             &reds,
-        )
-    };
-    // The portal's `RootScope` pops the shadow stack to its `save_point`,
-    // which is below this pin, so release the pin before driving it.
-    let greenkey = pin.get() as pyre_object::PyObjectRef;
-    drop(pin);
-    // `warmstate.py maybe_compile_and_run`: `RunCompiled` enters the
-    // procedure token the decision read; `StartTracing` is `bound_reached`
-    // on the cell the one `lookup_chain` walk matched.
-    let (green_key, tracing) = match hot {
-        majit_metainterp::warmstate::HotResult::StartTracing => (cell_key, true),
-        majit_metainterp::warmstate::HotResult::RunCompiled => (compiled_key, false),
+        );
+    match hot {
+        majit_metainterp::warmstate::HotResult::StartTracing => {
+            if majit_metainterp::majit_log_enabled() {
+                eprintln!(
+                    "[unpackiterable] {}",
+                    unpackiterable_location_from_greens(&[pin.get() as i64])
+                );
+            }
+            drive_unpack_iterable_trace(
+                cell_key,
+                matched_cell,
+                pin.get() as pyre_object::PyObjectRef,
+                roots.get(base + 1),
+                roots.get(base + 2),
+            )
+        }
+        majit_metainterp::warmstate::HotResult::RunCompiled => {
+            if majit_metainterp::majit_log_enabled() {
+                eprintln!(
+                    "[unpackiterable] {}",
+                    unpackiterable_location_from_greens(&[pin.get() as i64])
+                );
+            }
+            let token = procedure_token.expect("RunCompiled carries the decision's token");
+            run_compiled_unpack_iterable(
+                compiled_key,
+                token,
+                roots.get(base + 1),
+                roots.get(base + 2),
+                pin.get() as pyre_object::PyObjectRef,
+            )
+        }
         majit_metainterp::warmstate::HotResult::NotHot
-        | majit_metainterp::warmstate::HotResult::AlreadyTracing => return Ok(None),
-    };
-    if std::env::var_os("PYRE_JD1_DEBUG").is_some() {
-        eprintln!("[jd1] counter fired for green_key={green_key}");
+        | majit_metainterp::warmstate::HotResult::AlreadyTracing => None,
     }
-    drive_unpack_iterable_trace(
-        green_key,
-        greenkey,
-        matched_cell,
-        tracing,
-        procedure_token,
-        root_base,
-    )
+}
+
+/// `warmspot.py ll_portal_runner`: `maybe_compile_and_run` with
+/// `increment_function_threshold`.
+fn unpackiterable_function_entry_jit(
+    greenkey: pyre_object::PyObjectRef,
+    w_iterator: pyre_object::PyObjectRef,
+    items: pyre_object::PyObjectRef,
+) -> Option<Box<pyre_interpreter::call::UnpackIterableJitExit>> {
+    if !driver_jit_enabled() {
+        return None;
+    }
+    if w_iterator.is_null() || items.is_null() {
+        return None;
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[greenkey, w_iterator, items]);
+    let pin = majit_metainterp::GreenRefPin::pin_one(roots.get(base) as usize);
+    let (driver, _) = driver_pair();
+    let jd_no = pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX;
+    let hash = pyre_jit_trace::unpack_state::unpackiterable_green_hash(
+        pin.get() as pyre_object::PyObjectRef
+    );
+    let greenargs = [pin.get() as i64];
+    let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
+        jd_no,
+        hash,
+        &greenargs,
+        pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES.as_slice(),
+    );
+    let matched_cell = Some(resolved.clone());
+    let cell_key = resolved.cell_key().unwrap_or(hash);
+    let greenargs = [pin.get() as i64];
+    let live = pyre_jit_trace::unpack_state::unpackiterable_live_values(
+        roots.get(base + 1),
+        roots.get(base + 2),
+    );
+    let step = driver.function_entry_step_on_driver(
+        jd_no,
+        resolved,
+        pin.save(),
+        0,
+        Some((
+            greenargs.as_slice(),
+            pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES.as_slice(),
+        )),
+        &live,
+    );
+    match step {
+        FunctionEntryStep::RunCompiled(token) => {
+            if majit_metainterp::majit_log_enabled() {
+                eprintln!(
+                    "[unpackiterable] {}",
+                    unpackiterable_location_from_greens(&[pin.get() as i64])
+                );
+            }
+            run_compiled_unpack_iterable(
+                cell_key,
+                token,
+                roots.get(base + 1),
+                roots.get(base + 2),
+                pin.get() as pyre_object::PyObjectRef,
+            )
+        }
+        FunctionEntryStep::Proceed => {
+            if majit_metainterp::majit_log_enabled() {
+                eprintln!(
+                    "[unpackiterable] {}",
+                    unpackiterable_location_from_greens(&[pin.get() as i64])
+                );
+            }
+            drive_unpack_iterable_trace(
+                cell_key,
+                matched_cell,
+                pin.get() as pyre_object::PyObjectRef,
+                roots.get(base + 1),
+                roots.get(base + 2),
+            )
+        }
+        FunctionEntryStep::NotHot => None,
+    }
 }
 
 /// `listobject.py` `_get_printable_location(strategy_type, greenkey)`.
@@ -12498,461 +12534,368 @@ fn drain_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyError
     (!stop).then_some(err)
 }
 
-/// `jitexc.py ContinueRunningNormally` for `unpackiterable_driver`: the
-/// arguments of the next `portal_ptr(*args)`.
-struct UnpackIterableContinue {
-    root_base: usize,
-    items_slot: usize,
-}
-
-impl UnpackIterableContinue {
-    /// Extracted reds are `save_point`, `root_base`, `items_slot`
-    /// (`jd1_live_values_at`).
-    fn from_reds(red_int: &[i64]) -> Option<Self> {
-        let root_base = red_int.get(1).copied()? as usize;
-        let items_slot = red_int.get(2).copied()? as usize;
-        if pyre_object::gc_roots::shadow_stack_get(root_base).is_null()
-            || pyre_object::gc_roots::shadow_stack_get(items_slot).is_null()
-        {
-            return None;
-        }
-        Some(Self {
-            root_base,
-            items_slot,
-        })
-    }
-}
-
 /// `warmspot.py ll_portal_runner` for `unpackiterable_driver`:
 /// `EnterJitAssembler(procedure_token)`, then `handle_jitexception`.
-/// `Some` is the portal's own result (`DoneWithThisFrameRef`, or the raise of
-/// `ExitFrameWithExceptionRef`); its `RootScope` is closed by then. `None`
-/// leaves the drain at its merge point with that scope open.
+/// `Some` is the portal's own result, its raise, or `ContinueRunningNormally`.
+/// `None` only when no compiled code ran.
 fn run_compiled_unpack_iterable(
     green_key: u64,
     procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
-    live_values: &[majit_ir::Value],
-) -> Result<
-    Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>>,
-    UnpackIterableContinue,
-> {
-    let extracted = {
-        let (driver, _) = driver_pair();
-        let r = driver.run_compiled_detailed_with_token_on_driver(
-            green_key,
-            &procedure_token,
-            live_values,
-            0,
-        );
-        (
-            r.is_finish,
-            r.is_exit_frame_with_exception,
-            r.descr_arc
-                .as_ref()
-                .and_then(majit_metainterp::resume::get_resumestorage)
-                .is_some(),
-            majit_metainterp::raw_exit_values(&r.typed_values),
-            r.exception.exc_value,
-            r.descr_arc.clone(),
-            r.guard_value_operand,
-            r.savedata,
-            r.deadframe,
-        )
-    };
-    let (
-        is_finish,
-        is_exception_exit,
-        has_storage,
-        mut values,
-        guard_exc,
-        descr_arc,
-        guard_value_operand,
-        savedata,
-        deadframe,
-    ) = extracted;
-    if is_finish {
-        let word = values.first().copied().unwrap_or(0);
-        if is_exception_exit {
-            return Ok(Some(Err(portal_error_from_exc_ref(word)
-                .expect("jd1 exit_frame_with_exception carries the exception"))));
-        }
-        assert_ne!(
-            word, 0,
-            "jd1 done_with_this_frame_ref carries the items list"
-        );
-        return Ok(Some(Ok(word as pyre_object::PyObjectRef)));
-    }
-    if !has_storage {
-        let err = propagate_exception_error(guard_exc);
-        return Ok(Some(Err(err)));
-    }
-    let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(guard_exc);
-    if let Some(ref descr_arc) = descr_arc {
-        let resolution = novable_guard_bridge(
-            pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX,
-            green_key,
+    w_iterator: pyre_object::PyObjectRef,
+    items: pyre_object::PyObjectRef,
+    greenkey: pyre_object::PyObjectRef,
+) -> Option<Box<pyre_interpreter::call::UnpackIterableJitExit>> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[greenkey, w_iterator, items]);
+    let mut decided_token = Some(procedure_token);
+    let mut outcome = loop {
+        let extracted = {
+            let (driver, _) = driver_pair();
+            let live_values = pyre_jit_trace::unpack_state::unpackiterable_live_values(
+                roots.get(base + 1),
+                roots.get(base + 2),
+            );
+            match decided_token.take() {
+                Some(token) => Some(driver.run_compiled_detailed_with_token_on_driver(
+                    green_key,
+                    &token,
+                    &live_values,
+                    0,
+                )),
+                None => driver.run_compiled_detailed_with_values_on_driver(
+                    pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX,
+                    green_key,
+                    &live_values,
+                    0,
+                ),
+            }
+            .map(|r| {
+                (
+                    r.is_finish,
+                    r.is_exit_frame_with_exception,
+                    r.descr_arc
+                        .as_ref()
+                        .and_then(majit_metainterp::resume::get_resumestorage)
+                        .is_some(),
+                    majit_metainterp::raw_exit_values(&r.typed_values),
+                    r.exception.exc_value,
+                    r.descr_arc.clone(),
+                    r.guard_value_operand,
+                    r.savedata,
+                    r.deadframe,
+                )
+            })
+        };
+        let Some((
+            is_finish,
+            is_exception_exit,
+            has_storage,
+            mut values,
+            guard_exc,
             descr_arc,
-            &mut values,
             guard_value_operand,
-            guard_exc_root.get(),
-        );
-        match resolution {
-            Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
-                let reds: Vec<i64> = live
-                    .reds()
-                    .iter()
-                    .filter_map(|v| match v {
-                        majit_ir::Value::Int(i) => Some(*i),
-                        _ => None,
-                    })
-                    .collect();
-                return Err(UnpackIterableContinue::from_reds(&reds)
-                    .expect("jd1 bridge continuation carries the portal's reds"));
+            savedata,
+            deadframe,
+        )) = extracted
+        else {
+            break None;
+        };
+        if is_finish {
+            let word = values.first().copied().unwrap_or(0);
+            if is_exception_exit {
+                break Some(Box::new(
+                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                        portal_error_from_exc_ref(word)
+                            .expect("jd1 exit_frame_with_exception carries the exception"),
+                    ),
+                ));
             }
-            Some(crate::call_jit::BridgeResolution::Finished(cv)) => {
-                return Ok(Some(Ok(filter_finish_ref(cv)
-                    .expect("jd1 done_with_this_frame_ref carries the items list"))));
-            }
-            Some(crate::call_jit::BridgeResolution::FinishedException(cv)) => {
-                return Ok(Some(Err(finish_concrete_raise_error(cv))));
-            }
-            Some(
-                crate::call_jit::BridgeResolution::CompiledContinue
-                | crate::call_jit::BridgeResolution::ResumeBlackhole,
-            )
-            | None => {}
-        }
-    }
-    let bh = resume_in_blackhole(
-        &mut values,
-        descr_arc
-            .as_ref()
-            .expect("a guard exit carrying resume storage carries its descr"),
-        guard_exc_root.get(),
-        true,
-        savedata,
-        deadframe.as_ref(),
-        false,
-    );
-    match bh {
-        crate::call_jit::BlackholeResult::ContinueRunningNormally { red_int, .. } => {
-            Err(UnpackIterableContinue::from_reds(&red_int)
-                .expect("jd1 blackhole continuation carries the portal's reds"))
-        }
-        crate::call_jit::BlackholeResult::ExitFrameWithExceptionRef(err) => Ok(Some(Err(err))),
-        crate::call_jit::BlackholeResult::DoneWithThisFrameRef(word) => {
             assert_ne!(
-                word,
-                pyre_object::PY_NULL,
+                word, 0,
                 "jd1 done_with_this_frame_ref carries the items list"
             );
-            Ok(Some(Ok(word)))
+            break Some(Box::new(
+                pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(
+                    word as pyre_object::PyObjectRef,
+                ),
+            ));
         }
-        crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
-        | crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
-        | crate::call_jit::BlackholeResult::DoneWithThisFrameFloat(_) => {
-            unreachable!("unpackiterable_portal returns a Ref")
+        if !has_storage {
+            break Some(Box::new(
+                pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                    propagate_exception_error(guard_exc),
+                ),
+            ));
         }
-        crate::call_jit::BlackholeResult::BailToInterpreter => {
-            panic!("jd1: the blackhole left the portal without a continuation")
+        let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(guard_exc);
+        if let Some(ref descr_arc) = descr_arc {
+            let resolution = novable_guard_bridge(
+                pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX,
+                green_key,
+                descr_arc,
+                &mut values,
+                guard_value_operand,
+                guard_exc_root.get(),
+            );
+            match resolution {
+                Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
+                    let greenkey = roots.get(base);
+                    break Some(
+                        unpackiterable_crn_from_live(live.reds(), greenkey)
+                            .expect("a compiled bridge continues with every portal red"),
+                    );
+                }
+                Some(crate::call_jit::BridgeResolution::Finished(cv)) => {
+                    break Some(Box::new(
+                        pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(
+                            filter_finish_ref(cv)
+                                .expect("jd1 done_with_this_frame_ref carries the items list"),
+                        ),
+                    ));
+                }
+                Some(crate::call_jit::BridgeResolution::FinishedException(cv)) => {
+                    break Some(Box::new(
+                        pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                            finish_concrete_raise_error(cv),
+                        ),
+                    ));
+                }
+                Some(
+                    crate::call_jit::BridgeResolution::CompiledContinue
+                    | crate::call_jit::BridgeResolution::ResumeBlackhole,
+                )
+                | None => {}
+            }
+        }
+        let bh = resume_in_blackhole(
+            &mut values,
+            descr_arc
+                .as_ref()
+                .expect("a guard exit carrying resume storage carries its descr"),
+            guard_exc_root.get(),
+            true,
+            savedata,
+            deadframe.as_ref(),
+            false,
+        );
+        match bh {
+            crate::call_jit::BlackholeResult::ContinueRunningNormally {
+                green_ref,
+                red_int,
+                red_ref,
+                ..
+            } => {
+                let greenkey = green_ref
+                    .first()
+                    .copied()
+                    .filter(|p| !p.is_null())
+                    .unwrap_or_else(|| roots.get(base));
+                let red_ref_i: Vec<i64> = red_ref.iter().map(|&r| r as i64).collect();
+                break Some(unpackiterable_crn_from_banks(
+                    &red_int, &red_ref_i, greenkey,
+                ));
+            }
+            crate::call_jit::BlackholeResult::ExitFrameWithExceptionRef(err) => {
+                break Some(Box::new(
+                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err),
+                ));
+            }
+            crate::call_jit::BlackholeResult::DoneWithThisFrameRef(word) => {
+                assert_ne!(
+                    word,
+                    pyre_object::PY_NULL,
+                    "jd1 done_with_this_frame_ref carries the items list"
+                );
+                break Some(Box::new(
+                    pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(word),
+                ));
+            }
+            crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
+            | crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
+            | crate::call_jit::BlackholeResult::DoneWithThisFrameFloat(_) => {
+                unreachable!("unpackiterable_portal returns a Ref")
+            }
+            crate::call_jit::BlackholeResult::BailToInterpreter => {
+                panic!("unpackiterable: the blackhole left the portal without a continuation")
+            }
+        }
+    };
+    if !matches!(
+        outcome.as_deref(),
+        Some(pyre_interpreter::call::UnpackIterableJitExit::ContinueRunningNormally { .. })
+    ) {
+        let result_slot = match &mut outcome {
+            Some(exit) => match exit.as_mut() {
+                pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr) => {
+                    let slot = pyre_object::gc_roots::shadow_stack_len();
+                    *ptr = roots.pin_root(*ptr);
+                    Some(slot)
+                }
+                pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err) => {
+                    Some(err.pin(&roots))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
+        let promote = match pending {
+            Err(err) => {
+                let (stop, err) = err.matches_stop_iteration_keep();
+                (!stop).then_some(err)
+            }
+            Ok(()) => None,
+        };
+        if let Some(slot) = result_slot {
+            if let Some(exit) = outcome.as_mut() {
+                match exit.as_mut() {
+                    pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr) => {
+                        *ptr = roots.get(slot);
+                    }
+                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                        err,
+                    ) => {
+                        err.reload(&roots, slot);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(mut err) = promote {
+            if !matches!(
+                outcome.as_deref(),
+                Some(pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(_))
+            ) {
+                err.pin(&roots);
+                outcome = Some(Box::new(
+                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err),
+                ));
+            }
         }
     }
+    crate::call_jit::drain_backend_jit_exc();
+    {
+        let (driver, _) = driver_pair();
+        driver.clear_exception();
+    }
+    crate::call_jit::clear_residual_call_exception();
+    majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
+    pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
+    pyre_interpreter::call::clear_call_error();
+    outcome
 }
 
-/// Drive one jd1 trace of `unpackiterable_portal`. The tracer executes
-/// each residual (`self.next`, `items.append`) concretely on the shared reds,
-/// so this advances the live iterator and grows the live list in place.
-/// A finished drain returns the portal's result (`DoneWithThisFrameRef` or
-/// `ExitFrameWithExceptionRef`). `Ok(None)` leaves the drain to the
-/// interpreter. On a hot green key the recorded trace is closed into a
-/// compiled drain loop (`CloseLoop` → `compile_loop`); `Compiled` then
-/// raises `ContinueRunningNormally` (`pyjitpl.py raise_continue_running_normally`)
-/// so the merge-point loop re-enters and subsequent hits run the loop live,
-/// draining `items` in compiled code with a blackhole resume on guard failure.
+/// Drive one jd1 trace of `unpackiterable_portal`. Residuals run on the live
+/// iterator and list. A compiled finish returns `DoneWithThisFrameRef`
+/// so `unpackiterable_portal` returns the list and does not `space.next` again
+/// (`warmspot.py` `handle_jitexception`).
 fn drive_unpack_iterable_trace(
     green_key: u64,
-    greenkey_raw: pyre_object::PyObjectRef,
     matched_cell: Option<majit_metainterp::warmstate::ResolvedJitCell>,
-    tracing: bool,
-    procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
-    portal_root_base: i64,
-) -> Result<
-    Option<Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>>,
-    UnpackIterableContinue,
-> {
+    greenkey: pyre_object::PyObjectRef,
+    w_iterator: pyre_object::PyObjectRef,
+    items: pyre_object::PyObjectRef,
+) -> Option<Box<pyre_interpreter::call::UnpackIterableJitExit>> {
     use majit_metainterp::BackEdgeAction;
 
-    let dbg = std::env::var_os("PYRE_JD1_DEBUG").is_some();
-    // The walk below executes each residual concretely, so the raise that ends
-    // the unpack is recorded into the residual-call exception cells. Those are
-    // pyre's per-thread stand-in for `metainterp.last_exc_value`, which
-    // upstream owns per MetaInterp instance and drops with the tracing session
-    // (`pyjitpl.py execute_raised`). Scope them to this drive; otherwise
-    // the value outlives the walk and the next guard failure reads it as its
-    // own pending raise — a `StopIteration` surfacing at code that raised
-    // nothing.
-    let _exc_scope = crate::call_jit::ResidualExceptionScope::park(dbg);
-    // The build-time canonical body has an empty per-jitcode descr pool; the
-    // runtime `JitCode` resolves its `d`/`j` argcodes through the shared
-    // `Assembler.descrs` pool (`JitCode::descr_at`) that `ensure_finish_setup`
-    // installs. `ready_portal_mainjitcode` also stamps the drain (a build-time
-    // portal jitcode carrying its baked absolute `JitCode::index`) into the
-    // thread-local `MetaInterpStaticData.jitcodes` at exactly that index, so
-    // `compile_loop`'s resume reconstruction resolves each recorded frame's
-    // `jitcode_index` to the drain body rather than a stale runtime slot. The
-    // jd1 resume path reads no `PyJitCodeMetadata` field (only the byte stream
-    // + build-time `liveness_info`), so a degenerate metadata suffices.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[greenkey, w_iterator, items]);
+    let _exc_scope = crate::call_jit::ResidualExceptionScope::park(false);
+    pyre_jit_trace::jitcode_runtime::install_global_build_descr_pool();
     let jitcode =
         match ready_portal_mainjitcode(pyre_jit_trace::unpack_state::UNPACKITERABLE_PORTAL_KEY) {
             Some(jc) => jc,
-            None => {
-                if dbg {
-                    eprintln!("[jd1] portal_jitcode_for_key returned None");
-                }
-                return Ok(None);
-            }
+            None => return None,
         };
 
-    // Diagnostic: dump the extracted jd1 body's op layout (pc / opname /
-    // argcodes / raw operand bytes) so the merge-point register operands are
-    // visible for wiring the merge-point trace entry. Returns before any
-    // tracing state is established.
-    if std::env::var_os("PYRE_JD1_DUMP").is_some() {
-        for op in pyre_jit_trace::jitcode_runtime::decoded_ops(&jitcode.code) {
-            let end = op.next_pc.min(jitcode.code.len());
-            let operands = &jitcode.code[(op.pc + 1).min(end)..end];
-            eprintln!(
-                "[jd1dump] pc={} {} /{} operands={:?}",
-                op.pc, op.opname, op.argcodes, operands
-            );
-        }
-        return Ok(None);
-    }
-
-    let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[greenkey_raw]);
-    // gct_direct_call: incoming GC refs are rooted before a collecting park.
     let (driver, _) = driver_pair();
     let jd_no = jitcode
         .jitdriver_sd()
         .unwrap_or(pyre_jit_trace::unpack_state::UNPACKITERABLE_JD_INDEX);
-    // `unpack_merge_point_jit` already ran `maybe_compile_and_run` on the
-    // matched cell (`AlreadyTracing` never reaches this door).
-    // `RunCompiled` is EnterJitAssembler: no NestedTraceGuard / bound_reached.
-    if !tracing {
-        let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
-        // `EnterJitAssembler(procedure_token)`: the token the decision read;
-        // a re-entry looks the token up by key.
-        let procedure_token = procedure_token.expect("RunCompiled carries the decision's token");
-        // The compiled portal finish closes the portal's enclosing RootScope
-        // (`unpackiterable_portal` `_roots`), so this bracket must close first
-        // (shadow-stack brackets close innermost first).
-        drop(roots);
-        let mut result = run_compiled_unpack_iterable(green_key, procedure_token, &live_values);
-        if dbg {
-            eprintln!(
-                "[jd1] enter: result={}",
-                match &result {
-                    Ok(None) => "None",
-                    Ok(Some(Ok(_))) => "Done",
-                    Ok(Some(Err(_))) => "Raise",
-                    Err(_) => "Continue",
-                }
-            );
-        }
-        if let Ok(outcome) = &mut result {
-            let result_roots = pyre_object::gc_roots::push_roots();
-            let result_slot = match outcome {
-                Some(Ok(ptr)) => {
-                    let slot = pyre_object::gc_roots::shadow_stack_len();
-                    *ptr = result_roots.pin_root(*ptr);
-                    Some(slot)
-                }
-                Some(Err(err)) => Some(err.pin(&result_roots)),
-                None => None,
-            };
-            let pending = pyre_interpreter::stack_check::drain_jit_pending_exception();
-            let promote = match pending {
-                Err(err) => {
-                    let (stop, err) = err.matches_stop_iteration_keep();
-                    (!stop).then_some(err)
-                }
-                Ok(()) => None,
-            };
-            if let Some(slot) = result_slot {
-                match outcome {
-                    Some(Ok(ptr)) => *ptr = result_roots.get(slot),
-                    Some(Err(err)) => err.reload(&result_roots, slot),
-                    None => {}
-                }
-            }
-            if let Some(mut err) = promote {
-                if !matches!(outcome, Some(Err(_))) {
-                    err.pin(&result_roots);
-                    *outcome = Some(Err(err));
-                }
-            }
-        }
-        crate::call_jit::drain_backend_jit_exc();
-        driver.clear_exception();
-        crate::call_jit::clear_residual_call_exception();
-        majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
-        pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
-        pyre_interpreter::call::clear_call_error();
-        return result;
+    if matched_cell
+        .as_ref()
+        .and_then(|r| r.cell.as_ref())
+        .is_some_and(|cell| cell.is_tracing())
+    {
+        return None;
     }
     // warmstate.py bound_reached steps 1-3 before MetaInterp() /
     // NestedTraceGuard::enter.
-    let greenkey = [roots.get(base) as i64];
-    let green_types = pyre_jit_trace::unpack_state::UNPACKITERABLE_GREEN_TYPES;
-    let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
-    if !driver.bound_reached_prelude(jd_no, &greenkey, &green_types, &live_values) {
-        return Ok(None);
+    let greenkey = roots.get(base);
+    let w_iterator = roots.get(base + 1);
+    let items = roots.get(base + 2);
+    let gk = pyre_jit_trace::unpack_state::unpackiterable_green_key(greenkey);
+    let live_values = pyre_jit_trace::unpack_state::unpackiterable_live_values(w_iterator, items);
+    if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
+        return None;
     }
-    // warmstate.py bound_reached: a nested MetaInterp run parks the outer
-    // attempt (history, framestack, heapcache, portal_call_depth, WalkSession
-    // journals, driver sym). Walker sub-walks do not enter here.
     let mut driver = NestedTraceGuard::enter(driver);
-
-    // Extracted merge-point reds: save_point, root_base, items_slot.
-    let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
-
-    // `elect_active_jitdriver_sd` honours `descriptor.index` first, which is how
-    // the novable jd1 is elected over jd0 (whose `virtualizable_info` would
-    // otherwise win the fallback scan). Only the index is read here; the wired
-    // descriptor at that slot carries the finish/exc tokens.  It comes from the
-    // registration rather than from counting registrations at this end:
-    // call.py `CallControl.grab_initial_jitcodes` stamps the owning driver on
-    // its main JitCode, and the extracted jd1 portal carries that same baked
-    // index.  The door ignores an out-of-range index instead of refusing it,
-    // so a guessed number that names no slot reads as a jd0 election rather
-    // than as an error.
-    let mut descriptor =
-        pyre_jit_trace::unpack_state::UnpackJitState::unpackiterable_driver_descriptor();
-    descriptor.index = Some(jd_no);
-
-    publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.shared_meta());
-    let gk = pyre_jit_trace::unpack_state::unpackiterable_green_key(roots.get(base));
-    // `GreenRefPin` walks `majit_gc::shadow_stack`: pin the Ref greens so
-    // `JitCell(*greenargs)` reads them live across the collecting calls
-    // below (`gctransform/shadowstack.py`).
-    let green_pin = majit_metainterp::GreenRefPin::pin_slices(&gk.values, &gk.types);
-    let action = driver
-        .tracing_session()
-        .meta_mut()
-        .force_start_tracing_cell(
+    let action = {
+        let mut tracing_session = driver.tracing_session();
+        let meta = tracing_session.meta_mut();
+        let mut descriptor =
+            pyre_jit_trace::unpack_state::UnpackJitState::unpackiterable_driver_descriptor();
+        descriptor.index = Some(jd_no);
+        publish_kind0_descrs_before_trace();
+        install_build_time_liveness_before_trace(meta);
+        // `publish_kind0_descrs` / `install_build_time_liveness` can collect.
+        let greenkey = roots.get(base);
+        let w_iterator = roots.get(base + 1);
+        let items = roots.get(base + 2);
+        let gk = pyre_jit_trace::unpack_state::unpackiterable_green_key(greenkey);
+        let live_values =
+            pyre_jit_trace::unpack_state::unpackiterable_live_values(w_iterator, items);
+        let pin = majit_metainterp::GreenRefPin::pin(&gk);
+        meta.force_start_tracing_cell(
             green_key,
-            green_pin.save(),
+            pin.save(),
             0,
             Some((&gk.values, &gk.types)),
             Some(std::sync::Arc::new(descriptor)),
             &live_values,
             matched_cell,
-        );
-    drop(green_pin);
-    if dbg {
-        let name = match action {
-            BackEdgeAction::Interpret => "Interpret",
-            BackEdgeAction::StartedTracing => "StartedTracing",
-            BackEdgeAction::AlreadyTracing => "AlreadyTracing",
-            BackEdgeAction::RunCompiled => "RunCompiled",
-        };
-        eprintln!("[jd1] force_start_tracing -> {name}");
-    }
+        )
+    };
     if matches!(action, BackEdgeAction::StartedTracing) {
         driver.arm_close_on_drop();
     } else {
-        // Nested MetaInterp AlreadyTracing: restore the outer attempt.
         driver.restore_parked_outer();
-        return Ok(None);
+        return None;
     }
+    let greenkey = roots.get(base);
+    let w_iterator = roots.get(base + 1);
+    let items = roots.get(base + 2);
     let mut tracing_session = driver.tracing_session();
     let meta = tracing_session.meta_mut();
-    // Tracing/blackhole `Finish` or `cancel_merge_point_walk` closes
-    // `unpackiterable_portal`'s enclosing `RootScope` (`portal_root_base`);
-    // drop this nested bracket before entering `trace_from_merge_point`
-    // (`gc_roots::root_scope_close_word`).
-    let greenkey_raw = roots.get(base);
-    drop(roots);
     {
         use majit_metainterp::JitState;
-        let trace_meta = pyre_jit_trace::unpack_state::UnpackJitState {
-            greenkey: greenkey_raw,
-        }
-        .build_meta(0, &pyre_jit_trace::state::PyreEnv);
+        let trace_meta = pyre_jit_trace::unpack_state::UnpackJitState { greenkey }
+            .build_meta(0, &pyre_jit_trace::state::PyreEnv);
         meta.begin_trace_session(trace_meta);
     }
 
-    // Enter the trace AT the merge point, not the jitcode entry: the extracted
-    // body's prologue (`length_hint`/`newlist`/`iterator_greenkey`) takes
-    // `w_iterable`, which the merge-point hook does not carry, so replaying from
-    // pc 0 would run `length_hint` on the wrong red. Drive through the
-    // production resolver runtime (the same closures jd0's live dispatch uses)
-    // so any CALL_ASSEMBLER / recursive-portal op resolves against real
-    // compiled-loop / warmstate state.
-    let mut green_args = [(
-        majit_metainterp::JitArgKind::Ref,
-        greenkey_raw as usize as i64,
-    )];
-    // Seed every bank the extracted `jit_merge_point` names.  Green is
-    // the type object; reds are save_point, root_base, items_slot.
-    // `unpackiterable_portal` pins immediately after `push_roots`, so the
-    // save point equals `root_base`.
-    let root_base = portal_root_base;
-    let mut red_args = [
-        (
-            majit_metainterp::JitArgKind::Int,
-            majit_ir::OpRef::input_arg_typed(0, majit_ir::Type::Int),
-            root_base,
-        ),
-        (
-            majit_metainterp::JitArgKind::Int,
-            majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-            root_base,
-        ),
-        (
-            majit_metainterp::JitArgKind::Int,
-            majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
-            root_base + 1,
-        ),
-    ];
-
-    let mut sym = pyre_jit_trace::unpack_state::UnpackSym {
-        greenkey: pyre_object::PY_NULL,
-        save_point: majit_ir::OpRef::input_arg_typed(0, majit_ir::Type::Int),
-        root_base: majit_ir::OpRef::input_arg_typed(1, majit_ir::Type::Int),
-        items_slot: majit_ir::OpRef::input_arg_typed(2, majit_ir::Type::Int),
+    let mut green_args = [(majit_metainterp::JitArgKind::Ref, greenkey as usize as i64)];
+    let mut red_args =
+        pyre_jit_trace::unpack_state::unpackiterable_trace_red_args(w_iterator, items);
+    let mut sym = {
+        let trace_meta = pyre_jit_trace::unpack_state::UnpackJitState { greenkey }
+            .build_meta(0, &pyre_jit_trace::state::PyreEnv);
+        pyre_jit_trace::unpack_state::UnpackJitState::create_sym(&trace_meta, 0)
     };
-
-    // The `jit_merge_point` opcode byte offset in the extracted body — the
-    // single source of truth is `UnpackSym::loop_header_pc()`.
-    // `trace_jitcode_from_merge_point` seeds `code_cursor` at this pc and
-    // decodes the merge-point register lists from `header_pc + 2`, so it must
-    // be the opcode byte, not one byte into the operands.
     let header_pc = {
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
 
     use majit_metainterp::{JitState, TraceAction};
+    let mut restart: Option<(Vec<majit_ir::Value>, usize)> = None;
     loop {
         // The latch below must speak for this walk only.
         let _ = majit_metainterp::take_residual_committed();
         let drove =
             meta.trace_from_merge_point(&mut sym, &jitcode, header_pc, &green_args, &red_args);
-        if dbg {
-            eprintln!("[jd1] trace_jitcode action={drove:?}");
-        }
 
-        // When the walk back-edges to the merge point it returns `CloseLoop`;
-        // assemble the recorded unpack loop and register it under the jd1 green
-        // key. jd1 is novable, so there are no virtualizable boxes and the jump
-        // args are the loop-carried reds in `collect_jump_args` order. `PyreMeta`
-        // for the novable driver is fully static (no interpreter-frame projection).
-        let mut produced: Option<
-            Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError>,
-        > = match &drove {
+        let mut produced: Option<pyre_interpreter::call::UnpackIterableJitExit> = match &drove {
             Some(TraceAction::Finish {
                 finish_args,
                 exit_with_exception: false,
@@ -12962,9 +12905,11 @@ fn drive_unpack_iterable_trace(
                     .first()
                     .and_then(|op| meta.trace_ctx()?.concrete_of_opref(*op));
                 match value {
-                    Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => {
-                        Some(Ok(ptr as pyre_object::PyObjectRef))
-                    }
+                    Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => Some(
+                        pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(
+                            ptr as pyre_object::PyObjectRef,
+                        ),
+                    ),
                     _ => None,
                 }
             }
@@ -12986,22 +12931,26 @@ fn drive_unpack_iterable_trace(
                 if word != 0 {
                     meta.last_exc_value.set(word);
                 }
-                Some(Err(portal_error_from_exc_ref(word).expect(
-                    "jd1 exit_frame_with_exception carries the exception",
-                )))
+                Some(
+                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                        portal_error_from_exc_ref(word)
+                            .expect("jd1 exit_frame_with_exception carries the exception"),
+                    ),
+                )
             }
             _ => None,
         };
         let jump_args = match &drove {
-            Some(TraceAction::CloseLoop) => Some(jump_args_for_close_loop(
-                meta,
-                pyre_jit_trace::unpack_state::UnpackJitState::collect_jump_args(&sym),
-            )),
+            Some(TraceAction::CloseLoop) => meta.trace_ctx().and_then(|ctx| {
+                ctx.close_jump_boxes
+                    .as_ref()
+                    .map(|b| b.iter().map(|(op, _)| *op).collect::<Vec<_>>())
+            }),
             Some(TraceAction::CloseLoopWithArgs { jump_args, .. }) => Some(jump_args.clone()),
             _ => None,
         };
         if let Some(jump_args) = jump_args {
-            let (jump_boxes, close_live) = {
+            let (jump_boxes, mut close_live) = {
                 let ctx = meta.trace_ctx().expect("compile_loop: live TraceCtx");
                 let jump_boxes: Vec<Operand> = jump_args
                     .iter()
@@ -13016,6 +12965,7 @@ fn drive_unpack_iterable_trace(
                     .expect("reached_loop_header live_arg_boxes each have a concrete");
                 (jump_boxes, close_live)
             };
+            let live_base = publish_close_live(&close_live, &roots);
             let jump_into = {
                 let target = meta
                     .trace_ctx()
@@ -13033,28 +12983,9 @@ fn drive_unpack_iterable_trace(
                     .unwrap_or(green_key);
                 meta.compile_trace_from_interp(target, &jump_boxes, original)
             } else {
-                let outcome = meta.compile_loop(&jump_boxes);
-                if dbg {
-                    eprintln!("[jd1] compile_loop outcome={outcome:?}");
-                }
-                outcome
+                meta.compile_loop(&jump_boxes)
             };
-            let reds: Vec<i64> = close_live
-                .iter()
-                .map(pyre_jit_trace::jitcode_runtime::red_value_word)
-                .collect();
-            let continue_from_close = || UnpackIterableContinue {
-                root_base: reds
-                    .get(1)
-                    .copied()
-                    .expect("jd1 reached_loop_header live_arg_boxes each have a concrete")
-                    as usize,
-                items_slot: reds
-                    .get(2)
-                    .copied()
-                    .expect("jd1 reached_loop_header live_arg_boxes each have a concrete")
-                    as usize,
-            };
+            refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
                     if jumped_into_existing {
@@ -13063,7 +12994,11 @@ fn drive_unpack_iterable_trace(
                     }
                     drop(tracing_session);
                     drop(driver);
-                    return Err(continue_from_close());
+                    refresh_close_live(&mut close_live, &roots, live_base);
+                    return Some(unpackiterable_continue_from_close_live(
+                        close_live,
+                        roots.get(base),
+                    ));
                 }
                 majit_metainterp::CompileOutcome::Cancelled if meta.is_tracing() => {
                     let _ = meta.take_keep_tracing_after_close();
@@ -13072,46 +13007,40 @@ fn drive_unpack_iterable_trace(
                     }
                     green_args = [(
                         majit_metainterp::JitArgKind::Ref,
-                        pyre_object::gc_roots::shadow_stack_get(portal_root_base as usize + 2)
-                            as usize as i64,
+                        roots.get(base) as usize as i64,
                     )];
-                    let red_word = |i: usize| {
-                        reds.get(i)
-                            .copied()
-                            .expect("jd1 reached_loop_header live_arg_boxes each have a concrete")
-                    };
-                    red_args = [
-                        (
-                            majit_metainterp::JitArgKind::Int,
-                            sym.save_point,
-                            red_word(0),
-                        ),
-                        (
-                            majit_metainterp::JitArgKind::Int,
-                            sym.root_base,
-                            red_word(1),
-                        ),
-                        (
-                            majit_metainterp::JitArgKind::Int,
-                            sym.items_slot,
-                            red_word(2),
-                        ),
-                    ];
+                    red_args = pyre_jit_trace::unpack_state::unpackiterable_trace_red_args_from_sym(
+                        &sym,
+                        &close_live,
+                    );
+                    restart = Some((close_live, live_base));
                     continue;
                 }
                 majit_metainterp::CompileOutcome::Cancelled => {
                     drop(tracing_session);
                     drop(driver);
-                    return Err(continue_from_close());
+                    refresh_close_live(&mut close_live, &roots, live_base);
+                    return Some(unpackiterable_continue_from_close_live(
+                        close_live,
+                        roots.get(base),
+                    ));
                 }
                 majit_metainterp::CompileOutcome::Aborted => {
                     meta.abort_trace(false);
-                    return Err(continue_from_close());
+                    refresh_close_live(&mut close_live, &roots, live_base);
+                    return Some(unpackiterable_continue_from_close_live(
+                        close_live,
+                        roots.get(base),
+                    ));
                 }
                 majit_metainterp::CompileOutcome::SwitchToBlackhole { reason } => {
                     meta.stage_abort_reason(reason);
                     meta.abort_trace(false);
-                    return Err(continue_from_close());
+                    refresh_close_live(&mut close_live, &roots, live_base);
+                    return Some(unpackiterable_continue_from_close_live(
+                        close_live,
+                        roots.get(base),
+                    ));
                 }
             }
         } else if let Some(TraceAction::Finish {
@@ -13129,13 +13058,15 @@ fn drive_unpack_iterable_trace(
             // `push_roots`).
             let produced_roots = pyre_object::gc_roots::push_roots();
             let produced_slot = match &mut produced {
-                Some(Ok(ptr)) => {
+                Some(pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(ptr)) => {
                     let slot = pyre_object::gc_roots::shadow_stack_len();
                     *ptr = produced_roots.pin_root(*ptr);
                     Some(slot)
                 }
-                Some(Err(err)) => Some(err.pin(&produced_roots)),
-                None => None,
+                Some(pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                    err,
+                )) => Some(err.pin(&produced_roots)),
+                _ => None,
             };
             // A traced drain catches its own StopIteration and finishes without
             // an exception; residual `next()` still published that StopIteration
@@ -13150,26 +13081,22 @@ fn drive_unpack_iterable_trace(
                     if meta.is_tracing() {
                         meta.abort_trace(false);
                     }
-                    if dbg {
-                        eprintln!(
-                            "[jd1] compile_finish ok exit_with_exception={exit_with_exception} \
-                             still_tracing={}",
-                            meta.is_tracing(),
-                        );
-                    }
                 }
                 Err(stb) => {
-                    if dbg {
-                        eprintln!("[jd1] compile_finish aborted reason={}", stb.reason);
-                    }
                     meta.aborted_tracing(stb.reason);
                 }
             }
             if let Some(slot) = produced_slot {
                 match &mut produced {
-                    Some(Ok(ptr)) => *ptr = produced_roots.get(slot),
-                    Some(Err(err)) => err.reload(&produced_roots, slot),
-                    None => {}
+                    Some(pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(
+                        ptr,
+                    )) => *ptr = produced_roots.get(slot),
+                    Some(
+                        pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                            err,
+                        ),
+                    ) => err.reload(&produced_roots, slot),
+                    _ => {}
                 }
             }
             meta.clear_exception();
@@ -13177,12 +13104,9 @@ fn drive_unpack_iterable_trace(
             majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
             pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
             pyre_interpreter::call::clear_call_error();
-            return Ok(produced);
+            return produced.map(Box::new);
         } else if let Some(outcome) = cancel_merge_point_walk(meta, &drove) {
             use majit_metainterp::jitexc::JitException;
-            if dbg {
-                eprintln!("[jd1] blackhole outcome={outcome:?}");
-            }
             meta.clear_exception();
             drop(tracing_session);
             crate::call_jit::clear_residual_call_exception();
@@ -13191,18 +13115,31 @@ fn drive_unpack_iterable_trace(
             pyre_interpreter::call::clear_call_error();
             return match &outcome {
                 JitException::ContinueRunningNormally(args) => {
-                    Err(UnpackIterableContinue::from_reds(&args.red_int).expect(
-                        "jd1 cancel_tracing: ContinueRunningNormally carries the portal's reds",
+                    let greenkey = args
+                        .green_ref
+                        .first()
+                        .copied()
+                        .filter(|&p| p != 0)
+                        .unwrap_or(roots.get(base) as i64)
+                        as pyre_object::PyObjectRef;
+                    Some(unpackiterable_crn_from_banks(
+                        &args.red_int,
+                        &args.red_ref,
+                        greenkey,
                     ))
                 }
-                JitException::DoneWithThisFrameRef(value) => {
-                    Ok(Some(Ok(value.0 as pyre_object::PyObjectRef)))
-                }
-                JitException::ExitFrameWithExceptionRef(value) => {
-                    Ok(Some(Err(pyre_interpreter::pyerror_from_rpyexc_value(
+                JitException::DoneWithThisFrameRef(value) => Some(Box::new(
+                    pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(
                         value.0 as pyre_object::PyObjectRef,
-                    ))))
-                }
+                    ),
+                )),
+                JitException::ExitFrameWithExceptionRef(value) => Some(Box::new(
+                    pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(
+                        pyre_interpreter::pyerror_from_rpyexc_value(
+                            value.0 as pyre_object::PyObjectRef,
+                        ),
+                    ),
+                )),
                 other => panic!("jd1 cancel_tracing: unexpected portal exit {other:?}"),
             };
         } else {
@@ -13215,9 +13152,76 @@ fn drive_unpack_iterable_trace(
                 !committed,
                 "unpackiterable: the trace stopped after a call with effects and left no frame to resume"
             );
-            return Ok(None);
+            drop(tracing_session);
+            drop(driver);
+            return restart.map(|(mut live, live_base)| {
+                refresh_close_live(&mut live, &roots, live_base);
+                unpackiterable_continue_from_close_live(live, roots.get(base))
+            });
         }
     }
+}
+
+/// `reached_loop_header` live reds after leftover wrap. Same payload
+/// `handle_jitexception` would assemble from `ContinueRunningNormally`.
+fn unpackiterable_continue_from_close_live(
+    close_live: Vec<majit_ir::Value>,
+    greenkey: pyre_object::PyObjectRef,
+) -> Box<pyre_interpreter::call::UnpackIterableJitExit> {
+    unpackiterable_crn_from_live(&close_live, greenkey)
+        .expect("reached_loop_header live_arg_boxes each have a concrete")
+}
+
+/// Reds of an unpackiterable `ContinueRunningNormally` payload, mapped by
+/// marker-operand identity.
+fn unpackiterable_continue_reds(
+    live_args: &[majit_ir::Value],
+) -> Option<(pyre_object::PyObjectRef, pyre_object::PyObjectRef)> {
+    let driver = pyre_jit_trace::unpack_state::unpackiterable_driver();
+    let n = driver.red_marker_positions.as_ref()?.len();
+    let reds = if live_args.len() >= n {
+        &live_args[live_args.len() - n..]
+    } else {
+        return None;
+    };
+    let marker = pyre_jit_trace::jitcode_runtime::marker_reds_from_recorded_on(driver, reds);
+    let ref_at = |idx: usize| match marker.get(idx) {
+        Some(Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr)))) if *ptr != 0 => {
+            Some(*ptr as pyre_object::PyObjectRef)
+        }
+        _ => None,
+    };
+    Some((ref_at(0)?, ref_at(1)?))
+}
+
+fn unpackiterable_crn_from_live(
+    live_args: &[majit_ir::Value],
+    greenkey: pyre_object::PyObjectRef,
+) -> Option<Box<pyre_interpreter::call::UnpackIterableJitExit>> {
+    let (w_iterator, items) = unpackiterable_continue_reds(live_args)?;
+    Some(Box::new(
+        pyre_interpreter::call::UnpackIterableJitExit::ContinueRunningNormally {
+            greenkey,
+            w_iterator,
+            items,
+        },
+    ))
+}
+
+fn unpackiterable_crn_from_banks(
+    red_int: &[i64],
+    red_ref: &[i64],
+    greenkey: pyre_object::PyObjectRef,
+) -> Box<pyre_interpreter::call::UnpackIterableJitExit> {
+    let (w_iterator, items) =
+        pyre_jit_trace::unpack_state::unpackiterable_portal_args(red_int, red_ref);
+    Box::new(
+        pyre_interpreter::call::UnpackIterableJitExit::ContinueRunningNormally {
+            greenkey,
+            w_iterator,
+            items,
+        },
+    )
 }
 
 /// `DoneWithThisFrameRef` of a bridge walk for the Ref-returning drivers (jd1, jd4).
@@ -17499,26 +17503,57 @@ pub(crate) fn pyre_portal_runner(
 
 /// `warmspot.py ll_portal_runner` for `unpackiterable_driver`.
 ///
-/// `rewrite_jit_merge_point` makes the original `_unpackiterable_unknown_length`
-/// return this runner. Function-entry `maybe_compile_and_run` is the loop-entry
-/// hook already installed on the portal's `jit_merge_point`; this wrapper
-/// owns only the activation call to `portal_ptr(*args)`.
+/// `maybe_compile_and_run(state.increment_function_threshold, *args)`
+/// then `portal_ptr(*args)`. The in-portal merge point ticks
+/// `increment_threshold`.
 fn unpackiterable_ll_portal_runner(
     greenkey: pyre_object::PyObjectRef,
     w_iterator: pyre_object::PyObjectRef,
     items: pyre_object::PyObjectRef,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::error::PyError> {
-    pyre_interpreter::unpackiterable_portal(greenkey, w_iterator, items)
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[greenkey, w_iterator, items]);
+    if let Some(exit) =
+        unpackiterable_function_entry_jit(roots.get(base), roots.get(base + 1), roots.get(base + 2))
+    {
+        match *exit {
+            pyre_interpreter::call::UnpackIterableJitExit::DoneWithThisFrameRef(items) => {
+                return Ok(items);
+            }
+            pyre_interpreter::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err) => {
+                return Err(err);
+            }
+            pyre_interpreter::call::UnpackIterableJitExit::ContinueRunningNormally {
+                greenkey,
+                w_iterator,
+                items,
+            } => {
+                return pyre_interpreter::unpackiterable_portal(greenkey, w_iterator, items);
+            }
+        }
+    }
+    pyre_interpreter::unpackiterable_portal(
+        roots.get(base),
+        roots.get(base + 1),
+        roots.get(base + 2),
+    )
 }
 
-/// C ABI of [`unpackiterable_ll_portal_runner`]. `warmspot.py` stores
-/// `llmemory.cast_ptr_to_adr(portal_runner_ptr)` on the driver.
+/// C ABI of [`unpackiterable_ll_portal_runner`].
+///
+/// `build_portal_calldescr` lays args out as greens then reds in
+/// rewritten merge-point order (`warmspot.py` `make_args_specification`).
+/// The two reds are in recorded order.
 #[majit_macros::jit_may_force]
 pub extern "C" fn ll_unpackiterable_portal_runner_shim(
     greenkey: pyre_object::PyObjectRef,
-    w_iterator: pyre_object::PyObjectRef,
-    items: pyre_object::PyObjectRef,
+    red_r0: pyre_object::PyObjectRef,
+    red_r1: pyre_object::PyObjectRef,
 ) -> pyre_object::PyObjectRef {
+    let (w_iterator, items) = pyre_jit_trace::unpack_state::unpackiterable_portal_args(
+        &[],
+        &[red_r0 as i64, red_r1 as i64],
+    );
     match unpackiterable_ll_portal_runner(greenkey, w_iterator, items) {
         Ok(result) => result,
         Err(err) => {
@@ -17746,11 +17781,8 @@ fn tuple_hash_portal_runner(
 
 /// `warmspot.py handle_jitexception` for `unpackiterable_driver`.
 ///
-/// `bhimpl_jit_merge_point` raises `ContinueRunningNormally(*args)` as the
-/// six banks; `handle_jitexception` walks `portalfunc_ARGS` and calls
-/// `portal_ptr(*args)`. The extracted portal's reds are save_point,
-/// root_base, and items_slot — not `w_iterator`/`items`.
-/// Reload those pinned objects the portal function still takes.
+/// Greens are one ref (`greenkey`). Marker extras: `w_iterator`, `items`.
+/// `red_marker_positions` maps the recorded CRN banks onto that order.
 fn unpackiterable_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
 ) -> Result<
@@ -17764,11 +17796,8 @@ fn unpackiterable_portal_runner(
         return Ok((BhReturnType::Void, 0));
     };
     let greenkey = args.green_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
-    // red_int[0] is save_point; the portal re-enters and push_roots again.
-    let root_base = args.red_int.get(1).copied().unwrap_or(0) as usize;
-    let items_slot = args.red_int.get(2).copied().unwrap_or(0) as usize;
-    let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let items = pyre_object::gc_roots::shadow_stack_get(items_slot);
+    let (w_iterator, items) =
+        pyre_jit_trace::unpack_state::unpackiterable_portal_args(&args.red_int, &args.red_ref);
     assert!(
         !w_iterator.is_null() && !items.is_null(),
         "unpackiterable portal runner: ContinueRunningNormally missing extracted reds \

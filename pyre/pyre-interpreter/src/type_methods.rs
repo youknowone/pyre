@@ -1106,9 +1106,9 @@ impl ListExtendJitDriver {
 const list_extend_driver: ListExtendJitDriver = ListExtendJitDriver;
 
 /// Split-portal body of `_do_extend_from_iterable`: the loop that starts
-/// at `jit_merge_point`. Pin order `[w_iterator, w_list, greenkey]` matches
-/// `unpackiterable_portal` so `next(shadow_stack_get(root_base))` is the
-/// last op of its block and the Ok arm is only `extend_drain_append_at`.
+/// at `jit_merge_point`. Pin order is `[w_iterator, w_list, greenkey]`;
+/// `next(shadow_stack_get(root_base))` is the last op of its block and the
+/// Ok arm is only `extend_drain_append_at` (`try_fuse_drain_match`).
 /// `i += 1` sits after the match, as in `listobject.py`.
 ///
 /// `strategy_type` is re-read each iteration (`type(w_list.strategy)`):
