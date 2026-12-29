@@ -595,6 +595,12 @@ pub unsafe fn connection_consume_tls(_connection: *mut TlsConnection, _count: us
 pub unsafe fn connection_is_handshaking(_connection: *const TlsConnection) -> bool {
     false
 }
+pub unsafe fn connection_has_failed(_connection: *const TlsConnection) -> bool {
+    false
+}
+pub unsafe fn connection_reject_if_failed(_connection: *const TlsConnection) -> TlsResult<()> {
+    Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
+}
 pub unsafe fn connection_wants_read(_connection: *const TlsConnection) -> bool {
     false
 }

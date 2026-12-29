@@ -206,6 +206,22 @@ fn ssl_error(message: impl Into<String>) -> pyre_interpreter::PyError {
     err
 }
 
+/// `PyErr_SetString(state->PySSLErrorObject, message)`: the message is the
+/// only argument, and the attributes that `fill_sslerror` sets are absent.
+fn ssl_error_from_string(message: &str) -> pyre_interpreter::PyError {
+    let Some(cls) = pyre_interpreter::builtins::lookup_exc_class("ssl.SSLError") else {
+        return pyre_interpreter::PyError::os_error(message);
+    };
+    let _roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(cls);
+    let w_message = w_str_new_managed(message);
+    pyre_interpreter::PyError::from_type_and_value(
+        pyre_object::gc_roots::shadow_stack_get(cls_slot),
+        w_message,
+    )
+}
+
 /// `SSLError.__str__`: if the `strerror` slot is set and an instance of `str`
 /// (subclasses and the empty string included), return that value; otherwise
 /// `str()` of the `args` slot. Slots are read directly, with no attribute
@@ -1291,7 +1307,7 @@ mod context_methods {
             }
             let cipherlist = pyre_interpreter::baseobjspace::str_utf8_w(cipherlist)?;
             unsafe { pyre_native::ssl::context_set_cipher_list(self.backend, cipherlist) }
-                .map_err(ssl_error)
+                .map_err(ssl_error_from_string)
         }
 
         fn set_ciphersuites(
@@ -1472,6 +1488,7 @@ mod context_methods {
         }
 
         fn set_ecdh_curve(&self, curve: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
+            let w_curve = curve;
             let curve = if unsafe { is_str(curve) } {
                 pyre_interpreter::baseobjspace::str_utf8_w(curve)?.to_string()
             } else if unsafe { bytesobject::is_bytes_like(curve) } {
@@ -1482,8 +1499,13 @@ mod context_methods {
                     "curve_name must be a string",
                 ));
             };
-            unsafe { pyre_native::ssl::context_set_ecdh_curve(self.backend, &curve) }
-                .map_err(pyre_interpreter::PyError::value_error)
+            if unsafe { pyre_native::ssl::context_set_ecdh_curve(self.backend, &curve) }.is_ok() {
+                return Ok(());
+            }
+            let repr = unsafe { pyre_interpreter::display::py_repr_wtf8(w_curve) }?;
+            Err(pyre_interpreter::PyError::value_error(format!(
+                "unknown elliptic curve name {repr}"
+            )))
         }
 
         #[getter]
@@ -2301,6 +2323,7 @@ mod ssl_socket_methods {
         socket: &W_SSLSocket,
         wait: &TransportWait,
     ) -> Result<(), pyre_interpreter::PyError> {
+        tls_result(unsafe { pyre_native::ssl::connection_reject_if_failed(socket.backend.get()) })?;
         let mut pump_buffer = Vec::new();
         loop {
             configure_accepted_server(socket, wait)?;
@@ -2497,8 +2520,13 @@ mod ssl_socket_methods {
     ) -> Result<(), pyre_interpreter::PyError> {
         let wait = &TransportWait::new(socket, Some("read"))?;
         ensure_connection(socket)?;
-        // `SSL_read_ex` completes the handshake first.
-        if unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
+        // `SSL_read_ex` completes the handshake first. After one that failed
+        // it reports the peer's fatal alert as the end of the stream.
+        let backend = socket.backend.get();
+        if unsafe {
+            pyre_native::ssl::connection_is_handshaking(backend)
+                && !pyre_native::ssl::connection_has_failed(backend)
+        } {
             drive_handshake(socket, wait)?;
         }
         if let Some((transport, fd)) = pump_transport(socket)? {
@@ -2613,7 +2641,7 @@ mod ssl_socket_methods {
         match exit {
             PumpExit::Eof => tls_error(
                 pyre_native::ssl::TLS_ERROR_EOF,
-                "EOF occurred in violation of protocol".to_string(),
+                pyre_native::ssl::UNEXPECTED_EOF_WHILE_READING.to_string(),
             ),
             PumpExit::Failed { write, code } => {
                 if code != 0 {
@@ -2687,7 +2715,7 @@ mod ssl_socket_methods {
                     socket.got_eof_error.set(true);
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_EOF,
-                        "EOF occurred in violation of protocol".to_string(),
+                        pyre_native::ssl::UNEXPECTED_EOF_WHILE_READING.to_string(),
                     ));
                 }
                 return Err(tls_error(
@@ -2731,7 +2759,7 @@ mod ssl_socket_methods {
             socket.got_eof_error.set(true);
             return Err(tls_error(
                 pyre_native::ssl::TLS_ERROR_EOF,
-                "EOF occurred in violation of protocol".to_string(),
+                pyre_native::ssl::UNEXPECTED_EOF_WHILE_READING.to_string(),
             ));
         }
         unsafe { &mut *socket.record.get() }.consume(&buf[..read]);
@@ -3253,6 +3281,20 @@ mod ssl_socket_methods {
             let socket_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(get_socket(self)?);
             ensure_connection(self)?;
+            // `SSL_shutdown` sends nothing before the handshake is done or
+            // after the connection failed.
+            let backend = self.backend.get();
+            if self.got_eof_error.get()
+                || unsafe {
+                    pyre_native::ssl::connection_is_handshaking(backend)
+                        || pyre_native::ssl::connection_has_failed(backend)
+                }
+            {
+                return Err(tls_error(
+                    pyre_native::ssl::TLS_ERROR_SSL,
+                    "[SSL: SHUTDOWN_WHILE_IN_INIT] shutdown while in init".to_string(),
+                ));
+            }
             let wait = &TransportWait::new(self, None)?;
             if !self.shutdown_started.get() {
                 unsafe { pyre_native::ssl::connection_send_close_notify(self.backend.get()) };
@@ -3272,16 +3314,12 @@ mod ssl_socket_methods {
                 // sticky state before asking the transport for another
                 // record, or a second `unwrap()` incorrectly reports
                 // `SSLWantReadError` after `read()` saw close_notify.
-                if unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
-                    return Ok(w_none());
+                // Other records may come before the close_notify, and
+                // `receive_transport` raises once the BIO is empty.
+                while !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
+                    receive_transport(self, wait)?;
                 }
-                receive_transport(self, wait)?;
-                if !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
-                    return Err(tls_error(
-                        pyre_native::ssl::TLS_ERROR_WANT_READ,
-                        "The operation did not complete (read)".to_string(),
-                    ));
-                }
+                return Ok(w_none());
             }
             // PyPy `_cffi_ssl._stdssl._SSLSocket.shutdown` loops
             // `SSL_shutdown` and `_ssl_select` until the peer's close_notify

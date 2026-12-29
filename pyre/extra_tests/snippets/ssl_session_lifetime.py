@@ -622,4 +622,132 @@ assert raised(setattr, context, "_host_flags", 1.5) == (
     TypeError, "'float' object cannot be interpreted as an integer"
 )
 
+# A connection that failed does not wait for its peer again.
+def outcome(operation, *args):
+    try:
+        return operation(*args)
+    except ssl.SSLError as error:
+        return type(error), error.reason
+
+
+def bio_pair(client_context, server_context):
+    pair = [ssl.MemoryBIO() for _ in range(4)]
+    return (
+        client_context.wrap_bio(pair[0], pair[1], server_hostname="localhost"),
+        server_context.wrap_bio(pair[2], pair[3], server_side=True),
+        *pair,
+    )
+
+
+def exchange(client, server, to_client, from_client, to_server, from_server):
+    # The first error of each side that is not a request for more data.
+    errors = {}
+    for _ in range(4):
+        for name, connection in (("client", client), ("server", server)):
+            result = outcome(connection.do_handshake)
+            if result not in (None, (ssl.SSLWantReadError, None)):
+                errors.setdefault(name, result)
+            to_server.write(from_client.read())
+            to_client.write(from_server.read())
+    return errors
+
+
+def client_side(trusted=True):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    if trusted:
+        context.load_verify_locations(ROOT)
+    return context
+
+
+def server_side():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(CERT)
+    return context
+
+
+ROOT = os.path.join(os.path.dirname(CERT), "pycacert.pem")
+WANT_READ = ssl.SSLWantReadError, None
+FAILED = ssl.SSLEOFError, None
+CLOSED = ssl.SSLZeroReturnError, None
+FIRST_EOF = ssl.SSLEOFError, "UNEXPECTED_EOF_WHILE_READING"
+IN_INIT = ssl.SSLError, "SHUTDOWN_WHILE_IN_INIT"
+
+
+def assert_ended(connection, alert):
+    assert outcome(connection.do_handshake) == (CLOSED if alert else FAILED)
+    assert outcome(connection.read, 5) == (b"" if alert else FAILED)
+    assert outcome(connection.read, 5, bytearray(5)) == (0 if alert else FAILED)
+    assert outcome(connection.write, b"x") == (CLOSED if alert else FAILED)
+    assert outcome(connection.unwrap) == IN_INIT
+
+
+# The peer refuses the handshake.
+client, server, *bios = bio_pair(client_side(), server_side())
+assert outcome(client.do_handshake) == WANT_READ
+bios[0].write(bytes([21, 3, 3, 0, 2, 2, 40]))
+assert outcome(client.do_handshake) == (ssl.SSLError, "SSLV3_ALERT_HANDSHAKE_FAILURE")
+assert_ended(client, True)
+# This side refuses the certificate, and the peer is told.
+client, server, *bios = bio_pair(client_side(False), server_side())
+assert exchange(client, server, *bios) == {
+    "client": (ssl.SSLCertVerificationError, "CERTIFICATE_VERIFY_FAILED"),
+    "server": (ssl.SSLError, "TLSV1_ALERT_UNKNOWN_CA"),
+}
+assert_ended(client, False)
+assert_ended(server, True)
+# The server refuses a client without a certificate. In TLS 1.3 the client has
+# finished its handshake by then.
+strict = server_side()
+strict.verify_mode = ssl.CERT_REQUIRED
+strict.load_verify_locations(ROOT)
+client, server, *bios = bio_pair(client_side(), strict)
+assert exchange(client, server, *bios)["server"] == (
+    ssl.SSLError, "PEER_DID_NOT_RETURN_A_CERTIFICATE")
+assert outcome(client.read, 5) == (ssl.SSLError, "TLSV13_ALERT_CERTIFICATE_REQUIRED")
+assert_ended(client, True)
+assert_ended(server, False)
+# The server name callback refuses the name.
+picky = server_side()
+picky.sni_callback = lambda *args: ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+client, server, *bios = bio_pair(client_side(), picky)
+assert exchange(client, server, *bios)["client"] == (
+    ssl.SSLError, "TLSV1_UNRECOGNIZED_NAME")
+assert_ended(client, True)
+assert_ended(server, False)
+# The transport ends. Only the first error tells that it was seen now.
+for finished in (False, True):
+    client, server, *bios = bio_pair(client_side(), server_side())
+    if finished:
+        assert exchange(client, server, *bios) == {}
+    bios[0].write_eof()
+    if finished:
+        assert outcome(client.write, b"x") == 1
+        assert outcome(client.unwrap) == FIRST_EOF
+    else:
+        assert outcome(client.do_handshake) == FIRST_EOF
+    assert_ended(client, False)
+# Nothing is shut down before the handshake is done, and nothing is sent.
+client, server, *bios = bio_pair(client_side(), server_side())
+for connection in (client, server):
+    assert outcome(connection.unwrap) == IN_INIT
+assert bios[1].pending == 0
+assert outcome(client.do_handshake) == WANT_READ
+assert outcome(client.unwrap) == IN_INIT
+assert exchange(client, server, *bios) == {}
+
+context = client_side()
+for ciphers in ("nope", "", "ALL:!ALL"):
+    try:
+        context.set_ciphers(ciphers)
+    except ssl.SSLError as error:
+        assert error.args == ("No cipher can be selected.",)
+        assert not hasattr(error, "library") and not hasattr(error, "reason")
+    else:
+        raise AssertionError("no cipher is left")
+assert raised(server_side().set_ecdh_curve, "nope") == (
+    ValueError, "unknown elliptic curve name 'nope'")
+assert raised(server_side().set_ecdh_curve, b"nope") == (
+    ValueError, "unknown elliptic curve name b'nope'")
+
 print("OK")

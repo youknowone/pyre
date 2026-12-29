@@ -1727,7 +1727,7 @@ fn parse_cipher_string(pattern: &str) -> Result<Vec<rustls::SupportedCipherSuite
         let (selected, _) = cipher::CipherList::parse_to_rustls(pattern)
             .ok()
             .filter(|(suites, _)| suites.iter().any(|suite| suite.tls13().is_none()))
-            .ok_or("No cipher can be selected")?;
+            .ok_or("No cipher can be selected.")?;
         Ok(cipher::restore_default_tls13(
             selected,
             CryptoExt::get_ext().default_ciphers_or_provider(),
@@ -1767,7 +1767,7 @@ fn parse_cipher_string(pattern: &str) -> Result<Vec<rustls::SupportedCipherSuite
                 .any(|pattern| cipher_pattern_matches(*suite, pattern))
         });
         if selected.is_empty() {
-            Err("No cipher can be selected")
+            Err("No cipher can be selected.")
         } else {
             Ok(selected)
         }
@@ -4107,6 +4107,11 @@ fn alert_reason(description: u8) -> Option<&'static str> {
     })
 }
 
+/// The text of the first error after a peer ended the transport without a
+/// close_notify.
+pub const UNEXPECTED_EOF_WHILE_READING: &str =
+    "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol";
+
 /// What the text of a certificate verification error starts with. The rest is
 /// its `verify_message`.
 const CERTIFICATE_VERIFY_FAILED: &str =
@@ -4155,6 +4160,13 @@ fn rustls_protocol_error(error: rustls::Error) -> (i32, String) {
         return (
             TLS_ERROR_SSL,
             "[SSL: NO_SHARED_CIPHER] no shared cipher".to_string(),
+        );
+    }
+    if matches!(error, rustls::Error::NoCertificatesPresented) {
+        return (
+            TLS_ERROR_SSL,
+            "[SSL: PEER_DID_NOT_RETURN_A_CERTIFICATE] peer did not return a certificate"
+                .to_string(),
         );
     }
     rustls_error(error)
@@ -4217,6 +4229,10 @@ pub struct TlsConnection {
     /// `process_new_packets`, but only a call that consumed fresh
     /// ciphertext reaches it, so the latch is kept here too.
     peer_sent_fatal_alert: bool,
+    /// `ossl_statem_set_error`: the handshake or a record failed. The
+    /// connection does not recover, and no later operation may wait for the
+    /// peer.
+    failed: bool,
     /// OpenSSL's `SSL_RECEIVED_SHUTDOWN` is sticky for the lifetime of the
     /// connection.  rustls reports `peer_has_closed()` on the `IoState`
     /// returned while the close_notify record is processed; a later
@@ -4260,6 +4276,24 @@ impl TlsConnection {
                 &mut self.tls12_handshake_transcript,
             );
         }
+    }
+
+    /// What `SSL_get_error` tells about an operation on a connection that
+    /// failed before.
+    fn reject_if_failed(&self) -> TlsResult<()> {
+        if self.peer_sent_fatal_alert {
+            return Err((
+                TLS_ERROR_ZERO_RETURN,
+                "TLS/SSL connection has been closed (EOF)".to_string(),
+            ));
+        }
+        if self.failed {
+            return Err((
+                TLS_ERROR_EOF,
+                "EOF occurred in violation of protocol".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn active_mut(&mut self) -> TlsResult<&mut rustls::Connection> {
@@ -4370,6 +4404,7 @@ impl TlsConnection {
             match inner.process_new_packets() {
                 Ok(state) => self.peer_sent_close_notify |= state.peer_has_closed(),
                 Err(error) => {
+                    self.failed = true;
                     self.peer_sent_fatal_alert |= matches!(error, rustls::Error::AlertReceived(_));
                     return Err(rustls_protocol_error(error));
                 }
@@ -4524,6 +4559,7 @@ impl TlsConnection {
                     let chunk = self.pending_tls[before..].to_vec();
                     self.observe_records(true, &chunk);
                     self.acceptor = None;
+                    self.failed = true;
                     return Err(rustls_protocol_error(error));
                 }
             }
@@ -4641,6 +4677,7 @@ pub unsafe fn connection_new(
         server_context: std::ptr::null(),
         server_hit_counted: false,
         peer_sent_fatal_alert: false,
+        failed: false,
         peer_sent_close_notify: false,
         write_sent: 0,
         write_pending: 0,
@@ -4757,6 +4794,7 @@ pub unsafe fn connection_accept_server(
         }
         Err((error, mut alert)) => {
             let _ = alert.write_all(&mut connection.pending_tls);
+            connection.failed = true;
             Err(rustls_protocol_error(error))
         }
     }
@@ -4780,6 +4818,7 @@ pub unsafe fn connection_reject_server(
         ));
     }
     let alert = [21, 3, 3, 0, 2, 2, alert_description];
+    connection.failed = true;
     connection.pending_tls.extend_from_slice(&alert);
     connection.observe_records(true, &alert);
     Ok(())
@@ -4868,6 +4907,24 @@ pub unsafe fn connection_is_handshaking(connection: *const TlsConnection) -> boo
     unsafe { (&*connection).inner.as_ref() }.is_none_or(|inner| inner.is_handshaking())
 }
 
+/// Whether the handshake or a record failed, on either side.
+///
+/// # Safety
+/// `connection` must point to a live connection.
+#[inline(never)]
+pub unsafe fn connection_has_failed(connection: *const TlsConnection) -> bool {
+    unsafe { (*connection).failed }
+}
+
+/// The error of a handshake on a connection that failed before.
+///
+/// # Safety
+/// `connection` must point to a live connection.
+#[inline(never)]
+pub unsafe fn connection_reject_if_failed(connection: *const TlsConnection) -> TlsResult<()> {
+    unsafe { &*connection }.reject_if_failed()
+}
+
 /// # Safety
 /// `connection` must point to a live connection.
 #[inline(never)]
@@ -4898,12 +4955,7 @@ pub unsafe fn connection_write_record(
 ) -> TlsResult<()> {
     use std::io::Write;
     let connection = unsafe { &mut *connection };
-    if connection.peer_sent_fatal_alert {
-        return Err((
-            TLS_ERROR_ZERO_RETURN,
-            "TLS/SSL connection has been closed (EOF)".to_string(),
-        ));
-    }
+    connection.reject_if_failed()?;
     let rest = data
         .get(connection.write_sent..)
         .filter(|rest| rest.len() >= connection.write_pending)
@@ -4977,7 +5029,11 @@ pub unsafe fn connection_read_plain(
 ) -> TlsResult<()> {
     use std::io::Read;
     let connection = unsafe { &mut *connection };
-    connection.process_received_tls()?;
+    if !connection.failed {
+        connection.process_received_tls()?;
+    } else if connection.inner.is_none() {
+        connection.reject_if_failed()?;
+    }
     let active = connection.active_mut()?;
     // `SSL_read` writes the plaintext it has and leaves the rest of the
     // destination alone, so only that much is initialized: the caller asks
@@ -5017,14 +5073,16 @@ pub unsafe fn connection_read_plain(
         {
             Ok(())
         }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && connection.failed => {
+            connection.reject_if_failed()
+        }
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err((
             TLS_ERROR_WANT_READ,
             "The operation did not complete (read)".to_string(),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Err((
-            TLS_ERROR_EOF,
-            "EOF occurred in violation of protocol".to_string(),
-        )),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err((TLS_ERROR_EOF, UNEXPECTED_EOF_WHILE_READING.to_string()))
+        }
         Err(error) => Err(rustls_error(error)),
     }
 }
