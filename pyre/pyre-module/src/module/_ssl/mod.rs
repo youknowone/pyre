@@ -81,6 +81,11 @@ impl RecordCursor {
         }
     }
 
+    /// Whether the last byte taken was the last one of a record.
+    fn at_boundary(&self) -> bool {
+        self.body_left == 0 && self.header_read == 0
+    }
+
     /// Account for `data`, which must be no longer than [`want`].
     ///
     /// [`want`]: RecordCursor::want
@@ -2363,18 +2368,8 @@ mod ssl_socket_methods {
             if !unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
                 return Ok(());
             }
+            // Raises `SSLWantReadError` once an incoming MemoryBIO is empty.
             receive_transport(socket, wait)?;
-            configure_accepted_server(socket, wait)?;
-            if !unsafe { is_none(socket.incoming.get()) } {
-                flush_transport(socket, wait)?;
-                if unsafe { pyre_native::ssl::connection_is_handshaking(socket.backend.get()) } {
-                    return Err(tls_error(
-                        pyre_native::ssl::TLS_ERROR_WANT_READ,
-                        "The operation did not complete (read)".to_string(),
-                    ));
-                }
-                return Ok(());
-            }
         }
     }
 
@@ -2713,7 +2708,22 @@ mod ssl_socket_methods {
                     "The operation did not complete (read)".to_string(),
                 ));
             }
-            let data = unsafe { pyre_native::ssl::memory_bio_read(incoming.backend, pending) };
+            // One record, or the part of it that has arrived: the records behind
+            // it stay in the BIO, as they stay in the kernel for a socket.
+            let record = unsafe { &mut *socket.record.get() };
+            let mut data = Vec::new();
+            loop {
+                let part =
+                    unsafe { pyre_native::ssl::memory_bio_read(incoming.backend, record.want()) };
+                if part.is_empty() {
+                    break;
+                }
+                record.consume(&part);
+                data.extend_from_slice(&part);
+                if record.at_boundary() {
+                    break;
+                }
+            }
             receive_tls(socket, wait, &data)?;
             return Ok(());
         }

@@ -853,4 +853,35 @@ for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
     assert verified(CERT, None, True, version, mode=ssl.CERT_OPTIONAL) == (
         (20, "unable to get local issuer certificate"), UNKNOWN)
 
+# `read` returns the data of one record, and leaves the records behind it in the
+# MemoryBIO. One that the client refuses is an error of the `read` that reaches
+# it, and the client answers it with an alert.
+for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+    for sizes in ((10,), (10, 20, 30), (16384, 10), (16384, 16384, 10), (100, 16384, 10)):
+        for damaged in (False, True):
+            context = client_side()
+            context.maximum_version = version
+            client, server, *bios = bio_pair(context, server_side())
+            assert exchange(client, server, *bios) == {}
+            to_client, from_client, to_server, from_server = bios
+            assert outcome(client.read, 1) == (ssl.SSLWantReadError, None)
+            for size in sizes:
+                server.write(b"x" * size)
+            records = bytearray(from_server.read())
+            records[-1] ^= damaged
+            to_client.write(records)
+            case = version, sizes, damaged
+            for size in sizes[:-1]:
+                assert client.read(65536) == b"x" * size, case
+                assert to_client.pending > 0, case
+            if damaged:
+                assert outcome(client.read, 65536)[0] is ssl.SSLError, case
+                to_server.write(from_client.read())
+                assert outcome(server.read, 1) == (
+                    ssl.SSLError, "SSLV3_ALERT_BAD_RECORD_MAC"), case
+            else:
+                assert client.read(65536) == b"x" * sizes[-1], case
+                assert to_client.pending == 0, case
+                assert outcome(client.read, 1) == (ssl.SSLWantReadError, None), case
+
 print("OK")
