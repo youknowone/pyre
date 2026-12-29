@@ -4008,7 +4008,7 @@ pub fn fsencode(obj: pyre_object::PyObjectRef) -> Result<Vec<u8>, crate::PyError
         return Ok(wtf8.as_bytes().to_vec());
     }
     let mut out = Vec::with_capacity(wtf8.len());
-    let mut pos = 0;
+    let mut pos = 0usize;
     for cp in wtf8.code_points() {
         if let Some(ch) = cp.to_char() {
             let mut buf = [0; 4];
