@@ -975,20 +975,30 @@ fn is_residual_call(opcode: u8) -> bool {
     )
 }
 
-/// `BhCallDescr.fn_ptr_stub` of the residual call at `pc`: the function
+fn is_conditional_call(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        insns::BC_CONDITIONAL_CALL_IR_V
+            | insns::BC_CONDITIONAL_CALL_VALUE_IR_I
+            | insns::BC_CONDITIONAL_CALL_VALUE_IR_R
+    )
+}
+
+/// `BhCallDescr.fn_ptr_stub` of the residual or conditional call at `pc`: the function
 /// `bhimpl_residual_call_*` runs in place of the funcptr, or `0`.
 fn residual_call_fn_ptr_stub(jitcode: &JitCode, pc: usize, opcode: u8) -> i64 {
-    let lists = match opcode {
+    let (start, lists) = match opcode {
         insns::BC_RESIDUAL_CALL_R_V | insns::BC_RESIDUAL_CALL_R_I | insns::BC_RESIDUAL_CALL_R_R => {
-            1
+            (2, 1)
         }
         insns::BC_RESIDUAL_CALL_IR_V
         | insns::BC_RESIDUAL_CALL_IR_I
-        | insns::BC_RESIDUAL_CALL_IR_R => 2,
-        _ => 3,
+        | insns::BC_RESIDUAL_CALL_IR_R => (2, 2),
+        _ if is_conditional_call(opcode) => (3, 2),
+        _ => (2, 3),
     };
     // `iIRFd`: funcptr, then one counted register list per bank, then descr.
-    let mut at = pc + 2;
+    let mut at = pc + start;
     for _ in 0..lists {
         let Some(&count) = jitcode.code.get(at) else {
             return 0;
@@ -1145,8 +1155,9 @@ pub fn compute_blackhole_may_reject_unresolved_call(
             if !is_root && opcode == insns::BC_ABORT {
                 return true;
             }
-            if is_residual_call(opcode) {
-                let Some(&funcptr_reg) = jitcode.code.get(pc + 1) else {
+            if is_residual_call(opcode) || is_conditional_call(opcode) {
+                let funcptr_at = if is_conditional_call(opcode) { 2 } else { 1 };
+                let Some(&funcptr_reg) = jitcode.code.get(pc + funcptr_at) else {
                     continue;
                 };
                 let funcptr_reg = funcptr_reg as usize;
@@ -2433,6 +2444,39 @@ mod tests {
             !abort_root.blackhole_may_reject_unresolved_call(),
             "abort in the root alone does not change the answer"
         );
+    }
+
+    /// A taken `conditional_call_*` with a symbolic funcptr is rejected: the
+    /// blackhole handlers run it through `require_callable_fnaddr`.
+    #[test]
+    fn blackhole_may_reject_unresolved_call_of_a_conditional_call() {
+        let _test_gil = crate::test_gil();
+        let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+            "conditional_call_target",
+        ]);
+        let address = build_callee_address as *const () as i64;
+        let body = |funcptr: i64, emit: fn(&mut JitCodeBuilder, u16)| {
+            let mut builder = JitCodeBuilder::new();
+            let idx = builder.add_fn_ptr(funcptr as *const ());
+            emit(&mut builder, idx);
+            builder.void_return();
+            builder.finish()
+        };
+        let emitters: [fn(&mut JitCodeBuilder, u16); 3] = [
+            |builder, idx| builder.conditional_call_ir_v_typed_args(idx, 0, &[]),
+            |builder, idx| builder.conditional_call_value_ir_i_typed_args(idx, 0, &[], 1),
+            |builder, idx| builder.conditional_call_value_ir_r_typed_args(idx, 0, &[], 1),
+        ];
+        for emit in emitters {
+            assert!(
+                body(symbolic, emit).blackhole_may_reject_unresolved_call(),
+                "symbolic funcptr of a conditional call"
+            );
+            assert!(
+                !body(address, emit).blackhole_may_reject_unresolved_call(),
+                "callable address of a conditional call"
+            );
+        }
     }
 
     /// A callee with a callable address is called when its body has a call

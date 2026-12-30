@@ -12817,7 +12817,8 @@ mod tests {
 
     /// `pyjitpl.py MIFrame.do_residual_or_indirect_call`: a constant funcbox
     /// that names an indirect-call target enters that jitcode, and one that
-    /// does not is a residual call.
+    /// does not is a residual call. A target whose jitcode reads identity
+    /// slots stays residual.
     #[test]
     fn residual_call_of_an_indirect_target_enters_its_jitcode() {
         let _test_gil = crate::test_gil();
@@ -12827,7 +12828,10 @@ mod tests {
         extern "C" fn other(value: i64) -> i64 {
             value + 2
         }
-        struct Targets(Arc<JitCode>);
+        extern "C" fn slots(value: i64) -> i64 {
+            value + 3
+        }
+        struct Targets(Arc<JitCode>, Arc<JitCode>);
         impl crate::jitcode::RuntimeDescrTable for Targets {
             fn get(&self, _index: usize) -> Option<&'static crate::jitcode::RuntimeBhDescr> {
                 None
@@ -12836,7 +12840,13 @@ mod tests {
                 0
             }
             fn bytecode_for_address(&self, fnaddress: usize) -> Option<Arc<JitCode>> {
-                (fnaddress == target as *const () as usize).then(|| self.0.clone())
+                if fnaddress == target as *const () as usize {
+                    Some(self.0.clone())
+                } else if fnaddress == slots as *const () as usize {
+                    Some(self.1.clone())
+                } else {
+                    None
+                }
             }
         }
         static TARGETS: std::sync::LazyLock<Targets> = std::sync::LazyLock::new(|| {
@@ -12845,9 +12855,15 @@ mod tests {
             callee.int_return(1);
             let callee = callee.finish();
             callee.set_index(0);
-            Targets(Arc::new(callee))
+            let mut slots_jitcode = JitCodeBuilder::new();
+            slots_jitcode.load_state_field(0, 1);
+            slots_jitcode.int_return(1);
+            let slots_jitcode = slots_jitcode.finish();
+            slots_jitcode.set_index(1);
+            Targets(Arc::new(callee), Arc::new(slots_jitcode))
         });
         crate::jitcode::init_global_build_descr_pool(&*TARGETS);
+        assert!(TARGETS.1.reads_identity_slots());
 
         let trace = |func: *const ()| {
             let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
@@ -12889,6 +12905,10 @@ mod tests {
         let (opcodes, promoted) = trace(other as *const ());
         assert!(opcodes.contains(&OpCode::CallI), "got {opcodes:?}");
         assert_eq!(promoted, Some(majit_ir::Value::Int(22)));
+
+        let (opcodes, promoted) = trace(slots as *const ());
+        assert!(opcodes.contains(&OpCode::CallI), "got {opcodes:?}");
+        assert_eq!(promoted, Some(majit_ir::Value::Int(23)));
     }
 
     /// `blackhole.py bhimpl_inline_call_*` calls `jitcode.fnaddr`; the tracer
