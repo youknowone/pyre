@@ -14664,6 +14664,8 @@ fn check_harvested_raw_static_without_a_host_address_is_int_kinded(
 /// The four field helpers of the `ExecutionContext` are seen by the tracer.
 /// Result banks stay `>i` for the depth word and `>r` for the claimed
 /// frame; a depth stamped `ref` would be walked as an object.
+/// A `ref` result of a looked-into function is declared on the graph's
+/// `residual_return_type`, not on `return_type`.
 fn check_harvested_recursion_helpers(program: &crate::front::semantic::SemanticProgram) {
     let int = ["u64", "i64", "usize", "uSize"].as_slice();
     let frame = ["PyFrame", "ref", "Ref"].as_slice();
@@ -14684,14 +14686,22 @@ fn check_harvested_recursion_helpers(program: &crate::front::semantic::SemanticP
                 .collect();
             assert!(!funcs.is_empty(), "harvested {leaf} header");
             for func in funcs {
-                if let Some(graph) = func.lazy_graph().get() {
+                let graph = func.lazy_graph().get();
+                if look_inside {
+                    assert!(graph.is_some(), "harvested {leaf} graph");
+                }
+                if let Some(graph) = graph {
                     assert_eq!(
                         crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph),
                         look_inside,
                         "{leaf} look_inside={look_inside}"
                     );
                 }
-                let result = func.return_type.as_deref().unwrap_or_default();
+                let result = func
+                    .return_type
+                    .as_deref()
+                    .or_else(|| graph.and_then(|graph| graph.residual_return_type.as_deref()))
+                    .unwrap_or_default();
                 assert!(
                     results.is_empty() || results.iter().any(|ty| result.contains(ty)),
                     "{leaf} FUNC.RESULT is {result:?}, expected one of {results:?}"
