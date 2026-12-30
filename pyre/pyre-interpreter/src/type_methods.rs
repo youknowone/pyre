@@ -4519,6 +4519,15 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
             validate_python314_spec_shape(&p, spec, "complex", '\0')?;
             FormatSpec::parse(&p.engine_spec)
                 .map_err(|e| format_spec_err(e, spec, "complex", false))?;
+            // Only the float presentation types e/E/f/F/g/G/n are valid for
+            // complex; reject any other code with a `complex`-typed message
+            // rather than letting the per-part float formatter report `float`.
+            if p.ty != '\0' && !matches!(p.ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n') {
+                return Err(crate::PyError::value_error(format!(
+                    "Unknown format code '{}' for object of type 'complex'",
+                    unknown_code_display(p.ty)
+                )));
+            }
             if p.fill == '0' {
                 return Err(crate::PyError::value_error(
                     "Zero padding is not allowed in complex format specifier",
@@ -4528,15 +4537,6 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
                 return Err(crate::PyError::value_error(
                     "'=' alignment flag is not allowed in complex format specifier",
                 ));
-            }
-            // Only the float presentation types e/E/f/F/g/G/n are valid for
-            // complex; reject any other code with a `complex`-typed message
-            // rather than letting the per-part float formatter report `float`.
-            if p.ty != '\0' && !matches!(p.ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n') {
-                return Err(crate::PyError::value_error(format!(
-                    "Unknown format code '{}' for object of type 'complex'",
-                    unknown_code_display(p.ty)
-                )));
             }
             let align = p.align_or('>');
             // With no component-affecting flags, the default presentation is
