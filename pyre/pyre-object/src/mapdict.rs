@@ -7,7 +7,7 @@
 //! the class where the data lives.
 
 use crate::lltype::{GcType, TypeIdCell};
-use crate::pyobject::{PyObjectRef, PyType};
+use crate::pyobject::{InstanceHeader, PyObjectRef, PyType, new_pytype};
 use crate::quasiimmut::{QuasiImmut, QuasiImmutLock};
 use crate::unicodeobject::UnicodeValueStorage;
 use parking_lot::Mutex;
@@ -16,18 +16,14 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicPtr;
 
-/// rclass `OBJECT.typeptr` analog for mapdict classes (`rclass.py`).
-/// Downcasts test it (`isinstance` + `cast_pointer`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(usize)]
-pub enum MapClass {
-    /// `mapdict.py` `Terminator`.
-    Terminator = 0,
-    /// `mapdict.py` `PlainAttribute`.
-    PlainAttribute = 1,
-    /// `mapdict.py` `UnboxedPlainAttribute`.
-    UnboxedPlainAttribute = 2,
-}
+/// `rclass.py ClassRepr` class tables of the map nodes. `Terminator` and
+/// `PlainAttribute` derive from `AbstractAttribute`, and
+/// `UnboxedPlainAttribute` from `PlainAttribute` (`mapdict.py`). None has an
+/// app-level typedef. `build_gc` fills the subclass bounds.
+pub static ABSTRACT_ATTRIBUTE_CLASS: PyType = new_pytype("AbstractAttribute");
+pub static TERMINATOR_CLASS: PyType = new_pytype("Terminator");
+pub static PLAIN_ATTRIBUTE_CLASS: PyType = new_pytype("PlainAttribute");
+pub static UNBOXED_PLAIN_ATTRIBUTE_CLASS: PyType = new_pytype("UnboxedPlainAttribute");
 
 /// A shared, interned map node (`mapdict.py` `AbstractAttribute`).
 ///
@@ -62,16 +58,14 @@ pub unsafe fn user_setup_map(w_subtype: PyObjectRef) -> MapRef {
 /// Never allocated on its own. [`Terminator`] and [`PlainAttribute`] inline
 /// this as their first field (`GcStruct._first_struct`).
 /// [`UnboxedPlainAttribute`] inlines [`PlainAttribute`].
-/// `AbstractAttribute._immutable_fields_ = ['terminator']`; `class` is the
-/// typeptr, immutable in `rclass.py OBJECT`.
+/// `AbstractAttribute._immutable_fields_ = ['terminator']`.
 /// `AbstractAttribute._attrs_ = ['terminator', 'space', 'cache_attrs']`
 /// (`space` is omitted: pyre's object space is ambient).
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("class", "terminator")]
+#[majit_macros::jit_immutable_fields("terminator")]
 pub struct AbstractAttribute {
-    /// rclass `OBJECT.typeptr`. Distinguishes Terminator, PlainAttribute,
-    /// and UnboxedPlainAttribute.
-    pub class: MapClass,
+    /// `rclass.py OBJECT` prefix; its `typeptr` is the class table of the node.
+    pub super_: InstanceHeader,
     /// mapdict.py `AbstractAttribute.terminator`.
     pub terminator: MapRef,
     /// mapdict.py `AbstractAttribute.cache_attrs` — the per-node transition
@@ -424,6 +418,9 @@ pub unsafe fn plain_attribute_force_ever_mutated_qmut(attribute: *const PlainAtt
     unsafe { (*attribute).force_ever_mutated_qmut() };
 }
 
+/// GC tid for [`AbstractAttribute`], assigned at `register_type`. No node carries it.
+pub static ABSTRACT_ATTRIBUTE_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
+
 /// GC tid for [`Terminator`], assigned at `register_type`.
 pub static TERMINATOR_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
 
@@ -494,22 +491,23 @@ impl AbstractAttribute {
         unsafe { &*(self as *const Self as *const UnboxedPlainAttribute) }
     }
 
-    /// `isinstance(self, PlainAttribute)`.
+    /// `isinstance(self, PlainAttribute)`. `rclass.py make_ll_isinstance`
+    /// compares the subclass bounds for a class with subclasses. The bounds
+    /// of these classes are filled in `build_gc`, and a node can exist before
+    /// that, so the two classes are named.
     pub fn is_plain(&self) -> bool {
-        matches!(
-            self.class,
-            MapClass::PlainAttribute | MapClass::UnboxedPlainAttribute
-        )
+        std::ptr::eq(self.super_.typeptr, &PLAIN_ATTRIBUTE_CLASS)
+            || std::ptr::eq(self.super_.typeptr, &UNBOXED_PLAIN_ATTRIBUTE_CLASS)
     }
 
     /// `isinstance(self, UnboxedPlainAttribute)`.
     pub fn is_unboxed_plain(&self) -> bool {
-        self.class == MapClass::UnboxedPlainAttribute
+        std::ptr::eq(self.super_.typeptr, &UNBOXED_PLAIN_ATTRIBUTE_CLASS)
     }
 
     /// `isinstance(self, Terminator)`.
     pub fn is_terminator(&self) -> bool {
-        self.class == MapClass::Terminator
+        std::ptr::eq(self.super_.typeptr, &TERMINATOR_CLASS)
     }
 
     /// mapdict.py `AbstractAttribute.storage_needed` /
@@ -1270,8 +1268,11 @@ const _: () = {
     assert!(std::mem::offset_of!(Terminator, base) == 0);
     assert!(std::mem::offset_of!(PlainAttribute, base) == 0);
     assert!(std::mem::offset_of!(UnboxedPlainAttribute, base) == 0);
-    assert!(std::mem::offset_of!(AbstractAttribute, class) == 0);
-    assert!(std::mem::offset_of!(AbstractAttribute, terminator) == std::mem::size_of::<MapClass>());
+    assert!(std::mem::offset_of!(AbstractAttribute, super_) == 0);
+    assert!(
+        std::mem::offset_of!(AbstractAttribute, terminator)
+            == std::mem::size_of::<InstanceHeader>()
+    );
     assert!(std::mem::offset_of!(Terminator, w_cls) == std::mem::size_of::<AbstractAttribute>());
     assert!(
         std::mem::offset_of!(CachedAttributeHolder, order)
@@ -1459,9 +1460,9 @@ mod first_field_inheritance_tests {
     use super::*;
     use crate::quasiimmut::{null_mutate_lock, null_mutate_word};
 
-    fn dummy_base(class: MapClass) -> AbstractAttribute {
+    fn dummy_base(typeptr: &'static crate::pyobject::PyType) -> AbstractAttribute {
         AbstractAttribute {
-            class,
+            super_: InstanceHeader { typeptr },
             terminator: std::ptr::null(),
             cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
         }
@@ -1469,7 +1470,7 @@ mod first_field_inheritance_tests {
 
     fn dummy_terminator(w_cls: PyObjectRef) -> Terminator {
         Terminator {
-            base: dummy_base(MapClass::Terminator),
+            base: dummy_base(&TERMINATOR_CLASS),
             w_cls,
             allow_unboxing: Cell::new(true),
             mutate_allow_unboxing: null_mutate_word(),
@@ -1481,7 +1482,7 @@ mod first_field_inheritance_tests {
 
     fn dummy_plain() -> PlainAttribute {
         PlainAttribute {
-            base: dummy_base(MapClass::PlainAttribute),
+            base: dummy_base(&PLAIN_ATTRIBUTE_CLASS),
             name: crate::unicodeobject::prebuilt_str_storage("x"),
             attrkind: 0,
             storageindex: 0,
@@ -1497,7 +1498,7 @@ mod first_field_inheritance_tests {
     fn dummy_unboxed() -> UnboxedPlainAttribute {
         UnboxedPlainAttribute {
             base: PlainAttribute {
-                base: dummy_base(MapClass::UnboxedPlainAttribute),
+                base: dummy_base(&UNBOXED_PLAIN_ATTRIBUTE_CLASS),
                 name: crate::unicodeobject::prebuilt_str_storage("x"),
                 attrkind: 0,
                 storageindex: 0,

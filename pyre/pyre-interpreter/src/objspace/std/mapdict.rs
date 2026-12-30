@@ -22,14 +22,18 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use pyre_object::InstanceHeader;
 pub use pyre_object::mapdict::{
-    AbstractAttribute, CachedAttributeHolder, MapClass, MapRef, PlainAttribute, Terminator,
-    TerminatorKind, UnboxedPlainAttribute, holder_attr_qmut_installed, holder_current_attr_qmut,
+    AbstractAttribute, CachedAttributeHolder, MapRef, PlainAttribute, Terminator, TerminatorKind,
+    UnboxedPlainAttribute, holder_attr_qmut_installed, holder_current_attr_qmut,
     holder_current_typ_qmut, holder_force_attr_qmut, holder_force_typ_qmut,
     holder_typ_qmut_installed, map_terminator, map_terminator_w_cls,
     plain_attribute_current_ever_mutated_qmut, plain_attribute_ever_mutated_qmut_installed,
     plain_attribute_force_ever_mutated_qmut, terminator_allow_unboxing_qmut_installed,
     terminator_current_allow_unboxing_qmut, terminator_force_allow_unboxing_qmut,
+};
+use pyre_object::mapdict::{
+    PLAIN_ATTRIBUTE_CLASS, TERMINATOR_CLASS, UNBOXED_PLAIN_ATTRIBUTE_CLASS,
 };
 
 // PyPy serializes mapdict map/storage transitions with the GIL.  The shared
@@ -218,7 +222,9 @@ pub fn new_terminator(w_cls: PyObjectRef, kind: TerminatorKind) -> MapRef {
     // stores the object as its own terminator once the address is known.
     let raw = pyre_object::lltype::malloc_typed_managed(Terminator {
         base: AbstractAttribute {
-            class: MapClass::Terminator,
+            super_: InstanceHeader {
+                typeptr: &TERMINATOR_CLASS,
+            },
             terminator: std::ptr::null(),
             cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
         },
@@ -915,7 +921,7 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
 }
 
 /// `support.py` `build_ll_0_alloc_with_del` for `PlainAttribute`: the STRUCT
-/// has a type word (`class`) and a destructor, so `jtransform.py`
+/// has a type word (`typeptr`) and a destructor, so `jtransform.py`
 /// `rewrite_op_malloc` allocates it with the `alloc_with_del` call instead of
 /// `new`, which would not register the destructor. The call sets the type
 /// word; every other field is empty and the caller stores it.
@@ -926,7 +932,9 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
 pub(crate) fn plain_attribute_alloc_with_del() -> *mut PlainAttribute {
     pyre_object::lltype::malloc_typed_managed(PlainAttribute {
         base: AbstractAttribute {
-            class: MapClass::PlainAttribute,
+            super_: InstanceHeader {
+                typeptr: &PLAIN_ATTRIBUTE_CLASS,
+            },
             terminator: std::ptr::null(),
             cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
         },
@@ -1017,7 +1025,9 @@ pub unsafe fn new_unboxed_plain_attribute(
     let raw = pyre_object::lltype::malloc_typed_managed(UnboxedPlainAttribute {
         base: PlainAttribute {
             base: AbstractAttribute {
-                class: MapClass::UnboxedPlainAttribute,
+                super_: InstanceHeader {
+                    typeptr: &UNBOXED_PLAIN_ATTRIBUTE_CLASS,
+                },
                 terminator: back_node.terminator,
                 cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
             },

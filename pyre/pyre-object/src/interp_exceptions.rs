@@ -4502,7 +4502,9 @@ mod tests {
         if unsafe { crate::typeobject::w_type_get_terminator(roots.get(class_slot)).is_null() } {
             let term = crate::lltype::malloc_typed_managed(crate::mapdict::Terminator {
                 base: crate::mapdict::AbstractAttribute {
-                    class: crate::mapdict::MapClass::Terminator,
+                    super_: crate::pyobject::InstanceHeader {
+                        typeptr: &crate::mapdict::TERMINATOR_CLASS,
+                    },
                     terminator: std::ptr::null(),
                     cache_attrs: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
                 },
