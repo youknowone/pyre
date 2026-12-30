@@ -9271,6 +9271,34 @@ pub(crate) fn interpret_abort_switch_to_blackhole(
     }
 }
 
+/// `framework.py` `push_roots` / `pop_roots` for a live `jitexc.py`
+/// `JitException` across a collecting call. `ContinueRunningNormally`
+/// `green_ref` / `red_ref` banks are native `Vec<i64>` the collector does
+/// not walk.
+fn with_rooted_jit_exception<R>(
+    outcome: &mut majit_metainterp::jitexc::JitException,
+    collecting: impl FnOnce() -> R,
+) -> R {
+    match outcome {
+        majit_metainterp::jitexc::JitException::DoneWithThisFrameRef(r)
+        | majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(r)
+            if r.0 != 0 =>
+        {
+            let root = majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(r.0));
+            let result = collecting();
+            r.0 = root.get().0;
+            result
+        }
+        majit_metainterp::jitexc::JitException::ContinueRunningNormally(args) => {
+            let _green_ref_roots =
+                pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut args.green_ref);
+            let _red_ref_roots = pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut args.red_ref);
+            collecting()
+        }
+        _ => collecting(),
+    }
+}
+
 /// `pyjitpl.py MetaInterp.run_blackhole_interp_to_cancel_tracing(stb)` on
 /// the metainterp-owned framestack an `interpret` walk stopped in:
 /// `blackhole.py convert_and_run_from_pyjitpl` finishes those frames from the
@@ -9315,27 +9343,13 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
             )
         },
     );
-    // `reload_live_topframeref_after_blackhole_drive` calls
-    // `try_gc_current_object_address`, which may collect. Root the
-    // `ExitFrameWithExceptionRef` payload across that call
-    // (`warmspot.py handle_jitexception` still holds the GCREF).
-    // `OwnerRootGuard` is the existing owner-root, not a new TLS.
-    let exc_root = match &outcome {
-        majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(r) if r.0 != 0 => Some(
-            majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(r.0)),
-        ),
-        _ => None,
-    };
     // `executioncontext.py leave` already stored `frame.f_backref`.
     // `topframeref` is a GC-traced EC field; re-read the live chain.
     // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` keeps no
     // pre-drive local.
-    crate::call_jit::reload_live_topframeref_after_blackhole_drive(ec);
-    if let (majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(r), Some(root)) =
-        (&mut outcome, &exc_root)
-    {
-        r.0 = root.get().0;
-    }
+    with_rooted_jit_exception(&mut outcome, || {
+        crate::call_jit::reload_live_topframeref_after_blackhole_drive(ec);
+    });
     outcome
 }
 
@@ -25409,6 +25423,58 @@ mod tests {
         assert!(!drain_cancel_is_empty_fallthrough(Some(
             &JitException::DoneWithThisFrameInt(3)
         )));
+    }
+
+    #[test]
+    fn with_rooted_jit_exception_rewrites_ref_payloads_across_collection() {
+        use majit_ir::GcRef;
+        use majit_metainterp::jitexc::{ContinueRunningNormallyArgs, JitException};
+
+        let old_slot = Box::new(0u64);
+        let new_slot = Box::new(0u64);
+        let old = std::ptr::from_ref(old_slot.as_ref()) as usize;
+        let new = std::ptr::from_ref(new_slot.as_ref()) as usize;
+        assert_ne!(old, new);
+
+        fn rewrite(old: usize, new: usize) {
+            majit_gc::shadow_stack::walk_roots(|slot| {
+                if slot.0 == old {
+                    slot.0 = new;
+                }
+            });
+            majit_gc::shadow_stack::walk_resume_ref_roots(|slot| {
+                if slot.0 == old {
+                    slot.0 = new;
+                }
+            });
+        }
+
+        let mut crn =
+            JitException::ContinueRunningNormally(Box::new(ContinueRunningNormallyArgs {
+                green_int: vec![old as i64],
+                green_ref: vec![old as i64],
+                red_int: vec![old as i64],
+                red_ref: vec![old as i64],
+                ..ContinueRunningNormallyArgs::default()
+            }));
+        with_rooted_jit_exception(&mut crn, || rewrite(old, new));
+        let JitException::ContinueRunningNormally(args) = &crn else {
+            panic!("expected ContinueRunningNormally");
+        };
+        assert_eq!(args.green_ref.as_slice(), [new as i64]);
+        assert_eq!(args.red_ref.as_slice(), [new as i64]);
+        assert_eq!(args.green_int.as_slice(), [old as i64]);
+        assert_eq!(args.red_int.as_slice(), [old as i64]);
+
+        let mut done = JitException::DoneWithThisFrameRef(GcRef(old));
+        with_rooted_jit_exception(&mut done, || rewrite(old, new));
+        assert_eq!(done, JitException::DoneWithThisFrameRef(GcRef(new)));
+
+        let mut exit = JitException::ExitFrameWithExceptionRef(GcRef(old));
+        with_rooted_jit_exception(&mut exit, || rewrite(old, new));
+        assert_eq!(exit, JitException::ExitFrameWithExceptionRef(GcRef(new)));
+
+        drop((old_slot, new_slot));
     }
 
     #[test]
