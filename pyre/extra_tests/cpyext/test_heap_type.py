@@ -46,6 +46,21 @@ eq('meta_tag of One after 200', m.meta_tag(m.One), 11)
 eq('meta_tag of Two after 200', m.meta_tag(m.Two), 22)
 del extra
 
+# A class made in Python has the metaclass's fields too.
+made = [m.Meta('Made%d' % n, (), {}) for n in range(64)]
+eq('meta_tag of a new class', [m.meta_tag(cls) for cls in made], [0] * 64)
+for n, cls in enumerate(made):
+    m.set_meta_tag(cls, n)
+gc.collect()
+eq('meta_tag of each class', [m.meta_tag(cls) for cls in made], list(range(64)))
+eq('names of each class', [m.heap_names(cls)[0] for cls in made],
+   ['Made%d' % n for n in range(64)])
+
+temporary, name, doc = m.temporary()
+eq('temporary tp_name', name, 'cpyext_heap_type.Temporary')
+eq('temporary tp_doc', doc, 'gone after the call')
+eq('temporary.__doc__', temporary.__doc__, 'gone after the call')
+
 
 class Outer:
     class Inner:

@@ -2,6 +2,7 @@
    ht_module, ht_token, the suites, and the members that follow the metaclass. */
 #include <Python.h>
 #include <structmember.h>
+#include <string.h>
 
 #ifndef PyHeapType_GET_MEMBERS
 #define PyHeapType_GET_MEMBERS(etype) \
@@ -288,6 +289,37 @@ static int stamp_meta(PyObject *type, long tag)
     return 0;
 }
 
+/* Gives the metaclass's fields of a class a value. */
+static PyObject *set_meta_tag(PyObject *self, PyObject *args)
+{
+    PyObject *type;
+    long tag;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "Ol", &type, &tag) || stamp_meta(type, tag) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+/* A type from a spec whose name and docstring are gone when it returns, with
+   what the type says they are. */
+static PyObject *temporary(PyObject *self, PyObject *unused)
+{
+    char name[] = "cpyext_heap_type.Temporary";
+    char doc[] = "gone after the call";
+    PyType_Slot slots[] = {{Py_tp_doc, doc}, {0, NULL}};
+    PyType_Spec spec = {name, sizeof(PyObject), 0, Py_TPFLAGS_DEFAULT, slots};
+    PyTypeObject *type = (PyTypeObject *)PyType_FromSpec(&spec);
+    (void)self;
+    (void)unused;
+    if (type == NULL) {
+        return NULL;
+    }
+    memset(name, 'x', sizeof(name) - 1);
+    memset(doc, 'x', sizeof(doc) - 1);
+    return Py_BuildValue("(Nss)", type, type->tp_name, type->tp_doc);
+}
+
 static int add_type(PyObject *module, const char *name, PyObject *type)
 {
     if (type == NULL) {
@@ -308,6 +340,8 @@ static PyMethodDef methods[] = {
     {"token_is_spec", token_is_spec, METH_O, NULL},
     {"meta_tag", meta_tag, METH_O, NULL},
     {"bad_members", bad_members, METH_O, NULL},
+    {"set_meta_tag", set_meta_tag, METH_VARARGS, NULL},
+    {"temporary", temporary, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 

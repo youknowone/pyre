@@ -5576,7 +5576,7 @@ static NEW_METHOD_DEF: NewMethodDef = NewMethodDef(super::methodobject::CPyMetho
 
 /// `is_tp_new_wrapper`.
 fn is_tp_new_wrapper(ml: *mut super::methodobject::CPyMethodDef) -> bool {
-    std::ptr::eq(ml, &raw const NEW_METHOD_DEF.0)
+    !ml.is_null() && std::ptr::eq(unsafe { (*ml).ml_meth }, NEW_METHOD_DEF.0.ml_meth)
 }
 
 /// The type whose `tp_new` the `__new__` entry `w_func` calls, null for any
@@ -7680,7 +7680,12 @@ fn from_spec(
         pyobject::incref(module);
         (*heap).ht_module = module;
         (*heap).ht_token = token;
-        (*tp).tp_name = (*spec).name;
+        // [3.15-spec] `PyType_FromModuleAndSpec` keeps `spec.c_name`.
+        // `type_from_slots_or_spec` gives the type a copy, `_ht_tpname`,
+        // because the spec can be temporary. The `temporary` case of
+        // `cpyext/test_heap_type.py`, measured on 3.15t, requires that. No JIT
+        // hint reads a name of the block.
+        (*tp).tp_name = CStr::from_ptr((*spec).name).to_owned().into_raw();
         (*tp).tp_as_async = &raw mut (*heap).as_async;
         (*tp).tp_as_number = &raw mut (*heap).as_number;
         (*tp).tp_as_sequence = &raw mut (*heap).as_sequence;
@@ -7716,6 +7721,12 @@ fn from_spec(
                     type_data_offset,
                 );
                 (*tp).tp_members = own;
+            },
+            // The docstring is copied: the spec can be temporary.
+            slot_id::TP_DOC if !entry.pfunc.is_null() => unsafe {
+                (*tp).tp_doc = CStr::from_ptr(entry.pfunc as *const c_char)
+                    .to_owned()
+                    .into_raw();
             },
             _ => apply_slot(tp, id, entry.pfunc)?,
         }
