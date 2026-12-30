@@ -22344,11 +22344,15 @@ fn init_member_descriptor_type(ns: PyObjectRef) {
                 // typedef.py:527-531: success = w_obj.delslotvalue(self.index)
                 let index = unsafe { pyre_object::w_member_get_index(descr) };
                 let _roots = pyre_object::gc_roots::push_roots();
-                let descr_slot = pyre_object::gc_roots::pin_roots(&[descr]);
+                let descr_slot = pyre_object::gc_roots::pin_roots(&[descr, obj]);
+                let obj = pyre_object::gc_roots::shadow_stack_get(descr_slot + 1);
                 let removed = if unsafe { crate::objspace::std::mapdict::has_mapdict_layout(obj) } {
                     unsafe { crate::objspace::std::mapdict::delslotvalue(obj, index) }
                 } else {
-                    crate::baseobjspace::native_slot_del(descr, obj)?
+                    crate::baseobjspace::native_slot_del(
+                        pyre_object::gc_roots::shadow_stack_get(descr_slot),
+                        obj,
+                    )?
                 };
                 if !removed {
                     return Err(unsafe {
