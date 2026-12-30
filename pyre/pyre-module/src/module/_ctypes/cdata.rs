@@ -2015,8 +2015,11 @@ impl TypeCode {
     /// The one character a simple-type code is, or `None` for `"void"`, the
     /// two-character C-complex codes, and the empty code.
     pub(super) fn as_char(&self) -> Option<char> {
-        let mut chars = self.as_str().chars();
-        chars.next().filter(|_| chars.next().is_none())
+        if self.len == 1 {
+            Some(self.bytes[0] as char)
+        } else {
+            None
+        }
     }
 }
 
