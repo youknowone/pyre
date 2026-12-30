@@ -702,15 +702,20 @@ impl<'a> Lowering<'a> {
         }
         // A crate-root Use dest strips to the TypeDecl leaf. Harvest intern's
         // the wrapper under the crate-stripped identity
-        // (`Bookkeeper.getdesc`). `resolved_owner_key` is that identity;
-        // an instantiated root keeps its arguments
+        // (`Bookkeeper.getdesc`). The recast dest is that wrapper
+        // (`gcarray_wrapper_resolved_root`); `resolved_owner_key` is the
+        // identity when the wrapper rows are not yet in this artefact.
+        // An instantiated root keeps its arguments
         // (`gcarray_wrapper_ptr_null_root`).
         if root.contains('<') {
             return Some((root.clone(), ValueType::Ref(Some(root))));
         }
         let root = self
             .struct_fields
-            .and_then(|reg| reg.resolved_owner_key(&root))
+            .and_then(|reg| {
+                crate::annotator::bookkeeper::gcarray_wrapper_resolved_root(&root, Some(reg))
+                    .or_else(|| reg.resolved_owner_key(&root))
+            })
             .unwrap_or(root);
         Some((root.clone(), ValueType::Ref(Some(root))))
     }

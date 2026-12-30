@@ -9524,6 +9524,58 @@ mod tests {
     }
 
     #[test]
+    fn project_cast_root_fixed_object_array_harvested_registry_is_noneable_list() {
+        use crate::annotator::bookkeeper::PositionKey;
+        use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
+
+        let object = crate::test_support::load_ullbc(OBJECT_ULLBC);
+        let interp = crate::test_support::load_ullbc(INTERPRETER_ULLBC);
+        let merged = crate::test_support::merged_struct_field_registry(&[object, interp]);
+        let bk = bk();
+        bk.set_struct_fields(Rc::new(merged));
+        let intern = bk.project_struct_field_type("*mut object_array::FixedObjectArray");
+        let SomeValue::List(intern_list) = &intern else {
+            panic!("*mut FixedObjectArray intern must be SomeList, got {intern:?}");
+        };
+        let _guard = bk.at_position(Some(PositionKey::new(4, 5, 6)));
+        let s_null = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+        for dest in [
+            "FixedObjectArray",
+            "object_array::FixedObjectArray",
+            "pyre_object::object_array::FixedObjectArray",
+            "*mut object_array::FixedObjectArray",
+        ] {
+            let s_root = bk
+                .immutablevalue(&ConstValue::byte_str(dest))
+                .expect("recast root constant");
+            let null = call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(s_null.clone()), Some(s_root)],
+                &no_kwds(),
+            )
+            .unwrap_or_else(|err| panic!("CAST dest {dest}: {err}"));
+            let SomeValue::List(null_list) = &null else {
+                panic!("CAST dest {dest} must annotate SomeList, got {null:?}");
+            };
+            assert!(
+                intern_list.listdef.same_as(&null_list.listdef),
+                "CAST dest {dest} must keep intern ListDef"
+            );
+            let noneified = null
+                .noneify()
+                .expect("SomeList.noneify is the list (unionof(SomeList, s_None))");
+            assert!(
+                matches!(noneified, SomeValue::List(_)),
+                "noneify of {dest} is the list, got {noneified:?}"
+            );
+            let merged = crate::annotator::model::union(&null, &intern)
+                .expect("NULL FixedObjectArray unions with the live intern list");
+            assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
+        }
+    }
+
+    #[test]
     fn cast_instance_intrinsic_object_list_to_str_list_is_rerased_leave_tunnel() {
         // List[Instance(PyObject)] unerase onto `[str]` is `leave_tunnel` of
         // the `[str]` pair, not identity of the operand ListDef.
