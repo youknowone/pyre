@@ -123,9 +123,9 @@ fn defined_type(value: &ConstValue) -> Option<LowLevelType> {
     }
 }
 
-/// `v.concretetype`, or None if it is not known.  The front stamps every result
-/// of the int bank as `ConcreteType::Signed`, whatever the operation gives, so
-/// a Signed says nothing: the operation has the type then.
+/// `v.concretetype`, or None if it is not known.  A Signed cell can still be a
+/// Bool or an Unsigned that no `ValueType` named, so a Signed says nothing: the
+/// operation has the type then.
 fn lowleveltype(v: &Variable) -> Option<LowLevelType> {
     v.concretetype()
         .filter(|concretetype| *concretetype != LowLevelType::Signed)
