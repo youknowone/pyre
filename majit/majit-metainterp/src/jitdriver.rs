@@ -8364,6 +8364,18 @@ impl<S: JitState> TracingSession<'_, S> {
                         call_sites.push(None);
                     }
                     Err(why) => {
+                        if why == crate::jitcode::InlineResumeSiteError::NoInlineCallSite {
+                            use crate::jitcode::JitCodeRuntimeExt;
+                            if let Some(site) = jitcode.residual_call_ending_at(*pc) {
+                                let returns = callee.trailing_return_info().map(|(kind, _)| kind);
+                                if returns.is_none()
+                                    || site.result_slot().map(|(kind, _)| kind) == returns
+                                {
+                                    call_sites.push(Some(site));
+                                    continue;
+                                }
+                            }
+                        }
                         if crate::bridge_debug_enabled() {
                             eprintln!(
                                 "[bridgeB] DECLINE inline resume site at depth={depth} pc={pc} jc={:?}: {why:?}",

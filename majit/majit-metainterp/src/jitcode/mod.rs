@@ -1585,6 +1585,32 @@ impl JitCode {
         }
         None
     }
+
+    /// Caller frame suspended in `BC_RESIDUAL_CALL_*` at `end_pc`.
+    ///
+    /// `sub_idx` holds the funcptr register. A typed result uses the dest
+    /// byte; a void call has no dest and no `resulttypes` entry.
+    pub fn residual_call_ending_at(&self, end_pc: usize) -> Option<InlineCallSite> {
+        let body = self.try_body()?;
+        let code = &body.code;
+        if end_pc > code.len() {
+            return None;
+        }
+        let starts = self.startpoints.as_ref()?;
+        for &start in starts {
+            if start >= end_pc {
+                continue;
+            }
+            let Some((site, end)) = decode_residual_call(code, start) else {
+                continue;
+            };
+            if end != end_pc {
+                continue;
+            }
+            return Some(site);
+        }
+        None
+    }
 }
 
 fn check_callee_return_slot(
@@ -1771,6 +1797,91 @@ fn decode_recursive_call(code: &[u8], start: usize) -> Option<(InlineCallSite, u
         _ => return None,
     };
     Some((site, cursor, jd_reg))
+}
+
+/// Operand layout of every opcode [`is_residual_call`] accepts: funcptr
+/// register byte, the arg lists of that opcode (count byte + that many
+/// bytes), the 2-byte descr index, then the dest byte for a non-void
+/// result. `sub_idx` holds the funcptr register.
+///
+/// `pyjitpl.py do_residual_or_indirect_call` -> `perform_call` enters
+/// the callee as an inline frame; `make_result_of_lastop` reads
+/// `self.bytecode[self.pc-1]`.
+fn decode_residual_call(code: &[u8], start: usize) -> Option<(InlineCallSite, usize)> {
+    let opcode = *code.get(start)?;
+    let (has_i, has_f, return_kind) = match opcode {
+        insns::BC_RESIDUAL_CALL_R_V => (false, false, None),
+        insns::BC_RESIDUAL_CALL_IR_V => (true, false, None),
+        insns::BC_RESIDUAL_CALL_IRF_V => (true, true, None),
+        insns::BC_RESIDUAL_CALL_R_I => (false, false, Some(JitArgKind::Int)),
+        insns::BC_RESIDUAL_CALL_IR_I => (true, false, Some(JitArgKind::Int)),
+        insns::BC_RESIDUAL_CALL_IRF_I => (true, true, Some(JitArgKind::Int)),
+        insns::BC_RESIDUAL_CALL_R_R => (false, false, Some(JitArgKind::Ref)),
+        insns::BC_RESIDUAL_CALL_IR_R => (true, false, Some(JitArgKind::Ref)),
+        insns::BC_RESIDUAL_CALL_IRF_R => (true, true, Some(JitArgKind::Ref)),
+        insns::BC_RESIDUAL_CALL_IRF_F => (true, true, Some(JitArgKind::Float)),
+        _ => return None,
+    };
+    let mut cursor = start + 1;
+    let funcptr_reg = *code.get(cursor)? as usize;
+    cursor += 1;
+    let mut skip_list = || {
+        let count = *code.get(cursor)? as usize;
+        cursor = cursor.checked_add(1 + count)?;
+        if cursor > code.len() {
+            return None;
+        }
+        Some(())
+    };
+    if has_i {
+        skip_list()?;
+    }
+    skip_list()?;
+    if has_f {
+        skip_list()?;
+    }
+    let _ = *code.get(cursor)?;
+    let _ = *code.get(cursor + 1)?;
+    cursor += 2;
+    let dest = if return_kind.is_some() {
+        let reg = *code.get(cursor)? as usize;
+        cursor += 1;
+        if reg == NO_RETURN_REG as usize {
+            None
+        } else {
+            Some(reg)
+        }
+    } else {
+        None
+    };
+    let site = match (return_kind, dest) {
+        (Some(JitArgKind::Int), dest) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: dest,
+            return_r: None,
+            return_f: None,
+        },
+        (Some(JitArgKind::Ref), dest) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: None,
+            return_r: dest,
+            return_f: None,
+        },
+        (Some(JitArgKind::Float), dest) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: None,
+            return_r: None,
+            return_f: dest,
+        },
+        (None, None) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: None,
+            return_r: None,
+            return_f: None,
+        },
+        _ => return None,
+    };
+    Some((site, cursor))
 }
 
 /// The operands of one `BC_INLINE_CALL`, as [`JitCode::inline_call_ending_at`]

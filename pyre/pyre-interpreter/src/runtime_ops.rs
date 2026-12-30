@@ -2393,7 +2393,7 @@ fn unpack_ex_slots(
                 (tail_start + i) as i64,
             )
         }
-        .expect("tail index in range");
+        .ok_or_else(fetch_memory_error)?;
         let _ = pyre_object::gc_roots::pin_root(item);
     }
     if after > 0 {

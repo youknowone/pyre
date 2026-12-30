@@ -20770,12 +20770,16 @@ impl<M: Clone> MetaInterp<M> {
     /// `setup_resume_at_op` still walks from the encoded section.
     ///
     /// Resume sections are the inlined MIFrame chain
-    /// (`resume.py rebuild_from_resumedata`). A pair that is not a
-    /// matching `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is not a
-    /// valid edge: `interpret` needs every `return_*` slot, so a failed
-    /// `inline_resume_site_for` declines the rebuilt stack. `false` is
-    /// the same abort `trace_bridge_via_interpret` used when the
-    /// innermost frame is not an inlined call.
+    /// (`resume.py rebuild_from_resumedata`). A matching
+    /// `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is copied onto the
+    /// rebuilt frames before `interpret`. A caller suspended at the
+    /// far side of a void `BC_RESIDUAL_CALL_*` is the same inline
+    /// frame (`pyjitpl.py do_residual_or_indirect_call` `perform_call`):
+    /// there is no `resulttypes` entry, so `result_slot_at_pc` is
+    /// empty and `inline_resume_site_for` declines, and a void residual
+    /// whose callee has no trailing return still sets `inline_frame`.
+    /// `false` is the same abort `trace_bridge_via_interpret` used when
+    /// the innermost frame is not an inlined call.
     pub fn wire_rebuilt_inline_framestack(&mut self) -> bool {
         let framestack = self.framestack.get_mut();
         let n = framestack.frames.len();
@@ -20803,6 +20807,14 @@ impl<M: Clone> MetaInterp<M> {
                 .and_then(|site| site.result_slot())
                 .or_else(|| caller.jitcode.result_slot_at_pc(caller_pc));
             if site.is_some() || slot.is_some() {
+                callee.inline_frame = true;
+            } else if caller
+                .jitcode
+                .residual_call_ending_at(caller_pc)
+                .is_some_and(|site| site.result_slot().is_none())
+                && crate::jitcode::JitCodeRuntimeExt::trailing_return_info(callee.jitcode.as_ref())
+                    .is_none()
+            {
                 callee.inline_frame = true;
             }
             if let Some(site) = site {
