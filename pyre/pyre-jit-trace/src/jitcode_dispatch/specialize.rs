@@ -14554,13 +14554,18 @@ pub(crate) fn pinned_obj(
 /// concrete, pins the value's class (Integer/Float storage), publishes the
 /// single append-site resume coordinate, descends the real `w_list_append`
 /// body as a sub-jitcode walk recording its native array store, then
-/// journals the rewind. Dest write of `None` / the list / void is the
-/// consume (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver
-/// list OpRef the caller supplies (the bound method's `w_self` field, or
-/// the opcode's list operand); `sym` / `sub_body` are the pre-resolved
-/// resume source + callee body. Records IR unconditionally — a body
-/// sub-walk abort propagates as `DispatchError` (graceful interpreter
-/// fallback), never a wrong trace.
+/// journals the rewind. `ListAppendCallDest::Void` (LIST_APPEND) leaves an
+/// Empty receiver Empty so `w_list_append_inner` runs
+/// `EmptyListStrategy.append`: `switch_to_correct_strategy` then
+/// `w_list.append`. The `None` / `List` forms install typed storage first
+/// (`HelperReturn::Converted`; a guard after a helper store is refused).
+/// Dest write of `None` / the list / void is the consume
+/// (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver list
+/// OpRef the caller supplies (the bound method's `w_self` field, or the
+/// opcode's list operand); `sym` / `sub_body` are the pre-resolved resume
+/// source + callee body. Records IR unconditionally — a body sub-walk
+/// abort propagates as `DispatchError` (graceful interpreter fallback),
+/// never a wrong trace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -14594,16 +14599,28 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(inner_self as usize)),
     );
 
-    // Empty-strategy first-append promotion (gated): install typed storage on
-    // the receiver BEFORE the value-class pin / storage read below, so those
-    // observe the post-promotion strategy. Classify the target strategy from
-    // the value with recognize's int -> float -> ascii -> object guards
-    // (switch_to_correct_strategy, listobject.py), then emit the
-    // transition IR mutating the existing wrapper, promote the concrete list,
-    // and journal the rewind to Empty. Exact bytes never reach here.
+    // Empty-strategy first-append promotion for `ListAppendCallDest::None`
+    // and `ListAppendCallDest::List`: those forms pass
+    // `HelperReturn::Converted`, so a guard inside the helper re-runs the
+    // whole CALL and `resume_snapshot` refuses it once the helper has stored
+    // (`[looked-inside-guard] refuse`). Install typed storage on the
+    // receiver before the value-class pin / storage read below, so those
+    // observe the post-promotion strategy. Classify the target strategy
+    // from the value with recognize's int -> float -> ascii -> object
+    // order (`EmptyListStrategy.switch_to_correct_strategy`), then emit
+    // the transition IR mutating the existing wrapper, promote the
+    // concrete list, and journal the rewind to Empty. Exact bytes never
+    // reach here. `ListAppendCallDest::Void` skips this:
+    // `HelperReturn::CallResult` numbers the helper, and
+    // `w_list_append_inner` runs `EmptyListStrategy.append` itself.
     use pyre_object::listobject::ListStrategy;
     let promote_empty = unsafe { pyre_object::w_list_uses_empty_storage(inner_self) };
-    if promote_empty {
+    if promote_empty
+        && matches!(
+            dest,
+            ListAppendCallDest::None { .. } | ListAppendCallDest::List { .. }
+        )
+    {
         let target = unsafe {
             let int_ok = pyre_object::is_plain_int1(value)
                 && !(pyre_object::tagged_int::CAN_BE_TAGGED
@@ -14652,12 +14669,17 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // skip the class pin (the sub-walk's object-storage store path does
     // not read the value's class). A `SizeListStrategy` list has no storage
     // yet: the body's `switch_to_correct_strategy` tests the item's type, and
-    // the trace takes its guards from those tests.
+    // the trace takes its guards from those tests. `ListAppendCallDest::Void`
+    // does the same for `EmptyListStrategy`: the body still holds Empty, so
+    // `w_list_append_inner` runs `switch_to_correct_strategy` and those
+    // type tests are the guards. The `None` / `List` forms have left Empty
+    // in the promotion block above.
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
     let pins_class = unsafe {
         !pyre_object::w_list_uses_object_storage(inner_self)
             && !pyre_object::w_list_uses_size_storage(inner_self)
+            && !pyre_object::w_list_uses_empty_storage(inner_self)
     };
     if pins_class {
         // Integer, Float, and Ascii storage pin the value's class so the
