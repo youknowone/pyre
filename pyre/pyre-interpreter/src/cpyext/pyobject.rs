@@ -195,12 +195,12 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
         // `type` is an instance of itself and has none yet.
         let of_itself = crate::typedef::r#type(roots.get(obj_slot))
             .is_none_or(|metatype| std::ptr::eq(metatype.as_ptr(), roots.get(obj_slot)));
-        let extended = match of_itself {
-            true => 0,
+        let (basic, item) = match of_itself {
+            true => (0, 0),
             false => {
                 let metatype = type_mirror(roots.get(obj_slot));
                 let item = unsafe { (*metatype).tp_itemsize }.max(0) as usize;
-                mirror_size(metatype) + item
+                (mirror_size(metatype), item)
             }
         };
         w_obj = roots.get(obj_slot);
@@ -213,7 +213,7 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
             w_obj,
             REFCNT_FROM_PYPY,
             std::ptr::null_mut(),
-            extended.max(size_of::<super::typeobject::CPyHeapTypeObject>()),
+            basic.max(size_of::<super::typeobject::CPyHeapTypeObject>()) + item,
         ) as *mut CPyTypeObject;
         // `typeobject.py type_alloc`.  The suites are the blocks the
         // `PyHeapTypeObject` above declares, so an extension that reads one

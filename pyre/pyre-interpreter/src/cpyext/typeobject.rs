@@ -7660,19 +7660,20 @@ fn from_spec(
     // [`object::result`] adds the reference the caller receives, so the count
     // starts at zero: `attach_foreign_pyobj` adds the link share. The block is
     // recorded as a foreign one and is never freed.
-    let head = unsafe {
+    let (head, item) = unsafe {
         let meta = mirror_of(metaclass_slot);
         match meta.is_null() {
-            true => 0,
-            false => (*meta).tp_basicsize as usize,
+            true => (0, 0),
+            false => (
+                (*meta).tp_basicsize as usize,
+                (*meta).tp_itemsize.max(0) as usize,
+            ),
         }
-    }
-    .max(size_of::<CPyHeapTypeObject>());
-    let heap = pyobject::allocate(
-        0,
-        std::ptr::null_mut(),
-        head + (nmembers + 1) * size_of::<CPyMemberDef>(),
-    ) as *mut CPyHeapTypeObject;
+    };
+    let head = head.max(size_of::<CPyHeapTypeObject>());
+    let item = item.max(size_of::<CPyMemberDef>());
+    let heap = pyobject::allocate(0, std::ptr::null_mut(), head + (nmembers + 1) * item)
+        as *mut CPyHeapTypeObject;
     let tp = unsafe { &raw mut (*heap).ht_type };
     let name = unsafe { CStr::from_ptr((*spec).name) }.to_string_lossy();
     let name = name.rsplit_once('.').map_or(&*name, |(_, last)| last);
