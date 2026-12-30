@@ -3387,8 +3387,8 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
     );
     let row = harvested
         .iter()
-        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("new"));
-    let Some((_, _, result_ty, _, _)) = row else {
+        .find(|(segments, ..)| segments.last().map(String::as_str) == Some("new"));
+    let Some((_, _, result_ty, ..)) = row else {
         panic!("RefCell::new must be harvested, got {harvested:?}");
     };
     assert_eq!(
@@ -5393,20 +5393,20 @@ fn copaque_foreign_raw_ptr_projects_to_int_and_harvests() {
     );
     let context_row = harvested_rows
         .iter()
-        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("context_new"));
+        .find(|(segments, ..)| segments.last().map(String::as_str) == Some("context_new"));
     assert!(
         context_row.is_some(),
         "external returning *mut Context is harvested: {harvested_rows:?}"
     );
     assert_eq!(
-        context_row.map(|(_, _, result_ty, _, _)| result_ty),
+        context_row.map(|(_, _, result_ty, ..)| result_ty),
         Some(&ValueType::Ref(Some(identity.clone()))),
         "harvest shell of *mut Context is Ref(Some(intern key))"
     );
     assert!(
         harvested_rows
             .iter()
-            .all(|(segments, _, _, _, _)| segments.last().map(String::as_str) != Some("other_new")),
+            .all(|(segments, ..)| segments.last().map(String::as_str) != Some("other_new")),
         "undeclared Opaque *mut OtherHandle is declined: {harvested_rows:?}"
     );
 
@@ -17696,14 +17696,14 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments == &["GcAllocOutcome".to_string(), "from_hook".to_string()]
     });
     assert!(
         row.is_some(),
         "from_hook must be harvested under [GcAllocOutcome, from_hook]: {harvested:?}"
     );
-    let (_, _, result_ty, _, _) = row.unwrap();
+    let (_, _, result_ty, ..) = row.unwrap();
     assert_eq!(
         result_ty,
         &crate::model::ValueType::Ref(Some("GcAllocOutcome".into()))
@@ -17711,7 +17711,7 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _, _, _)| segments.last().map(String::as_str)
+            .any(|(segments, ..)| segments.last().map(String::as_str)
                 == Some("allocated_or_abort")),
         "RawPtr self-method on a payload enum is declined by result type: {harvested:?}"
     );
@@ -17765,7 +17765,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments.last().map(String::as_str) == Some("new")
             && segments.iter().any(|s| s == "String" || s == "string")
     });
@@ -17773,7 +17773,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         row.is_some(),
         "String::new must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty, _, _) = row.unwrap();
+    let (_, _, result_ty, ..) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("String::new residual must keep a named Ref, got {result_ty:?}");
     };
@@ -17833,14 +17833,14 @@ fn foreign_opaque_associated_constructor_is_harvested() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments.last().map(String::as_str) == Some("new") && segments.iter().any(|s| s == "Mutex")
     });
     assert!(
         row.is_some(),
         "one-arg opaque associated constructor must be harvested: {harvested:?}"
     );
-    let (segments, signature, result_ty, _, _) = row.unwrap();
+    let (segments, signature, result_ty, ..) = row.unwrap();
     assert_eq!(
         signature.argnames.len(),
         1,
@@ -17910,7 +17910,7 @@ fn foreign_opaque_free_function_is_harvested() {
         1,
         "one row for othercrate::m::f: {harvested:?}"
     );
-    let (segments, _, result_ty, _, _) = &harvested[0];
+    let (segments, _, result_ty, ..) = &harvested[0];
     assert_eq!(
         segments,
         &["othercrate".to_string(), "m".to_string(), "f".to_string()]
@@ -17919,7 +17919,7 @@ fn foreign_opaque_free_function_is_harvested() {
 }
 
 #[test]
-fn foreign_opaque_generic_free_function_is_not_harvested() {
+fn foreign_opaque_generic_free_function_result_is_the_one_of_each_call() {
     let generics = serde_json::json!({
         "regions": [],
         "types": [{"index": 0, "name": "T", "variance": "Covariant"}],
@@ -17936,10 +17936,11 @@ fn foreign_opaque_generic_free_function_is_not_harvested() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    assert!(
-        harvested.is_empty(),
-        "a generic template has no single symbol: {harvested:?}"
-    );
+    let [(segments, _, result_ty, ..)] = harvested.as_slice() else {
+        panic!("one row: {harvested:?}");
+    };
+    assert_eq!(segments.join("::"), "othercrate::m::f");
+    assert_eq!(*result_ty, crate::model::ValueType::Unknown);
 }
 
 #[test]
@@ -18112,7 +18113,7 @@ fn foreign_opaque_method_self_and_u8_window_is_three_argnames() {
     let harvested = harvest_foreign(&llbc);
     let row = harvested
         .iter()
-        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("compress"));
+        .find(|(segments, ..)| segments.last().map(String::as_str) == Some("compress"));
     assert!(row.is_some(), "compress must be harvested: {harvested:?}");
     let names = &row.unwrap().1.argnames;
     assert_eq!(
@@ -18403,7 +18404,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments.last().map(String::as_str) == Some("get")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
     });
@@ -18411,7 +18412,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         row.is_some(),
         "HashMap::get must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty, _, _) = row.unwrap();
+    let (_, _, result_ty, ..) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("HashMap::get residual must keep a named Ref, got {result_ty:?}");
     };
@@ -18434,6 +18435,65 @@ fn foreign_opaque_hashmap_get_mut_scalar_is_not_harvested() {
     assert!(leaves.all(|leaf| leaf.is_none_or(|leaf| leaf != "get_mut")));
 }
 
+/// A bodyless function of a crate that is not extracted is declared by its
+/// signature (`rffi.py` `llexternal`): one argument per word it is passed,
+/// so a `&[u8]` is two. The result of a generic one is each call's own. The
+/// standard library's functions are hand-written rows.
+#[test]
+fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let bytes = serde_json::json!({"Ref": ["Erased", {"Slice": [u8_ty, null]}, "Shared"]});
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let opaque = |def_id: u64, path: &[&str], inputs: serde_json::Value| {
+        let name: Vec<_> = path.iter().map(|segment| ident(segment)).collect();
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": mir_json::item_meta(span(), &name, false),
+            "signature": mir_json::signature(inputs, &usize_ty),
+            "body": "Opaque",
+        })
+    };
+    let mut generic = opaque(
+        2,
+        &["helper", "visit"],
+        serde_json::json!([usize_ty, type_var]),
+    );
+    generic["generics"] = serde_json::json!({"types": [{"index": 0, "name": "F"}]});
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
+            "fun_decls": [
+                opaque(0, &["helper", "codec", "measure"], serde_json::json!([bytes, usize_ty])),
+                opaque(1, &["core", "hint", "measure"], serde_json::json!([usize_ty])),
+                generic,
+            ],
+        }),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    let [
+        (segments, signature, result_ty, _, _, argtype_indices),
+        (visit, visit_signature, visit_result, _, _, visit_argtypes),
+    ] = harvested.as_slice()
+    else {
+        panic!("only the two helpers are harvested: {harvested:?}");
+    };
+    assert_eq!(segments.join("::"), "helper::codec::measure");
+    assert_eq!(signature.argnames, ["arg0", "arg0_len", "arg1"]);
+    assert_eq!(*result_ty, crate::model::ValueType::Unsigned);
+    assert!(argtype_indices.is_empty());
+
+    assert_eq!(visit.join("::"), "helper::visit");
+    assert_eq!(visit_signature.argnames, ["arg0", "arg1"]);
+    assert_eq!(*visit_result, crate::model::ValueType::Unknown);
+    assert_eq!(*visit_argtypes, [1]);
+}
+
 #[test]
 fn range_contains_is_not_harvested_as_function_path() {
     // A bodyless `Range::contains` is not harvested as an opaque
@@ -18447,7 +18507,7 @@ fn range_contains_is_not_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("contains")),
+            .any(|(segments, ..)| segments.last().map(String::as_str) == Some("contains")),
         "Range::contains must not be harvested: {harvested:?}"
     );
 }

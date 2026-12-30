@@ -13528,7 +13528,7 @@ pub(crate) use self::views::tagged_formals_from_dont_look_inside_trampoline;
 pub(crate) use self::views::{
     f1_field_fat_data_value_type, f1_stored_data_value_type, fat_part_concretetype,
     fat_part_value_type, pair_len_field_name, spelling_f1_fat_data_keeps_list_ref,
-    tagged_raw_option_disc_field_name,
+    spelling_pair_field_kind, tagged_raw_option_disc_field_name,
 };
 
 /// Graphs that pass a pointer to `OwnerRootGuard` (or to an aggregate that

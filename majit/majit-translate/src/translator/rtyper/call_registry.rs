@@ -678,6 +678,10 @@ pub struct CallRegistry {
     /// (`find_global` → `const(value)`). Keyed by artefact identity so
     /// the bookkeeper and reprs share that object.
     prebuilt_globals: RefCell<IndexMap<PrebuiltGlobalKey, ConstValue>>,
+    /// Generic functions with no body in any artefact, with the arguments a
+    /// type variable declares (`extregistry.py` `EXT_REGISTRY_BY_VALUE`).
+    /// `cutover::generic_external_entry` makes the entry of a call.
+    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, Vec<usize>)>>,
     /// `JitPolicy.look_inside_function`. A function `look_inside_graph` does
     /// not see gets no jitcode, so its body is not annotated either
     /// (`cutover::install_source_graph`). `None` until `find_all_graphs` has
@@ -828,6 +832,7 @@ impl CallRegistry {
             memo_host_call: RefCell::new(None),
             graphs: RefCell::new(None),
             prebuilt_globals: RefCell::new(IndexMap::new()),
+            generic_externals: RefCell::new(IndexMap::new()),
             look_inside_function: RefCell::new(None),
         }
     }
@@ -1570,6 +1575,25 @@ impl CallRegistry {
             }
         }
         self.describe_or_materialize_residual_inst(key)
+    }
+
+    pub(crate) fn declare_generic_external(
+        &self,
+        key: FunctionPathKey,
+        signature: Signature,
+        argtype_indices: Vec<usize>,
+    ) {
+        self.generic_externals
+            .borrow_mut()
+            .entry(key)
+            .or_insert((signature, argtype_indices));
+    }
+
+    pub(crate) fn generic_external(
+        &self,
+        key: &FunctionPathKey,
+    ) -> Option<(Signature, Vec<usize>)> {
+        self.generic_externals.borrow().get(key).cloned()
     }
 
     /// One identity rule for [`Self::lookup`] and [`Self::lookup_existing`].

@@ -2240,19 +2240,17 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 /// `Place::Global` folds a compile-time constant from the Charon
 /// initializer (`flowcontext.py` `find_global` `const(value)`); otherwise
 /// the read stays the unregistered residual (`extfunc.py`
-/// `register_external` requires a real function). A bodyless free
-/// function is harvested by [`opaque_free_function_external`]: a
-/// local-crate Opaque import as before, and a foreign non-generic
-/// function whose crate is not `core` / `alloc` / `std`.
-/// `register_external` is non-overwriting, so a graph the defining
-/// crate lowered still wins.
+/// `register_external` requires a real function). An Opaque import of a
+/// local-crate free function is the same residual when this artefact has
+/// no body; `register_external` is non-overwriting, so a graph the
+/// defining crate lowered still wins. A free function of a crate that is not
+/// extracted is declared by [`opaque_free_function_external`].
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn collect_foreign_opaque_method_externals(
     llbc: &Llbc,
     error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
-    use crate::flowspace::argument::Signature;
     let mut out = Vec::new();
     for fd in llbc.iter_local_fns() {
         if fd.is_global_initializer().is_some() {
@@ -2288,8 +2286,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             };
             let can_be_none =
                 foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
-            let signature =
-                Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
+            let (signature, argtype_indices) = fundecl_stub_signature(fd, llbc, error_carrier);
             // `registered_leaf` is `spec_leaf` when Charon instantiated
             // this FunDecl (`FunctionDesc.cachedgraph`). A bodyless
             // generic is one `register_external` per substitution
@@ -2313,6 +2310,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                     result_ty.clone(),
                     fun_decl_identity.clone(),
                     can_be_none,
+                    argtype_indices.clone(),
                 ));
             }
             out.push((
@@ -2321,6 +2319,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                 result_ty,
                 fun_decl_identity,
                 can_be_none,
+                argtype_indices,
             ));
             continue;
         }
@@ -2332,24 +2331,14 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             };
             let can_be_none =
                 foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
-            let signature =
-                Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
-            let fun_decl_identity = registered_path_for_fun_decl(llbc, fd);
-            if harvest != fun_decl_identity.segments {
-                out.push((
-                    harvest.clone(),
-                    signature.clone(),
-                    result_ty.clone(),
-                    fun_decl_identity.clone(),
-                    can_be_none,
-                ));
-            }
+            let (signature, argtype_indices) = fundecl_stub_signature(fd, llbc, error_carrier);
             out.push((
                 harvest,
                 signature,
                 result_ty,
-                fun_decl_identity,
+                registered_path_for_fun_decl(llbc, fd),
                 can_be_none,
+                argtype_indices,
             ));
             continue;
         }
@@ -2360,47 +2349,76 @@ pub(crate) fn collect_foreign_opaque_method_externals(
     out
 }
 
+/// The words a call of the bodyless `fd` passes (`rffi.py` `llexternal`
+/// `args`), in order: the name of each and the formal it belongs to. The
+/// call site counts them in `pair_or_window_fun_inputs`.
 #[cfg(any(test, feature = "mir-frontend"))]
-pub(in crate::front::mir) fn fundecl_stub_argnames(
+pub(in crate::front::mir) fn fundecl_stub_words(
     fd: &FunDecl,
     llbc: &Llbc,
     error_carrier: crate::ErrorCarrierSpec<'_>,
-) -> Vec<String> {
+) -> Vec<(String, usize)> {
     let locals = fd.unstructured_locals();
-    let mut names = Vec::new();
-    for i in 0..fd.signature.inputs.len() {
+    let mut words = Vec::new();
+    for (i, ty) in fd.signature.inputs.iter().enumerate() {
         let name = locals
             .as_ref()
             .and_then(|l| l.locals.get(i + 1))
             .and_then(|l| l.name.clone())
             .unwrap_or_else(|| format!("arg{i}"));
-        names.push(name.clone());
-        let ty = &fd.signature.inputs[i];
+        words.push((name.clone(), i));
         // `&&[u8]` of a bodyless FunDecl is one pointer (`symbolic.py` `get_size`).
         // A window / pair slot is pointer then length (`callparse.py` `getrinputs`,
         // `splice_pair_lens`).
-        if tyref_is_shared_ref_to_u8_window(ty, llbc) {
-            continue;
-        }
-        if is_pair_or_window(ty, llbc, error_carrier, false) {
-            names.push(format!("{name}_len"));
+        if !tyref_is_shared_ref_to_u8_window(ty, llbc)
+            && is_pair_or_window(ty, llbc, error_carrier, false)
+        {
+            words.push((format!("{name}_len"), i));
         }
     }
-    names
+    words
 }
 
-/// Bodyless free function registered as `extfunc.py` `register_external`
-/// / `rffi.py` `llexternal`. The callsite keeps the crate-qualified
-/// spelling (`CallControl.guess_call_kind`); a graph the defining crate
-/// lowered still wins at register time (`register_external` is
-/// non-overwriting).
+/// The [`Signature`](crate::flowspace::argument::Signature) of the bodyless
+/// `fd`, and the arguments its declaration types by a type variable. Each
+/// instantiation of `F` in `fn f(init: F)` is a function of its own, so those
+/// arguments key `specialize.py` `specialize_argtype`.
+#[cfg(any(test, feature = "mir-frontend"))]
+pub(in crate::front::mir) fn fundecl_stub_signature(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
+) -> (crate::flowspace::argument::Signature, Vec<usize>) {
+    let is_type_var = |formal: usize| {
+        tyref_node(&fd.signature.inputs[formal], llbc)
+            .and_then(|node| strip_ty_wrappers(node, llbc))
+            .is_some_and(|node| crate::front::clause_spec::type_var_index(node).is_some())
+    };
+    let words = fundecl_stub_words(fd, llbc, error_carrier);
+    let argtype_indices = words
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, formal))| is_type_var(*formal))
+        .map(|(word, _)| word)
+        .collect();
+    let argnames = words.into_iter().map(|(name, _)| name).collect();
+    (
+        crate::flowspace::argument::Signature::new(argnames, None, None),
+        argtype_indices,
+    )
+}
+
+/// A free function this artefact holds no body for: an import of one that
+/// another extracted crate defines, or a function of a crate that is not
+/// extracted. The declaration is the signature `rffi.py` `llexternal` takes
+/// by hand. The callsite keeps the crate-qualified spelling
+/// (`CallControl.guess_call_kind`); a graph the defining crate lowered
+/// still wins at register time (`extfunc.py` `register_external`).
 ///
-/// A local-crate Opaque import is harvested as before. A foreign
-/// function is harvested only when it has a single symbol: no type or
-/// const generic parameters (a generic template has none), and its crate
-/// is not `core` / `alloc` / `std` (those rows are
-/// `FOREIGN_STDLIB_EXTERNALS`). Lifetime parameters do not count. The
-/// result type still has to pass [`foreign_opaque_method_result_valuetype`].
+/// A generic function's result is the one each call has, so it is declared
+/// with an `Unknown` result (`cutover::generic_external_entry`). The standard
+/// library's free functions are the hand-written rows of
+/// `register_foreign_stdlib_externals` and are not declared here.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(in crate::front::mir) fn opaque_free_function_external(
     llbc: &Llbc,
@@ -2408,27 +2426,21 @@ pub(in crate::front::mir) fn opaque_free_function_external(
     error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
-    use crate::flowspace::argument::Signature;
     if fd.has_unstructured_body() || fd.item_meta.is_local {
         return None;
     }
     let Some(NameSeg::Ident { ident: (root, _) }) = fd.item_meta.name.first() else {
         return None;
     };
-    if !crate::local_crates::is_local_crate_root(root) {
-        if matches!(root.as_str(), "core" | "alloc" | "std") {
-            return None;
-        }
-        if fd
-            .generics
-            .as_ref()
-            .is_some_and(|g| g.has_types || g.has_const_generics)
-        {
-            return None;
-        }
+    let extracted = crate::local_crates::is_local_crate_root(root);
+    if !extracted && matches!(root.as_str(), "core" | "alloc" | "std") {
+        return None;
     }
-    let result_ty =
-        foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?;
+    let result_ty = if !extracted && crate::front::clause_spec::decl_is_generic(fd) {
+        ValueType::Unknown
+    } else {
+        foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?
+    };
     let can_be_none = foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
     let segments: Vec<String> = fd
         .item_meta
@@ -2436,12 +2448,14 @@ pub(in crate::front::mir) fn opaque_free_function_external(
         .split("::")
         .map(str::to_string)
         .collect();
+    let (signature, argtype_indices) = fundecl_stub_signature(fd, llbc, error_carrier);
     Some((
         segments,
-        Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None),
+        signature,
         result_ty,
         registered_path_for_fun_decl(llbc, fd),
         can_be_none,
+        argtype_indices,
     ))
 }
 

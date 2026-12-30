@@ -130,15 +130,18 @@ pub(crate) type FunDeclIdentityAlias = (
 
 /// Harvested foreign-opaque residual: display spelling, signature,
 /// result shell, the FunDecl identity the collector already held
-/// (`registered_path_for_fun_decl` / `_about_ = function`), and
-/// whether a string result can be None (`annotator/model.py`
-/// `SomeString.noneify`).
+/// (`registered_path_for_fun_decl` / `_about_ = function`), whether a
+/// string result can be None (`annotator/model.py` `SomeString.noneify`),
+/// and the arguments declared by a type variable (`specialize.py`
+/// `specialize_argtype`). The result of a generic function is `Unknown`:
+/// each call has its own ([`generic_external_entry`]).
 pub(crate) type ForeignOpaqueMethodExternal = (
     Vec<String>,
     Signature,
     crate::model::ValueType,
     crate::parse::CallPath,
     bool,
+    Vec<usize>,
 );
 
 /// Residual FUNC.RESULT token for an rstr `STR` result (`ValueType::Str`):
@@ -6884,6 +6887,19 @@ const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, Lo
         None,
         LowLevelType::Address,
     ),
+    // `Rc::clone(&self) -> Rc<T>` counts one more owner and returns the
+    // same handle.
+    (
+        &[
+            "rc",
+            "Rc",
+            "<impl core::clone::Clone<alloc::rc::Rc<v0,v1>>>",
+            "clone",
+        ],
+        &["self"],
+        None,
+        LowLevelType::Address,
+    ),
     // `AtomicUsize` is layout-transparent over `usize`; `new(v)` yields that
     // inner unsigned word.
     (
@@ -8192,22 +8208,11 @@ pub(crate) fn register_foreign_opaque_method_externals(
     externals: &[ForeignOpaqueMethodExternal],
 ) {
     let mut harvest_count: HashMap<&[String], usize> = HashMap::new();
-    for (segments, _, _, _, _) in externals {
+    for (segments, ..) in externals {
         *harvest_count.entry(segments.as_slice()).or_default() += 1;
     }
-    let mut by_ident: IndexMap<
-        FunctionPathKey,
-        (
-            bool,
-            Vec<(
-                FunctionPathKey,
-                Signature,
-                crate::model::ValueType,
-                crate::parse::CallPath,
-            )>,
-        ),
-    > = IndexMap::new();
-    for (segments, signature, result_ty, identity, can_be_none) in externals {
+    let mut by_ident: IndexMap<FunctionPathKey, (bool, Vec<ForeignMethodRow>)> = IndexMap::new();
+    for (segments, signature, result_ty, identity, can_be_none, argtype_indices) in externals {
         let ident_key = FunctionPathKey::from(identity);
         let spelling = FunctionPathKey::from_segments(segments.iter().cloned());
         by_ident
@@ -8219,33 +8224,48 @@ pub(crate) fn register_foreign_opaque_method_externals(
                 signature.clone(),
                 result_ty.clone(),
                 identity.clone(),
+                argtype_indices.clone(),
             ));
     }
     for (ident_key, (can_be_none, rows)) in &by_ident {
-        let Some((_, _, result_ty, identity)) = rows.first() else {
+        let Some((_, signature, result_ty, identity, declared_argtypes)) = rows.first() else {
             continue;
         };
+        if matches!(result_ty, crate::model::ValueType::Unknown) {
+            for (spelling, ..) in rows {
+                registry.declare_generic_external(
+                    spelling.clone(),
+                    signature.clone(),
+                    declared_argtypes.clone(),
+                );
+            }
+            continue;
+        }
         let Some(return_someval) =
             foreign_opaque_method_return_shell(registry, result_ty, *can_be_none)
         else {
             continue;
         };
-        let colliding = rows.iter().any(|(spelling, signature, _, _)| {
+        let colliding = rows.iter().any(|(spelling, signature, ..)| {
             !signature.argnames.is_empty()
                 && harvest_count.get(spelling.segments()).copied().unwrap_or(0) > 1
         });
+        let mut argtype_indices = declared_argtypes.clone();
+        if colliding && !argtype_indices.contains(&0) {
+            argtype_indices.insert(0, 0);
+        }
         let Some(entry) = resolve_or_create_foreign_method_entry(
             registry,
             ident_key,
             rows,
             &return_someval,
-            colliding,
+            &argtype_indices,
         ) else {
             continue;
         };
         record_fun_decl_identity(&entry, identity);
         try_alias_key_onto_entry(registry, ident_key, &entry);
-        for (spelling, _, _, _) in rows {
+        for (spelling, ..) in rows {
             match registry.lookup_registered(spelling) {
                 None => try_alias_key_onto_entry(registry, spelling, &entry),
                 Some(occupant) if Rc::ptr_eq(&occupant, &entry) => {}
@@ -8255,26 +8275,77 @@ pub(crate) fn register_foreign_opaque_method_externals(
     }
 }
 
+/// The entry of the declared generic function `key` whose call returns
+/// `result_ty`, made at the first such call (`extregistry.py`
+/// `ExtRegistryEntry.compute_result_annotation`: the result belongs to the
+/// call, not to the function object).
+pub(crate) fn generic_external_entry(
+    registry: &CallRegistry,
+    key: &FunctionPathKey,
+    result_ty: &crate::model::ValueType,
+) -> Option<Rc<FunctionEntry>> {
+    let (signature, argtype_indices) = registry.generic_external(key)?;
+    let result = match result_ty {
+        crate::model::ValueType::Ref(Some(root)) => root.clone(),
+        other => format!("{other:?}"),
+    };
+    let (leaf, owner) = key.segments().split_last()?;
+    let instance = FunctionPathKey::from_segments(
+        owner
+            .iter()
+            .cloned()
+            .chain([format!("<returns {result}>"), leaf.clone()]),
+    );
+    if let Some(entry) = registry.lookup_registered(&instance) {
+        return Some(entry);
+    }
+    // The declaration does not tell a string result from a nullable one.
+    let return_someval = foreign_opaque_method_return_shell(registry, result_ty, true)?;
+    Some(create_foreign_method_stub(
+        registry,
+        &instance,
+        signature,
+        return_someval,
+        &argtype_indices,
+    ))
+}
+
+/// A [`ForeignOpaqueMethodExternal`] with its spelling as a registry key.
+type ForeignMethodRow = (
+    FunctionPathKey,
+    Signature,
+    crate::model::ValueType,
+    crate::parse::CallPath,
+    Vec<usize>,
+);
+
 fn create_foreign_method_stub(
     registry: &CallRegistry,
     key: &FunctionPathKey,
     signature: Signature,
     return_someval: crate::annotator::model::SomeValue,
-    specialize_argtype: bool,
+    argtype_indices: &[usize],
 ) -> Rc<FunctionEntry> {
     let stub_pygraph = build_stub_pygraph_with_result_shell(
         key.name().to_string(),
         signature.clone(),
         return_someval.clone(),
     );
-    let entry = if specialize_argtype {
+    let entry = if !argtype_indices.is_empty() {
         // Preserve `specialize.py specialize_argtype` for opaque generic
         // calls while their spellings are grouped by FunDecl identity.
         let mut func = GraphFunc::new(
             key.name().to_string(),
             Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
         );
-        func.annspecialcase = Some("specialize:argtype(0)".to_string());
+        func.annspecialcase = Some(format!(
+            "specialize:argtype({})",
+            argtype_indices
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
         registry.get_or_register_with_func(key.clone(), signature, func)
     } else {
         registry.get_or_register(key.clone(), signature)
@@ -8290,14 +8361,9 @@ fn create_foreign_method_stub(
 fn resolve_or_create_foreign_method_entry(
     registry: &CallRegistry,
     ident_key: &FunctionPathKey,
-    rows: &[(
-        FunctionPathKey,
-        Signature,
-        crate::model::ValueType,
-        crate::parse::CallPath,
-    )],
+    rows: &[ForeignMethodRow],
     return_someval: &crate::annotator::model::SomeValue,
-    specialize_argtype: bool,
+    argtype_indices: &[usize],
 ) -> Option<Rc<FunctionEntry>> {
     let signature = rows.first()?.1.clone();
     let store = registry.function_graphs();
@@ -8316,7 +8382,7 @@ fn resolve_or_create_foreign_method_entry(
         // `bookkeeper.py Bookkeeper.getdesc`: one desc per function
         // object. A display spelling already occupied by this callable
         // is that desc; do not mint a second identity stub.
-        for (spelling, _, _, _) in rows {
+        for (spelling, ..) in rows {
             if let Some(occupant) = registry.lookup_registered(spelling)
                 && crate::translator::rtyper::call_registry::occupant_is_same_callable(
                     store.as_ref(),
@@ -8333,17 +8399,17 @@ fn resolve_or_create_foreign_method_entry(
             ident_key,
             signature,
             return_someval.clone(),
-            specialize_argtype,
+            argtype_indices,
         ));
     }
-    for (spelling, spelling_sig, _, _) in rows {
+    for (spelling, spelling_sig, ..) in rows {
         if registry.lookup_registered(spelling).is_none() {
             return Some(create_foreign_method_stub(
                 registry,
                 spelling,
                 spelling_sig.clone(),
                 return_someval.clone(),
-                specialize_argtype,
+                argtype_indices,
             ));
         }
     }
@@ -18769,6 +18835,7 @@ mod tests {
                     result.clone(),
                     mutex_identity.clone(),
                     false,
+                    Vec::new(),
                 ),
                 (
                     mutex_new.clone(),
@@ -18776,6 +18843,7 @@ mod tests {
                     result.clone(),
                     mutex_identity,
                     false,
+                    Vec::new(),
                 ),
                 (
                     vec!["HashMap".into(), "new".into()],
@@ -18783,6 +18851,7 @@ mod tests {
                     result.clone(),
                     crate::parse::CallPath::from_segments(["foreign", "HashMap", "new"]),
                     false,
+                    Vec::new(),
                 ),
             ],
         );
@@ -18798,6 +18867,26 @@ mod tests {
             "shared harvest spelling must specialize:argtype(0), got {:?}",
             mutex.function_desc.borrow().specializer
         );
+        // A closure argument is its own type at every call.
+        let get_or_init = crate::parse::CallPath::from_segments(["foreign", "Once", "get_or_init"]);
+        register_foreign_opaque_method_externals(
+            &registry,
+            &[(
+                get_or_init.segments.clone(),
+                Signature::new(vec!["self".into(), "init".into()], None, None),
+                result.clone(),
+                get_or_init.clone(),
+                false,
+                vec![1],
+            )],
+        );
+        let once = registry
+            .lookup(&FunctionPathKey::from(&get_or_init))
+            .expect("get_or_init residual");
+        assert!(matches!(
+            once.function_desc.borrow().specializer,
+            Some(crate::annotator::policy::Specializer::Argtype { ref parms }) if parms == &[1]
+        ));
         let hashmap = registry
             .lookup(&FunctionPathKey::from_segments(["HashMap", "new"]))
             .expect("HashMap::new residual");
@@ -34442,6 +34531,7 @@ mod tests {
                 crate::model::ValueType::Int,
                 identity.clone(),
                 false,
+                Vec::new(),
             )],
         );
         let ident_entry = registry
@@ -34481,6 +34571,7 @@ mod tests {
                 crate::model::ValueType::Int,
                 identity_b.clone(),
                 false,
+                Vec::new(),
             )],
         );
         let display_entry = registry
@@ -34491,6 +34582,37 @@ mod tests {
             .lookup_registered(&FunctionPathKey::from(&identity_b))
             .expect("method B identity stub");
         assert!(!std::rc::Rc::ptr_eq(&occupant, &b_entry));
+    }
+
+    /// A bodyless generic function has one entry per result type, made at
+    /// the call (`extregistry.py`
+    /// `ExtRegistryEntry.compute_result_annotation`).
+    #[test]
+    fn generic_foreign_function_has_one_entry_per_call_result() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::model::ValueType;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let path = ["helper", "codec", "decode"];
+        let key = FunctionPathKey::from_segments(path);
+        register_foreign_opaque_method_externals(
+            &registry,
+            &[(
+                path.map(str::to_string).to_vec(),
+                Signature::new(vec!["ctx".to_string()], None, None),
+                ValueType::Unknown,
+                crate::parse::CallPath::from_segments(path),
+                false,
+                vec![0],
+            )],
+        );
+        assert!(registry.lookup_registered(&key).is_none());
+        let entry = |ty| generic_external_entry(&registry, &key, &ty).expect("declared");
+        let int = entry(ValueType::Int);
+        assert!(std::rc::Rc::ptr_eq(&int, &entry(ValueType::Int)));
+        assert!(!std::rc::Rc::ptr_eq(&int, &entry(ValueType::Bool)));
+        let other = FunctionPathKey::from_segments(["helper", "codec", "encode"]);
+        assert!(generic_external_entry(&registry, &other, &ValueType::Int).is_none());
     }
 
     /// Two emitted spellings of one FunDecl share one FunctionDesc /
@@ -34523,6 +34645,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity.clone(),
                     false,
+                    Vec::new(),
                 ),
                 (
                     owner_leaf.clone(),
@@ -34530,6 +34653,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity.clone(),
                     false,
+                    Vec::new(),
                 ),
             ],
         );
@@ -34576,6 +34700,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity_a.clone(),
                     false,
+                    Vec::new(),
                 ),
                 (
                     shared.clone(),
@@ -34583,6 +34708,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity_b.clone(),
                     false,
+                    Vec::new(),
                 ),
                 (
                     harvest_b.clone(),
@@ -34590,6 +34716,7 @@ mod tests {
                     crate::model::ValueType::Int,
                     identity_b.clone(),
                     false,
+                    Vec::new(),
                 ),
             ],
         );
