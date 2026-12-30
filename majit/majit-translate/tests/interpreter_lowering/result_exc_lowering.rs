@@ -120,10 +120,15 @@ fn optional_module() -> &'static Llbc {
     load_llbc(MODULE_LLBC)
 }
 
+/// The error type is `MarshalError`: a `Result<_, PyError>` is the error
+/// carrier, and the front end removes its `Ok` payload write.
 #[test]
 fn vec_ok_payload_field_is_int() {
-    let g = lower_function(interp(), "pyre_interpreter::builtins::bind_builtin_kwargs")
-        .expect("lower bind_builtin_kwargs");
+    let g = lower_function(
+        interp(),
+        "pyre_interpreter::module::marshal::<Impl>::placeholder_elements",
+    )
+    .expect("lower placeholder_elements");
     let writes: Vec<(String, String, String)> = g
         .blocks
         .iter()
@@ -150,7 +155,7 @@ fn vec_ok_payload_field_is_int() {
     for (owner, ty, value) in &writes {
         assert!(
             ty == "Int" || ty == "Unsigned",
-            "bind_builtin_kwargs {owner}.__pos_0 ty={ty} value={value}; \
+            "placeholder_elements {owner}.__pos_0 ty={ty} value={value}; \
              RustVecRepr.lowleveltype is raw Ptr, getkind int"
         );
     }
