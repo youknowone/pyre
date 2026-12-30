@@ -1474,6 +1474,15 @@ fn read1(slot: usize) -> Result<u8, PyError> {
     read_byte(slot, ShortRead::Payload)
 }
 
+/// `_Unframer.read_with_offset` for a fixed-size argument.
+fn read_array<const N: usize>(slot: usize) -> Result<[u8; N], PyError> {
+    let start = consume(slot, N, ShortRead::Payload)? as usize;
+    let data = unsafe { pyre_object::bytesobject::w_bytes_data(cur(slot).w_input) };
+    let mut out = [0u8; N];
+    out.copy_from_slice(&data[start..start + N]);
+    Ok(out)
+}
+
 /// `_Unpickler_Read`.
 fn read(slot: usize, n: usize) -> Result<Vec<u8>, PyError> {
     if n == 0 {
@@ -1556,7 +1565,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             cur(slot).proto = p;
         }
         x if x == op::FRAME => {
-            let sz = read(slot, 8)?;
+            let sz = read_array::<8>(slot)?;
             // `load_frame`: a new frame must not begin before the current
             // one ends. Its header may lie at the tail of the current frame
             // if it drains it.
@@ -1585,29 +1594,24 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         x if x == op::NEWTRUE => push(slot, pyre_object::w_bool_from(true)),
         x if x == op::NEWFALSE => push(slot, pyre_object::w_bool_from(false)),
         x if x == op::BININT => {
-            let d = read(slot, 4)?;
-            let v = i32::from_le_bytes([d[0], d[1], d[2], d[3]]) as i64;
+            let v = i32::from_le_bytes(read_array(slot)?) as i64;
             push(slot, pyre_object::w_int_new(v));
         }
         x if x == op::BININT1 => {
-            let d = read(slot, 1)?;
-            push(slot, pyre_object::w_int_new(d[0] as i64));
+            let v = read1(slot)? as i64;
+            push(slot, pyre_object::w_int_new(v));
         }
         x if x == op::BININT2 => {
-            let d = read(slot, 2)?;
-            push(
-                slot,
-                pyre_object::w_int_new(u16::from_le_bytes([d[0], d[1]]) as i64),
-            );
+            let v = u16::from_le_bytes(read_array(slot)?) as i64;
+            push(slot, pyre_object::w_int_new(v));
         }
         x if x == op::LONG1 => {
-            let n = read(slot, 1)?[0] as usize;
+            let n = read1(slot)? as usize;
             let d = read(slot, n)?;
             push(slot, decode_long(&d));
         }
         x if x == op::LONG4 => {
-            let nb = read(slot, 4)?;
-            let n = i32::from_le_bytes([nb[0], nb[1], nb[2], nb[3]]);
+            let n = i32::from_le_bytes(read_array(slot)?);
             if n < 0 {
                 // Corrupt or hostile pickle -- we never write one like this.
                 return Err(unpickling_error("LONG pickle has negative byte count"));
@@ -1616,8 +1620,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             push(slot, decode_long(&d));
         }
         x if x == op::BINFLOAT => {
-            let d = read(slot, 8)?;
-            let f = f64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+            let f = f64::from_be_bytes(read_array(slot)?);
             push(slot, pyre_object::w_float_new(f));
         }
         x if x == op::INT => {
@@ -1657,35 +1660,33 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             push(slot, w_uni);
         }
         x if x == op::SHORT_BINUNICODE => {
-            let n = read(slot, 1)?[0] as usize;
+            let n = read1(slot)? as usize;
             let d = read(slot, n)?;
             push(slot, str_from_utf8(&d)?);
         }
         x if x == op::BINUNICODE => {
-            let nb = read(slot, 4)?;
-            let n = u32::from_le_bytes([nb[0], nb[1], nb[2], nb[3]]) as usize;
+            let n = u32::from_le_bytes(read_array(slot)?) as usize;
             let d = read(slot, n)?;
             push(slot, str_from_utf8(&d)?);
         }
         x if x == op::BINUNICODE8 => {
-            let nb = read(slot, 8)?;
+            let nb = read_array::<8>(slot)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BINUNICODE"))?;
             let d = read(slot, n)?;
             push(slot, str_from_utf8(&d)?);
         }
         x if x == op::SHORT_BINBYTES => {
-            let n = read(slot, 1)?[0] as usize;
+            let n = read1(slot)? as usize;
             let d = read_counted_bytes(slot, n)?;
             push(slot, pyre_object::w_bytes_from_bytes(&d));
         }
         x if x == op::BINBYTES => {
-            let nb = read(slot, 4)?;
-            let n = u32::from_le_bytes([nb[0], nb[1], nb[2], nb[3]]) as usize;
+            let n = u32::from_le_bytes(read_array(slot)?) as usize;
             let d = read_counted_bytes(slot, n)?;
             push(slot, pyre_object::w_bytes_from_bytes(&d));
         }
         x if x == op::BINBYTES8 => {
-            let nb = read(slot, 8)?;
+            let nb = read_array::<8>(slot)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BINBYTES"))?;
             let d = read_counted_bytes(slot, n)?;
             push(slot, pyre_object::w_bytes_from_bytes(&d));
@@ -1702,8 +1703,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         }
         x if x == op::BINSTRING => {
             // Deprecated BINSTRING uses a signed 32-bit length.
-            let nb = read(slot, 4)?;
-            let n = i32::from_le_bytes([nb[0], nb[1], nb[2], nb[3]]);
+            let n = i32::from_le_bytes(read_array(slot)?);
             if n < 0 {
                 return Err(unpickling_error("BINSTRING pickle has negative byte count"));
             }
@@ -1712,7 +1712,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             push(slot, w);
         }
         x if x == op::SHORT_BINSTRING => {
-            let n = read(slot, 1)?[0] as usize;
+            let n = read1(slot)? as usize;
             let d = read(slot, n)?;
             let w = decode_string(slot, &d)?;
             push(slot, w);
@@ -1879,7 +1879,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         }
         // ── bytearray ─────────────────────────────────────────────────
         x if x == op::BYTEARRAY8 => {
-            let nb = read(slot, 8)?;
+            let nb = read_array::<8>(slot)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BYTEARRAY8"))?;
             let d = read_counted_bytes(slot, n)?;
             push(
@@ -1928,17 +1928,15 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             push(slot, v);
         }
         x if x == op::EXT1 => {
-            let code = read(slot, 1)?[0] as i64;
+            let code = read1(slot)? as i64;
             get_extension(slot, code)?;
         }
         x if x == op::EXT2 => {
-            let d = read(slot, 2)?;
-            let code = u16::from_le_bytes([d[0], d[1]]) as i64;
+            let code = u16::from_le_bytes(read_array(slot)?) as i64;
             get_extension(slot, code)?;
         }
         x if x == op::EXT4 => {
-            let d = read(slot, 4)?;
-            let code = i32::from_le_bytes([d[0], d[1], d[2], d[3]]) as i64;
+            let code = i32::from_le_bytes(read_array(slot)?) as i64;
             get_extension(slot, code)?;
         }
         x if x == op::REDUCE => {
@@ -2048,13 +2046,12 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             memo_put(slot, i, v);
         }
         x if x == op::BINPUT => {
-            let i = read(slot, 1)?[0] as i64;
+            let i = read1(slot)? as i64;
             let v = top(slot, "BINPUT")?;
             memo_put(slot, i, v);
         }
         x if x == op::LONG_BINPUT => {
-            let d = read(slot, 4)?;
-            let i = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as i64;
+            let i = u32::from_le_bytes(read_array(slot)?) as i64;
             let v = top(slot, "LONG_BINPUT")?;
             memo_put(slot, i, v);
         }
@@ -2064,13 +2061,12 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             push(slot, v);
         }
         x if x == op::BINGET => {
-            let i = read(slot, 1)?[0] as i64;
+            let i = read1(slot)? as i64;
             let v = memo_get(slot, i)?;
             push(slot, v);
         }
         x if x == op::LONG_BINGET => {
-            let d = read(slot, 4)?;
-            let i = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as i64;
+            let i = u32::from_le_bytes(read_array(slot)?) as i64;
             let v = memo_get(slot, i)?;
             push(slot, v);
         }

@@ -647,9 +647,7 @@ pub(crate) fn str_from_utf8(data: &[u8]) -> Result<PyObjectRef, PyError> {
     let s = pyre_object::rutf8::wtf8_from_bytes(data, true).map_err(|error| {
         pyre_interpreter::typedef::utf8_decode_error_from(data, error.pos as usize)
     })?;
-    Ok(pyre_object::unicodeobject::w_str_from_wtf8_managed(
-        s.to_owned(),
-    ))
+    Ok(pyre_object::unicodeobject::w_str_from_wtf8_managed_borrowed(s))
 }
 
 pyre_interpreter::py_module! {
