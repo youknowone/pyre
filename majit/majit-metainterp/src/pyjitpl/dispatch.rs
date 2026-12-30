@@ -5283,6 +5283,21 @@ where
         Self::resolve_opimpl(ctx, bytecode)(self, ctx, sym, runtime, bytecode)
     }
 
+    /// `pyjitpl.py MetaInterp.newframe` with `greenkey=None`: the depth goes
+    /// up without ENTER_PORTAL_FRAME, and `popframe` lowers it and records
+    /// LEAVE_PORTAL_FRAME.
+    fn newframe_without_greenkey(&mut self, ctx: &mut TraceCtx, jitcode: Arc<JitCode>) -> MIFrame {
+        let portal_jd = jitcode.jitdriver_sd();
+        let mut frame = self.frames.take_frame(jitcode, 0, None, Some(ctx));
+        frame.inline_frame = true;
+        if let Some(jd) = portal_jd {
+            ctx.adjust_portal_call_depth(1);
+            frame.portal_entered = true;
+            frame.portal_jd = jd;
+        }
+        frame
+    }
+
     /// Trace the canonical `inline_call_{r,ir,irf}_*` family by entering a
     /// callee frame.  RPython `rpython/jit/metainterp/pyjitpl.py _opimpl_inline_call1`
     /// enters the frame, and `:144-160` copies each grouped argument
@@ -5367,7 +5382,7 @@ where
                 return_kind,
             );
         }
-        let mut sub_frame = self.frames.take_frame(sub_jitcode, 0, None, Some(ctx));
+        let mut sub_frame = self.newframe_without_greenkey(ctx, sub_jitcode);
 
         // pyjitpl.py newframe decoder + fill_registers: write each callee
         // slot as the caller bytecode names it. Do not collect the index
@@ -15231,6 +15246,50 @@ mod tests {
             }
         };
         assert_eq!(ctx.const_value(finish_args[0]), Some(7));
+    }
+
+    /// `pyjitpl.py MetaInterp.newframe` with `greenkey=None`: a callee whose
+    /// jitcode has `jitdriver_sd` raises `portal_call_depth` on the inline
+    /// push, and `popframe` lowers it on return.
+    #[test]
+    fn typed_inline_call_of_jitdriver_callee_restores_portal_call_depth() {
+        let _test_gil = crate::test_gil();
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut callee = JitCodeBuilder::new();
+        callee.load_const_i_value(0, 7);
+        callee.int_return(0);
+        let callee = callee.finish();
+        callee.set_jitdriver_sd(0);
+
+        let mut caller = JitCodeBuilder::new();
+        let sub_idx = caller.add_sub_jitcode(callee);
+        caller.inline_call_irf_i(sub_idx, &[], &[], &[], Some(0));
+        caller.int_return(0);
+        let jitcode = caller.finish();
+
+        let depth = Rc::new(Cell::new(0i32));
+        let mut ctx = TraceCtx::for_test(0);
+        ctx.portal_call_depth_fn = Some(Box::new({
+            let depth = depth.clone();
+            move || depth.get()
+        }));
+        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+            let depth = depth.clone();
+            move |delta| depth.set(depth.get() + delta)
+        }));
+        let before = depth.get();
+        let mut sym = DummySym::default();
+        let action = trace_jitcode(&mut ctx, &mut sym, &jitcode, 0, |_pc| 0);
+        let finish_args = match action {
+            TraceAction::Finish { finish_args, .. } => finish_args,
+            other => {
+                panic!("expected the caller to finish with the callee's result, got {other:?}")
+            }
+        };
+        assert_eq!(ctx.const_value(finish_args[0]), Some(7));
+        assert_eq!(depth.get(), before);
     }
 
     #[test]
