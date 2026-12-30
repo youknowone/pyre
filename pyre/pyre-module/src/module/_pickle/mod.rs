@@ -683,41 +683,7 @@ pyre_interpreter::py_module! {
             #[default(pyre_object::w_none())]
             buffer_callback: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
-            // Pin every input before any Python-visible work: `normalize_protocol`
-            // (`__index__`) and `is_true` (`__bool__`) run user code and can
-            // relocate objects under the moving GC.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let _ = pyre_object::gc_roots::pin_root(obj);
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(buffer_callback);
-            let bc_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(file);
-            let file_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(protocol);
-            let proto_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(fix_imports);
-            let fix_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let proto = pickler::normalize_protocol(pyre_object::gc_roots::shadow_stack_get(
-                proto_slot,
-            ))?;
-            pickler::check_buffer_callback(pyre_object::gc_roots::shadow_stack_get(bc_slot), proto)?;
-            let fix =
-                pyre_interpreter::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(fix_slot))?;
-            let w_memo = pyre_object::listobject::w_list_new_empty();
-            // Pass `file` so `pickle_core` streams the frames to it directly.
-            pickler::pickle_core(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                pyre_object::gc_roots::shadow_stack_get(file_slot),
-                proto,
-                proto >= 1,
-                proto >= 4,
-                fix,
-                pyre_object::PY_NULL,
-                pyre_object::gc_roots::shadow_stack_get(bc_slot),
-                w_memo,
-                pyre_object::PY_NULL,
-            )?;
-            Ok(pyre_object::w_none())
+            pickler::dump_to(obj, file, protocol, fix_imports, buffer_callback)
         }
 
         // `pickle.dumps` — return a pickle of `obj` as `bytes`.
@@ -731,36 +697,12 @@ pyre_interpreter::py_module! {
             #[default(pyre_object::w_none())]
             buffer_callback: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
-            // Pin every input before any Python-visible work (`__index__` /
-            // `__bool__` / memo alloc can relocate objects).
-            let _roots = pyre_object::gc_roots::push_roots();
-            let _ = pyre_object::gc_roots::pin_root(obj);
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(buffer_callback);
-            let bc_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(protocol);
-            let proto_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(fix_imports);
-            let fix_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let proto = pickler::normalize_protocol(pyre_object::gc_roots::shadow_stack_get(
-                proto_slot,
-            ))?;
-            pickler::check_buffer_callback(pyre_object::gc_roots::shadow_stack_get(bc_slot), proto)?;
-            let fix =
-                pyre_interpreter::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(fix_slot))?;
-            let w_memo = pyre_object::listobject::w_list_new_empty();
-            // No file: `pickle_core` accumulates and returns the pickle bytes.
-            pickler::pickle_core(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pickler::dump_to(
+                obj,
                 pyre_object::PY_NULL,
-                proto,
-                proto >= 1,
-                proto >= 4,
-                fix,
-                pyre_object::PY_NULL,
-                pyre_object::gc_roots::shadow_stack_get(bc_slot),
-                w_memo,
-                pyre_object::PY_NULL,
+                protocol,
+                fix_imports,
+                buffer_callback,
             )
         }
 

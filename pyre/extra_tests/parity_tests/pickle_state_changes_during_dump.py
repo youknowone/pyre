@@ -80,4 +80,24 @@ P = type("P", (pickle.Pickler,), {"__init__": lambda self, *a: None})
 U = type("U", (pickle.Unpickler,), {"__init__": lambda self, *a: None})
 assert raises(pickle.PicklingError, lambda: P(io.BytesIO()).dump(1), "Pickler.__init__() was not called by P.__init__()")
 assert raises(pickle.UnpicklingError, lambda: U(io.BytesIO()).load(), "Unpickler.__init__() was not called by U.__init__()")
+
+
+class F:
+    write = None
+
+
+assert raises(TypeError, lambda: pickle.dump(1, F()), "'NoneType' object is not callable")
+assert raises(TypeError, lambda: pickle.Pickler(F()).dump(1), "'NoneType' object is not callable")
+p = pickle.Pickler(io.BytesIO()); o = [1]; p.dump(o)
+assert p.memo.copy() == {id(o): (0, o)}
+p.memo = {1: (-1, o)}
+assert p.memo.copy() == {id(o): (-1, o)}
+p.memo = {1: (0, o), 2: (300, o)}
+assert p.memo.copy() == {id(o): (300, o)}
+out = io.BytesIO(); p = pickle.Pickler(out, 2); p.memo = {1: (0, o), 2: (300, o)}; p.dump([o, []])
+assert out.getvalue() == b"\x80\x02]q\x01(j,\x01\x00\x00]q\x02e."
+p = pickle.Pickler(io.BytesIO(), 2); p.memo = {1: (2**32, o)}
+assert raises(pickle.PicklingError, lambda: p.dump(o), "memo id too large for LONG_BINGET")
+out = io.BytesIO(); p = pickle.Pickler(out, 0); p.memo = {1: (2**32, o)}; p.dump(o)
+assert out.getvalue() == b"g4294967296\n."
 print("OK")
