@@ -63,6 +63,8 @@ impl Drop for RunningGuard {
     }
 }
 
+const MEMO_SIZE: usize = 32;
+
 // CPython 3.14 Modules/_pickle.c:pickle_exec CREATE_TYPEs
 // unpickler_type_spec; the spec is an immutable heap type.
 #[pyre_interpreter::pyre_class("_pickle.Unpickler", cpython_heaptype, user_layout)]
@@ -79,16 +81,15 @@ pub struct W_Unpickler {
     stack: PyObjectRef,
     /// `self.metastack = []`: an `RList` of `RList`s.
     metastack: PyObjectRef,
-    /// Memo — a position-indexed Python `list` (`interp_pickle.py:2016`). Unset
-    /// slots hold `PY_NULL`; the Object strategy keeps stored values by pointer
-    /// identity (a GET returns the exact memoized object).
-    w_memo: PyObjectRef,
+    /// Dense memo: an `RList` of length `memo_size`, unset slots `PY_NULL`.
+    /// The field itself is `PY_NULL` until a memo is made.
+    memo: PyObjectRef,
     /// Sparse backup memo (`_Unpickler_MemoPut`); `None` while unset.
     w_memo_dict: PyObjectRef,
-    /// Next free memo slot (`_memo_append` target). Dense PUTs keep this in
-    /// step with `len(w_memo)`; a sparse PUT that lands in `w_memo_dict` can
-    /// leave it ahead of the list length.
-    memo_index: i64,
+    /// [3.15-spec] the number of filled slots, which MEMOIZE uses as its
+    /// index <-> `interp_pickle.py` `memo_index`, one past the highest index;
+    /// evidence: v3.15.0 `Modules/_pickle.c load_memoize`, `_Unpickler_MemoPut`.
+    memo_len: i64,
     /// Input buffer, an exact `bytes`, or `None` when empty.
     w_input: PyObjectRef,
     /// Length of `w_input`.
@@ -135,9 +136,9 @@ fn new_unpickler(cls: PyObjectRef) -> PyObjectRef {
             w_file_readinto: pyre_object::w_none(),
             stack: pyre_object::PY_NULL,
             metastack: pyre_object::PY_NULL,
-            w_memo: pyre_object::w_none(),
+            memo: pyre_object::PY_NULL,
             w_memo_dict: pyre_object::w_none(),
-            memo_index: 0,
+            memo_len: 0,
             w_input: pyre_object::w_none(),
             input_len: 0,
             next_read_idx: 0,
@@ -250,10 +251,9 @@ impl W_Unpickler {
             current.w_file_readinto = pyre_object::w_none();
             current.stack = pyre_object::PY_NULL;
             current.metastack = pyre_object::PY_NULL;
-            current.w_memo = pyre_object::w_none();
+            current.memo = pyre_object::PY_NULL;
             current.w_memo_dict = pyre_object::w_none();
             current.w_buffers = pyre_object::w_none();
-            current.memo_index = 0;
             current.w_persistent_load = pyre_object::PY_NULL;
         }
         current.w_input = pyre_object::w_none();
@@ -322,17 +322,13 @@ impl W_Unpickler {
         };
         let _ = pyre_object::gc_roots::pin_root(w_buffers);
         let w_buffers_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let memo = pyre_object::listobject::w_list_new_empty();
+        let memo = new_memo(MEMO_SIZE)?;
         let _ = pyre_object::gc_roots::pin_root(memo);
         let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let current = cur(self_slot);
         current.w_buffers = pyre_object::gc_roots::shadow_stack_get(w_buffers_slot);
         current.fix_imports = fix_imports;
-        current.w_memo = pyre_object::gc_roots::shadow_stack_get(memo_slot);
-        // `_pickle_Unpickler___init___impl` calls `Unpickler_clear`, which
-        // `Py_CLEAR`s `memo_dict` before `_Unpickler_MemoCleanup`.
-        current.w_memo_dict = pyre_object::w_none();
-        current.memo_index = 0;
+        current.memo = pyre_object::gc_roots::shadow_stack_get(memo_slot);
         current.proto = 0;
         current.stack = pyre_object::PY_NULL;
         current.metastack = pyre_object::PY_NULL;
@@ -564,8 +560,19 @@ impl W_Unpickler {
             let src = px.w_unpickler;
             let _ = pyre_object::gc_roots::pin_root(src);
             let src_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let new_memo = memo_copy_dense_list(src_slot);
-            let _ = pyre_object::gc_roots::pin_root(new_memo);
+            let mut src_memo = cur(src_slot).memo;
+            let copied = if src_memo.is_null() {
+                new_memo(0)?
+            } else {
+                let copied = pyre_object::with_roots!(src_memo => unsafe {
+                    rlist::ll_copy(src_memo as *mut RList)
+                });
+                if copied.is_null() {
+                    return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+                }
+                copied as PyObjectRef
+            };
+            let _ = pyre_object::gc_roots::pin_root(copied);
             let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             memo_replace_dense(self_slot, pyre_object::gc_roots::shadow_stack_get(new_slot));
         } else if unsafe { pyre_object::is_dict(w_value) } {
@@ -652,65 +659,43 @@ mod memo_proxy {
             let w_dict = pyre_object::dictmultiobject::w_dict_new();
             let _ = pyre_object::gc_roots::pin_root(w_dict);
             let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let w_memo = unsafe {
-                &*(pyre_object::gc_roots::shadow_stack_get(unpickler_slot) as *const W_Unpickler)
-            }
-            .w_memo;
-            if !unsafe { pyre_object::is_none(w_memo) } {
-                let _ = pyre_object::gc_roots::pin_root(w_memo);
-                let memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                let len = unsafe {
-                    pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(
-                        memo_slot,
-                    ))
-                } as i64;
-                for i in 0..len {
-                    let v = unsafe {
-                        pyre_object::listobject::w_list_getitem(
-                            pyre_object::gc_roots::shadow_stack_get(memo_slot),
-                            i,
+            for i in 0..memo_size(unpickler_slot) {
+                let v =
+                    unsafe { rlist::ll_getitem_fast(cur(unpickler_slot).memo as *mut RList, i) };
+                if !v.is_null() {
+                    // `w_dict_setitem` boxes the int key (`w_int_new`), which
+                    // may collect and move `v`; pin it across the store.
+                    let _r = pyre_object::gc_roots::push_roots();
+                    let _ = pyre_object::gc_roots::pin_root(v);
+                    let v_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                    let w_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
+                    unsafe {
+                        pyre_object::dictmultiobject::w_dict_setitem(
+                            w_dict,
+                            i as i64,
+                            pyre_object::gc_roots::shadow_stack_get(v_slot),
                         )
                     };
-                    if let Some(v) = v
-                        && !v.is_null()
-                    {
-                        // `w_dict_setitem` boxes the int key (`w_int_new`), which
-                        // may collect and move `v`; pin it across the store.
-                        let _r = pyre_object::gc_roots::push_roots();
-                        let _ = pyre_object::gc_roots::pin_root(v);
-                        let v_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                        let w_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
-                        unsafe {
-                            pyre_object::dictmultiobject::w_dict_setitem(
-                                w_dict,
-                                i,
-                                pyre_object::gc_roots::shadow_stack_get(v_slot),
-                            )
-                        };
-                    }
                 }
             }
             Ok(pyre_object::gc_roots::shadow_stack_get(dict_slot))
         }
 
-        /// `_pickle_UnpicklerMemoProxy_clear_impl` — a fresh empty dense memo,
-        /// `memo_dict` set to `None`, `memo_len` (`memo_index`) reset to 0,
-        /// then `_Unpickler_MemoCleanup` installs the replacement.
-        fn clear(&self) {
+        /// `_pickle_UnpicklerMemoProxy_clear_impl` — a fresh dense memo of the
+        /// current `memo_size`, `memo_dict` set to `None`, `memo_len` reset to 0.
+        fn clear(&self) -> Result<(), PyError> {
             let _roots = pyre_object::gc_roots::push_roots();
             let _ = pyre_object::gc_roots::pin_root(self.w_unpickler);
             let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let empty = pyre_object::listobject::w_list_new_empty();
-            let _ = pyre_object::gc_roots::pin_root(empty);
-            let empty_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            // The list allocation may have moved the unpickler.
-            {
-                let me = super::cur(slot);
-                me.w_memo_dict = pyre_object::w_none();
-                me.memo_index = 0;
-                super::unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-            }
-            super::memo_replace_dense(slot, pyre_object::gc_roots::shadow_stack_get(empty_slot));
+            let new = new_memo(memo_size(slot))?;
+            let _ = pyre_object::gc_roots::pin_root(new);
+            let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            let me = super::cur(slot);
+            me.w_memo_dict = pyre_object::w_none();
+            me.memo_len = 0;
+            me.memo = pyre_object::gc_roots::shadow_stack_get(new_slot);
+            super::unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+            Ok(())
         }
     }
 }
@@ -722,7 +707,7 @@ fn cur(slot: usize) -> &'static mut W_Unpickler {
 }
 
 /// Old-to-young / incremental-mark write barrier for a store into the
-/// unpickler's own GC-pointer fields (`stack` / `metastack` / `w_memo` /
+/// unpickler's own GC-pointer fields (`stack` / `metastack` / `memo` /
 /// `w_input` / …). RPython's GC transform emits `ll_writebarrier` after every
 /// such store; the hand-written port must call it, or an incremental major
 /// collection sweeps a freshly stored (white) child that the already-marked
@@ -749,20 +734,18 @@ fn load_impl(slot: usize) -> Result<PyObjectRef, PyError> {
     // Fresh stack each load; the memo persists across `load` calls so a
     // later object can back-reference one memoized by an earlier load
     // (lazily created when the unpickler was built only via `__new__`).
-    let stack = new_stack()?;
+    let stack = new_rlist()?;
     let me = cur(slot);
     me.stack = stack;
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-    let metastack = new_stack()?;
+    let metastack = new_rlist()?;
     let me = cur(slot);
     me.metastack = metastack;
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-    if unsafe { pyre_object::is_none(cur(slot).w_memo) } {
-        let w_memo = pyre_object::listobject::w_list_new_empty();
+    if cur(slot).memo.is_null() {
+        let memo = new_memo(MEMO_SIZE)?;
         let me = cur(slot);
-        me.w_memo = w_memo;
-        me.w_memo_dict = pyre_object::w_none();
-        me.memo_index = 0;
+        me.memo = memo;
         unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
     }
     cur(slot).proto = 0;
@@ -884,7 +867,7 @@ fn set_top(slot: usize, obj: PyObjectRef) {
     }
 }
 
-fn new_stack() -> Result<PyObjectRef, PyError> {
+fn new_rlist() -> Result<PyObjectRef, PyError> {
     let stack = rlist::ll_newemptylist();
     if stack.is_null() {
         Err(pyre_interpreter::runtime_ops::fetch_memory_error())
@@ -893,9 +876,24 @@ fn new_stack() -> Result<PyObjectRef, PyError> {
     }
 }
 
+/// `_Unpickler_NewMemo`: a list of `size` unset slots.
+fn new_memo(size: usize) -> Result<PyObjectRef, PyError> {
+    let mut memo = new_rlist()?;
+    if size > 0 {
+        // `ll_new_items_array` clears a new array, so the added slots are `PY_NULL`.
+        pyre_object::with_roots!(memo => unsafe {
+            rlist::ll_list_resize_ge(memo as *mut RList, size as i64)
+        });
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+        }
+    }
+    Ok(memo)
+}
+
 /// `load_mark` — save the current stack and start a fresh one.
 fn mark(slot: usize) -> Result<(), PyError> {
-    let new = new_stack()?;
+    let new = new_rlist()?;
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(new);
     let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
@@ -974,103 +972,121 @@ fn memoryview_type() -> Result<PyObjectRef, PyError> {
 
 // ── memo helpers ─────────────────────────────────────────────────────
 
-/// `_Unpickler_MemoPut` — store `w_val` at index `i`. A dense index grows the
-/// list (NULL-filling any gap); a sparse index (`i >= len` and `i > len * 2`)
-/// goes into `w_memo_dict` instead.
-fn memo_put(slot: usize, i: i64, w_val: PyObjectRef) {
-    let len = unsafe { pyre_object::listobject::w_list_len(cur(slot).w_memo) } as i64;
-    if i >= len && i > len.saturating_mul(2) {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let _ = pyre_object::gc_roots::pin_root(w_val);
-        let val_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        if unsafe { pyre_object::is_none(cur(slot).w_memo_dict) } {
-            let w_dict = pyre_object::dictmultiobject::w_dict_new();
-            let me = cur(slot);
-            me.w_memo_dict = w_dict;
-            unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-        }
-        let _ = pyre_object::gc_roots::pin_root(cur(slot).w_memo_dict);
-        let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        unsafe {
-            pyre_object::dictmultiobject::w_dict_setitem(
-                pyre_object::gc_roots::shadow_stack_get(dict_slot),
-                i,
-                pyre_object::gc_roots::shadow_stack_get(val_slot),
-            )
-        };
-    } else if i < len {
-        // In-range overwrite: no allocation, so no relocation.
-        unsafe { pyre_object::listobject::w_list_setitem(cur(slot).w_memo, i, w_val) };
+fn memo_size(slot: usize) -> usize {
+    let memo = cur(slot).memo;
+    if memo.is_null() {
+        0
     } else {
-        // Grow. `w_list_append` may collect; pin the value and re-read self/list.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let _ = pyre_object::gc_roots::pin_root(w_val);
-        let val_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        // NULL-fill through index `i` (inclusive). Appending `PY_NULL` forces the
-        // Object strategy, so memoized values keep pointer identity on GET.
-        while (unsafe { pyre_object::listobject::w_list_len(cur(slot).w_memo) } as i64) <= i {
-            unsafe {
-                pyre_object::listobject::w_list_append(cur(slot).w_memo, pyre_object::PY_NULL)
-            };
-        }
-        unsafe {
-            pyre_object::listobject::w_list_setitem(
-                cur(slot).w_memo,
-                i,
-                pyre_object::gc_roots::shadow_stack_get(val_slot),
-            )
-        };
-    }
-    let me = cur(slot);
-    if i >= me.memo_index {
-        me.memo_index = i + 1;
+        unsafe { rlist::ll_length(memo as *mut RList) }
     }
 }
 
-/// `_memo_append` — store `w_val` at the next free slot.
-fn memo_append(slot: usize, w_val: PyObjectRef) {
-    let i = cur(slot).memo_index;
-    memo_put(slot, i, w_val);
+/// `_Unpickler_ResizeMemoList`.
+fn memo_resize(slot: usize, new_size: usize) -> Result<(), PyError> {
+    if cur(slot).memo.is_null() {
+        let memo = new_memo(new_size)?;
+        let me = cur(slot);
+        me.memo = memo;
+        unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+        return Ok(());
+    }
+    // An RList is a GC object of its own; `cur(slot)` keeps it alive, and
+    // `ll_list_resize_ge` roots its argument itself.
+    let memo = cur(slot).memo;
+    unsafe {
+        rlist::ll_list_resize_ge(memo as *mut RList, new_size as i64);
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        Err(pyre_interpreter::runtime_ops::fetch_memory_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn memo_not_found(i: i64) -> PyError {
+    unpickling_error(&format!("Memo value not found at index {i}"))
+}
+
+/// `_Unpickler_MemoPut` — store `w_val` at index `i`. A dense index grows the
+/// list (NULL-filling any gap); a sparse index (`i >= memo_size` and
+/// `i > memo_len * 2`) goes into `w_memo_dict` instead.
+fn memo_put(slot: usize, i: i64, mut w_val: PyObjectRef) -> Result<(), PyError> {
+    if i >= memo_size(slot) as i64 {
+        if i > cur(slot).memo_len.saturating_mul(2) {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let _ = pyre_object::gc_roots::pin_root(w_val);
+            let val_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            if unsafe { pyre_object::is_none(cur(slot).w_memo_dict) } {
+                let w_dict = pyre_object::dictmultiobject::w_dict_new();
+                let me = cur(slot);
+                me.w_memo_dict = w_dict;
+                unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+            }
+            let _ = pyre_object::gc_roots::pin_root(cur(slot).w_memo_dict);
+            let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            unsafe {
+                pyre_object::dictmultiobject::w_dict_setitem(
+                    pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                    i,
+                    pyre_object::gc_roots::shadow_stack_get(val_slot),
+                )
+            };
+            return Ok(());
+        }
+        pyre_object::with_roots!(w_val => memo_resize(
+            slot,
+            std::cmp::max(i.saturating_mul(2), i.saturating_add(1)) as usize,
+        ))?;
+    }
+    let memo = cur(slot).memo as *mut RList;
+    let was_unset = unsafe { rlist::ll_getitem_fast(memo, i as usize) }.is_null();
+    unsafe { rlist::ll_setitem_fast(memo, i as usize, w_val) };
+    if was_unset {
+        cur(slot).memo_len += 1;
+    }
+    Ok(())
+}
+
+/// `load_memoize` — store `w_val` at `memo_len`.
+fn memo_append(slot: usize, w_val: PyObjectRef) -> Result<(), PyError> {
+    memo_put(slot, cur(slot).memo_len, w_val)
 }
 
 fn memo_get(slot: usize, i: i64) -> Result<PyObjectRef, PyError> {
-    // A negative index must not wrap (the list would index from the end); treat
-    // it as absent, matching the prior dict lookup.
+    // A negative index must not wrap; treat it as absent.
     if i < 0 {
-        return Err(unpickling_error(&format!(
-            "Memo value not found at index {i}"
-        )));
+        return Err(memo_not_found(i));
     }
-    match unsafe { pyre_object::listobject::w_list_getitem(cur(slot).w_memo, i) } {
-        Some(v) if !v.is_null() => return Ok(v),
-        _ => {}
+    let size = memo_size(slot);
+    if (i as usize) < size {
+        let v = unsafe { rlist::ll_getitem_fast(cur(slot).memo as *mut RList, i as usize) };
+        if !v.is_null() {
+            return Ok(v);
+        }
     }
-    let w_memo_dict = cur(slot).w_memo_dict;
-    if unsafe { pyre_object::is_none(w_memo_dict) } {
-        return Err(unpickling_error(&format!(
-            "Memo value not found at index {i}"
-        )));
+    if unsafe { pyre_object::is_none(cur(slot).w_memo_dict) } {
+        return Err(memo_not_found(i));
     }
     // `_Unpickler_MemoGet`: box the index, then either migrate a dict entry
-    // into a live list slot or read it in place. `w_int_new` can collect.
+    // into a live slot or read it in place. `w_int_new` can collect.
     let _roots = pyre_object::gc_roots::push_roots();
-    let _ = pyre_object::gc_roots::pin_root(w_memo_dict);
+    let _ = pyre_object::gc_roots::pin_root(cur(slot).w_memo_dict);
     let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let w_key = pyre_object::w_int_new(i);
     let _ = pyre_object::gc_roots::pin_root(w_key);
     let key_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let len = unsafe { pyre_object::listobject::w_list_len(cur(slot).w_memo) } as i64;
+    let size = memo_size(slot);
     let w_memo_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
     let w_key = pyre_object::gc_roots::shadow_stack_get(key_slot);
-    let found = if i < len {
+    let found = if (i as usize) < size {
         match unsafe { pyre_object::dictmultiobject::w_dict_pop_checked(w_memo_dict, w_key) } {
             Ok(Some(v)) => {
                 let _ = pyre_object::gc_roots::pin_root(v);
                 let val_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
                 unsafe {
-                    pyre_object::listobject::w_list_setitem(
-                        cur(slot).w_memo,
-                        i,
+                    rlist::ll_setitem_fast(
+                        cur(slot).memo as *mut RList,
+                        i as usize,
                         pyre_object::gc_roots::shadow_stack_get(val_slot),
                     )
                 };
@@ -1083,67 +1099,17 @@ fn memo_get(slot: usize, i: i64) -> Result<PyObjectRef, PyError> {
     };
     match found {
         Some(v) if !v.is_null() => Ok(v),
-        _ => Err(unpickling_error(&format!(
-            "Memo value not found at index {i}"
-        ))),
+        _ => Err(memo_not_found(i)),
     }
 }
 
-/// Replace the dense memo list. `w_memo_dict` is left as-is:
+/// Replace the dense memo. `w_memo_dict` is left as-is:
 /// `_Unpickler_MemoCleanup` does not touch `memo_dict`. Callers that drop it
 /// (`_pickle_UnpicklerMemoProxy_clear_impl`, `Unpickler_clear`) do so themselves.
-fn memo_replace_dense(slot: usize, w_list: PyObjectRef) {
+fn memo_replace_dense(slot: usize, memo: PyObjectRef) {
     let me = cur(slot);
-    me.w_memo = w_list;
+    me.memo = memo;
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-}
-
-/// Snapshot the source unpickler's dense list, NULL slots included
-/// (`Unpickler_set_memo` proxy branch: `_Unpickler_NewMemo` + `Py_XNewRef`
-/// each `memo[i]`).
-fn memo_copy_dense_list(src_slot: usize) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let w_src = cur(src_slot).w_memo;
-    let _ = pyre_object::gc_roots::pin_root(w_src);
-    let src_memo_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let dst = pyre_object::listobject::w_list_new_empty();
-    let _ = pyre_object::gc_roots::pin_root(dst);
-    let dst_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    if unsafe { pyre_object::is_none(pyre_object::gc_roots::shadow_stack_get(src_memo_slot)) } {
-        return pyre_object::gc_roots::shadow_stack_get(dst_slot);
-    }
-    let len = unsafe {
-        pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(src_memo_slot))
-    } as i64;
-    for i in 0..len {
-        unsafe {
-            pyre_object::listobject::w_list_append(
-                pyre_object::gc_roots::shadow_stack_get(dst_slot),
-                pyre_object::PY_NULL,
-            )
-        };
-        let v = unsafe {
-            pyre_object::listobject::w_list_getitem(
-                pyre_object::gc_roots::shadow_stack_get(src_memo_slot),
-                i,
-            )
-        };
-        if let Some(v) = v
-            && !v.is_null()
-        {
-            let _r = pyre_object::gc_roots::push_roots();
-            let _ = pyre_object::gc_roots::pin_root(v);
-            let v_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            unsafe {
-                pyre_object::listobject::w_list_setitem(
-                    pyre_object::gc_roots::shadow_stack_get(dst_slot),
-                    i,
-                    pyre_object::gc_roots::shadow_stack_get(v_slot),
-                )
-            };
-        }
-    }
-    pyre_object::gc_roots::shadow_stack_get(dst_slot)
 }
 
 /// `Unpickler_set_memo` dict branch: `_Unpickler_NewMemo(PyDict_GET_SIZE)`,
@@ -1158,17 +1124,9 @@ fn memo_assign_from_dict(self_slot: usize, w_mapping: PyObjectRef) -> Result<(),
             mapping_slot,
         ))
     };
-    let new_memo = pyre_object::listobject::w_list_new_empty();
-    let _ = pyre_object::gc_roots::pin_root(new_memo);
+    let replacement = new_memo(n)?;
+    let _ = pyre_object::gc_roots::pin_root(replacement);
     let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    for _ in 0..n {
-        unsafe {
-            pyre_object::listobject::w_list_append(
-                pyre_object::gc_roots::shadow_stack_get(new_slot),
-                pyre_object::PY_NULL,
-            )
-        };
-    }
     let pairs = unsafe {
         pyre_object::dictmultiobject::w_dict_items(pyre_object::gc_roots::shadow_stack_get(
             mapping_slot,
@@ -1194,7 +1152,7 @@ fn memo_assign_from_dict(self_slot: usize, w_mapping: PyObjectRef) -> Result<(),
             self_slot,
             idx,
             pyre_object::gc_roots::shadow_stack_get(base + i + 1),
-        );
+        )?;
     }
     memo_replace_dense(self_slot, pyre_object::gc_roots::shadow_stack_get(new_slot));
     Ok(())
@@ -2070,7 +2028,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         // ── memo ──────────────────────────────────────────────────────
         x if x == op::MEMOIZE => {
             let v = top(slot)?;
-            memo_append(slot, v);
+            memo_append(slot, v)?;
         }
         x if x == op::PUT => {
             let i = read_line_int(slot)?;
@@ -2078,17 +2036,17 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 return Err(PyError::value_error("negative PUT argument"));
             }
             let v = top(slot)?;
-            memo_put(slot, i, v);
+            memo_put(slot, i, v)?;
         }
         x if x == op::BINPUT => {
             let i = read1(slot)? as i64;
             let v = top(slot)?;
-            memo_put(slot, i, v);
+            memo_put(slot, i, v)?;
         }
         x if x == op::LONG_BINPUT => {
             let i = u32::from_le_bytes(read_array(slot)?) as i64;
             let v = top(slot)?;
-            memo_put(slot, i, v);
+            memo_put(slot, i, v)?;
         }
         x if x == op::GET => {
             let i = read_line_int(slot)?;
