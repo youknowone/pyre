@@ -9,6 +9,8 @@
 # every extension type it defines.
 
 import gc
+import inspect
+import types
 
 import cpyext_type_dict as m
 
@@ -157,6 +159,32 @@ for args, want in (
         eq('__new__%r' % (args,), str(exc), want)
     else:
         raise AssertionError('__new__%r did not raise' % (args,))
+
+eq('parts of __new__', m.function_parts(new), (0x82, m.Slotted))
+eq('called through C', type(m.call_function_of(new, m.Bare)) is m.Bare, True)
+eq('__new__ with a keyword', type(new(m.Slotted, x=1)) is m.Slotted, True)
+eq('__new__.__reduce__', new.__reduce__(), (getattr, (m.Slotted, '__new__')))
+eq('__new__.__text_signature__', new.__text_signature__, '($type, *args, **kwargs)')
+eq('__new__.__qualname__', new.__qualname__, 'Slotted.__new__')
+eq('repr of __new__', repr(new).startswith('<built-in method __new__ of type object at '), True)
+eq('signature', str(inspect.signature(m.Slotted)), '(x, /)')
+
+# ── a C function is one of the builtin functions ───────────────────────
+
+for function in new, m.type_dict:
+    label = 'builtin %s' % function.__name__
+    eq('%s isinstance' % label, isinstance(function, types.BuiltinFunctionType), True)
+    eq('%s isbuiltin' % label, inspect.isbuiltin(function), True)
+    module = types.BuiltinFunctionType.__dict__['__module__'].__get__(function)
+    eq('%s module' % label, module, function.__module__)
+
+one, other = m.Slotted(), m.Slotted()
+eq('bound again', one.given == one.given, True)
+eq('hash again', hash(one.given) == hash(one.given), True)
+eq('bound to another', one.given == other.given, False)
+eq('bound to another, !=', one.given != other.given, True)
+eq('another function', one.given == one.both, False)
+eq('another type', one.given == 3, False)
 
 # ── a static method has no receiver ────────────────────────────────────
 

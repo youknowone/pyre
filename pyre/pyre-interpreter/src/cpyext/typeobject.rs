@@ -4240,24 +4240,8 @@ fn keyword_pairs_from_arguments(
     names.iter().copied().zip(values.iter().copied()).collect()
 }
 
-/// `slot_tp_new` — `cls.__new__(cls, *args, **kwds)`.
-fn slot_new(slot: *const c_void, args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let cls = args[0];
-    let (positional, keywords) = split_call(&args[1..]);
-    slot_new_kw(slot, cls, &positional, &keywords)
-}
-
-/// `slot_tp_new` / `W_PyCWrapperObject.descr_call(..., w_self, __args__)`.
-fn slot_new_args(
-    slot: *const c_void,
-    cls: PyObjectRef,
-    args: &crate::argument::Arguments,
-) -> Result<PyObjectRef, crate::PyError> {
-    let keywords = keyword_pairs_from_arguments(args);
-    slot_new_kw(slot, cls, args.args_slice(), &keywords)
-}
-
-fn slot_new_kw(
+/// `tp_new(cls, args, kwds)`.
+fn slot_new(
     slot: *const c_void,
     cls: PyObjectRef,
     positional: &[PyObjectRef],
@@ -5515,17 +5499,134 @@ fn publish_with_args(
     );
 }
 
-/// `add_tp_new_wrapper`.
-fn publish_new(ns: PyObjectRef, slot: *const c_void) {
+/// `tp_new_wrapper`: what the `__new__` entry of a C type calls. The class to
+/// instantiate is the first argument.
+unsafe extern "C" fn tp_new_wrapper(
+    w_self: *mut CPyObject,
+    args: *const *mut CPyObject,
+    nargs: isize,
+    kwnames: *mut CPyObject,
+) -> *mut CPyObject {
+    super::object::result(unsafe { call_tp_new(w_self, args, nargs, kwnames) })
+}
+
+/// # Safety
+/// `args` must hold `nargs` values and one more for every name in `kwnames`.
+unsafe fn call_tp_new(
+    raw_self: *mut CPyObject,
+    args: *const *mut CPyObject,
+    nargs: isize,
+    kwnames: *mut CPyObject,
+) -> Result<PyObjectRef, crate::PyError> {
+    let nargs = nargs.max(0) as usize;
+    let roots = pyre_object::gc_roots::push_roots();
+    let self_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(unsafe { pyobject::from_ref(raw_self) });
+    let names_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(unsafe { pyobject::from_ref(kwnames) });
+    let reload = |slot: usize| pyre_object::gc_roots::shadow_stack_get(slot);
+    let w_self = reload(self_slot);
+    if w_self.is_null() || !unsafe { pyre_object::is_type(w_self) } {
+        return Err(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            "__new__() called with non-type 'self'",
+        ));
+    }
+    let named = match reload(names_slot).is_null() {
+        true => 0,
+        false => unsafe { pyre_object::w_tuple_len(reload(names_slot)) },
+    };
+    let first = pyre_object::gc_roots::shadow_stack_len();
+    for index in 0..nargs + named {
+        let _ = roots.pin_root(unsafe { pyobject::from_ref(*args.add(index)) });
+    }
+    let w_subtype = match nargs {
+        0 => PY_NULL,
+        _ => reload(first),
+    };
+    if !std::ptr::eq(w_subtype, reload(self_slot)) {
+        crate::gateway::tp_new_wrapper_check(reload(self_slot), w_subtype)?;
+    }
+    // The copy can allocate, so the values are read after it.
+    let names = match named {
+        0 => Vec::new(),
+        _ => unsafe { pyre_object::tupleobject::w_tuple_items_copy_as_vec(reload(names_slot)) },
+    };
+    let positional: Vec<PyObjectRef> = (1..nargs).map(|index| reload(first + index)).collect();
+    let keywords: Vec<(PyObjectRef, PyObjectRef)> = names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| (name, reload(first + nargs + index)))
+        .collect();
+    let slot = unsafe { (*(raw_self as *mut CPyTypeObject)).tp_new };
+    slot_new(slot, reload(first), &positional, &keywords)
+}
+
+struct NewMethodDef(super::methodobject::CPyMethodDef);
+
+// Safety: the row is never written, and its pointers name statics.
+unsafe impl Sync for NewMethodDef {}
+
+/// `get_new_method_def`.
+// [3.15-spec] `get_new_method_def` declares `METH_VARARGS | METH_KEYWORDS` and
+// a doc without a signature. `tp_new_methoddef` is a `METH_FASTCALL` row, and
+// `PyCFunction_GetFlags` and `__text_signature__` answer from it. The
+// `function_parts` case of `cpyext/test_type_dict.py`, measured on 3.15t,
+// requires both. No JIT hint reads the row.
+static NEW_METHOD_DEF: NewMethodDef = NewMethodDef(super::methodobject::CPyMethodDef {
+    ml_name: c"__new__".as_ptr(),
+    ml_meth: tp_new_wrapper as *const c_void,
+    ml_flags: super::methodobject::MethFlags::METH_FASTCALL
+        .union(super::methodobject::MethFlags::METH_KEYWORDS),
+    ml_doc: c"__new__($type, *args, **kwargs)\n--\n\nCreate and return a new object.  See help(type) for accurate signature.".as_ptr(),
+});
+
+/// `is_tp_new_wrapper`.
+fn is_tp_new_wrapper(ml: *mut super::methodobject::CPyMethodDef) -> bool {
+    std::ptr::eq(ml, &raw const NEW_METHOD_DEF.0)
+}
+
+/// The type whose `tp_new` the `__new__` entry `w_func` calls, null for any
+/// other object. Elidable: `stamp_objclass` writes it once, before the type is
+/// published.
+#[inline(never)]
+#[majit_macros::elidable]
+pub(crate) fn tp_new_wrapper_self(w_func: PyObjectRef) -> PyObjectRef {
+    match super::methodobject::W_PyCFunctionObject::from_obj(w_func) {
+        Some(function) if is_tp_new_wrapper(function.ml) => function.w_self,
+        _ => PY_NULL,
+    }
+}
+
+/// `add_tp_new_wrapper`. The type does not exist yet: `stamp_objclass` makes it
+/// the `__self__`.
+fn publish_new(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     if holds(ns, "__new__") {
         return;
     }
-    let wrapper = Box::leak(Box::new(crate::gateway::WrapperCall {
-        slot,
-        call: slot_new,
-        call_args: Some(slot_new_args),
-    }));
-    store(ns, "__new__", crate::gateway::make_new_over_slot(wrapper));
+    let roots = pyre_object::gc_roots::push_roots();
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(ns);
+    let full_name = type_name_of(tp);
+    let class = full_name
+        .rsplit_once('.')
+        .map_or(&*full_name, |(_, class)| class);
+    let w_qualname = pyre_object::w_str_new_managed(&format!("{class}.__new__"));
+    let made = super::methodobject::new_pycfunction_in_class(
+        (&raw const NEW_METHOD_DEF.0).cast_mut(),
+        PY_NULL,
+        pyre_object::w_none(),
+        None,
+        Some(w_qualname),
+    );
+    match made {
+        Ok(function) => store(
+            pyre_object::gc_roots::shadow_stack_get(ns_slot),
+            "__new__",
+            function,
+        ),
+        Err(error) => super::pyerrors::set_pending_error(error),
+    }
 }
 
 /// What a type takes from its best base alone: the constructor, sizes, offsets
@@ -5692,7 +5793,7 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     // `declares_tp_new` answers for it.
     let tp_new = unsafe { (*tp).tp_new };
     if declares_tp_new(tp) && !tp_new.is_null() && !is_interpreter_slot(tp_new) {
-        publish_new(reload(), tp_new);
+        publish_new(reload(), tp);
     }
     let scalars: [(
         &'static str,
@@ -6224,6 +6325,11 @@ fn stamp_objclass_field(descriptor: PyObjectRef, w_type: PyObjectRef) {
         && getset.w_type.is_null()
     {
         getset.w_type = w_type;
+    } else if let Some(function) = super::methodobject::W_PyCFunctionObject::from_obj(descriptor)
+        && is_tp_new_wrapper(function.ml)
+        && function.w_self.is_null()
+    {
+        function.w_self = w_type;
     } else {
         return;
     }
@@ -6268,6 +6374,7 @@ fn stamp_objclass(w_type: PyObjectRef, tp: *mut CPyTypeObject) {
             (*getset.offset(index)).name
         }));
     }
+    names.push("__new__".to_owned());
     for name in names {
         let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
         if let Some(descriptor) =

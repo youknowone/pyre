@@ -19147,6 +19147,16 @@ pub(crate) unsafe fn direct_member_get(member: PyObjectRef, obj: PyObjectRef) ->
             })
         }
         pyre_object::MEMBER_FUNCTION_MODULE => {
+            #[cfg(all(
+                feature = "cpyext",
+                not(feature = "sandbox"),
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            {
+                if let Some(value) = crate::cpyext::methodobject::carrier_module(obj) {
+                    return Ok(value);
+                }
+            }
             if unsafe { pyre_object::function::is_method(obj) } {
                 let value = unsafe { pyre_object::function::w_method_get_module(obj) };
                 Ok(if value.is_null() {
@@ -19483,6 +19493,16 @@ pub(crate) unsafe fn direct_member_set(
             Ok(pyre_object::w_none())
         }
         pyre_object::MEMBER_FUNCTION_MODULE => {
+            #[cfg(all(
+                feature = "cpyext",
+                not(feature = "sandbox"),
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            {
+                if crate::cpyext::methodobject::set_carrier_module(obj, value) {
+                    return Ok(pyre_object::w_none());
+                }
+            }
             if unsafe { pyre_object::function::is_method(obj) } {
                 unsafe { pyre_object::function::w_method_set_module(obj, value) };
             } else if unsafe {
@@ -19640,6 +19660,16 @@ pub(crate) unsafe fn direct_member_delete(
             Ok(pyre_object::w_none())
         }
         pyre_object::MEMBER_FUNCTION_MODULE => {
+            #[cfg(all(
+                feature = "cpyext",
+                not(feature = "sandbox"),
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            {
+                if crate::cpyext::methodobject::set_carrier_module(obj, pyre_object::w_none()) {
+                    return Ok(pyre_object::w_none());
+                }
+            }
             if unsafe { pyre_object::function::is_method(obj) } {
                 unsafe { pyre_object::function::w_method_set_module(obj, pyre_object::w_none()) };
             } else if unsafe {

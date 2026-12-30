@@ -1757,7 +1757,10 @@ pub unsafe fn builtin_code_set_new_self(obj: PyObjectRef, w_type: PyObjectRef) {
 ///
 /// Looked inside like `check_user_subclass`: the answer folds on the trace,
 /// and only the refusal is an opaque call.
-fn tp_new_wrapper_check(new_self: PyObjectRef, cls: PyObjectRef) -> Result<(), crate::PyError> {
+pub(crate) fn tp_new_wrapper_check(
+    new_self: PyObjectRef,
+    cls: PyObjectRef,
+) -> Result<(), crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = roots.pin_roots(&[new_self, cls]);
     let cls_slot = self_slot + 1;
@@ -3270,28 +3273,12 @@ pub fn make_wrapper_over_slot(
     arity: u16,
     wrapper: &'static WrapperCall,
 ) -> PyObjectRef {
-    let code = wrapper_code(name, arity, wrapper);
-    crate::function_new_with_fixed_code(code as *const (), name.to_string(), pyre_object::PY_NULL)
-}
-
-/// [`make_wrapper_over_slot`] for `tp_new`: `add_tp_new_wrapper` stores a
-/// `builtin_function_or_method`, which binds no receiver.
-pub fn make_new_over_slot(wrapper: &'static WrapperCall) -> PyObjectRef {
-    let code = wrapper_code("__new__", HOPELESS, wrapper);
-    crate::function_new_builtin(
-        code as *const (),
-        "__new__".to_string(),
-        pyre_object::PY_NULL,
-    )
-}
-
-fn wrapper_code(name: &'static str, arity: u16, wrapper: &'static WrapperCall) -> PyObjectRef {
     let code = match arity <= 4 {
         true => builtin_code_new_with_arity(name, wrapper_without_a_slot, arity),
         false => builtin_code_new(name, wrapper_without_a_slot),
     };
     unsafe { (*(code as *mut BuiltinCode)).wrapper = wrapper };
-    code
+    crate::function_new_with_fixed_code(code as *const (), name.to_string(), pyre_object::PY_NULL)
 }
 
 /// Fixed-arity builtin carrying the app-visible docstring that PyPy normally

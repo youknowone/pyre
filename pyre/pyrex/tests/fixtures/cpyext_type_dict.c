@@ -332,12 +332,50 @@ static int supply_dict(PyTypeObject *type)
     return 0;
 }
 
+/* What the three accessors answer for a C function: that it is one, its flags
+   and its receiver. */
+static PyObject *function_parts(PyObject *self, PyObject *function)
+{
+    PyObject *receiver;
+    int flags;
+    (void)self;
+    if (!PyCFunction_Check(function)) {
+        Py_RETURN_NONE;
+    }
+    flags = PyCFunction_GetFlags(function);
+    if (flags == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    receiver = PyCFunction_GetSelf(function);
+    return Py_BuildValue("(iO)", flags, receiver ? receiver : Py_None);
+}
+
+/* Calls the function behind `function` itself, with `argument` alone. */
+static PyObject *call_function_of(PyObject *self, PyObject *args)
+{
+    PyObject *function;
+    PyObject *argument;
+    PyCFunction call;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OO", &function, &argument)) {
+        return NULL;
+    }
+    call = PyCFunction_GetFunction(function);
+    if (call == NULL) {
+        return NULL;
+    }
+    return ((_PyCFunctionFastWithKeywords)(void (*)(void))call)(
+        PyCFunction_GetSelf(function), &argument, 1, NULL);
+}
+
 static PyMethodDef methods[] = {
     {"type_dict", type_dict, METH_O, NULL},
     {"declares", declares, METH_VARARGS, NULL},
     {"set_on_type_dict", set_on_type_dict, METH_VARARGS, NULL},
     {"del_from_type_dict", del_from_type_dict, METH_VARARGS, NULL},
     {"rename_on_type_dict", rename_on_type_dict, METH_VARARGS, NULL},
+    {"function_parts", function_parts, METH_O, NULL},
+    {"call_function_of", call_function_of, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static int type_dict_exec(PyObject *module)
