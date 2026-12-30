@@ -2459,8 +2459,12 @@ where
         };
         let _item_roots = crate::gc_roots::push_roots();
         let key = strategy.pin_key(key);
+        let wrapped = unsafe { strategy.wrap(key) };
+        if wrapped.is_null() && crate::gc_hook::gc_alloc_failed_pending() {
+            return Err(SetUpdateError::Memory);
+        }
         let item_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(unsafe { strategy.wrap(key) });
+        let _ = crate::gc_roots::pin_root(wrapped);
         let other = crate::gc_roots::shadow_stack_get(other_slot);
         let item = crate::gc_roots::shadow_stack_get(item_slot);
         if unsafe {
@@ -2603,6 +2607,9 @@ unsafe fn symmetric_difference_wrapped_other_side(
             .strategy
             .key_at(other, slot);
         if item.is_null() {
+            if crate::gc_hook::gc_alloc_failed_pending() {
+                return Err(SetUpdateError::Memory);
+            }
             break;
         }
         let _item_roots = crate::gc_roots::push_roots();
@@ -2659,8 +2666,12 @@ where
         };
         let _item_roots = crate::gc_roots::push_roots();
         let key = strategy.pin_key(key);
+        let wrapped = unsafe { strategy.wrap(key) };
+        if wrapped.is_null() && crate::gc_hook::gc_alloc_failed_pending() {
+            return Err(SetUpdateError::Memory);
+        }
         let item_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(unsafe { strategy.wrap(key) });
+        let _ = crate::gc_roots::pin_root(wrapped);
         let other = crate::gc_roots::shadow_stack_get(other_slot);
         let item = crate::gc_roots::shadow_stack_get(item_slot);
         if !unsafe {
@@ -6559,15 +6570,26 @@ unsafe fn object_symmetric_difference_wrapped(
     Ok((result_box, len))
 }
 
-/// Insert a key with a known digest into a caller-pinned `ObjectSetStrategy`
-/// result storage box.
-unsafe fn insert_key_into_result_storage(
+fn insert_key_into_result_storage_status_iff(
     items: *mut SetItemsStorage,
-    key: crate::dictmultiobject::ObjectKey,
+    key: PyObjectRef,
+    _hash: i64,
+) -> bool {
+    majit_rlib::jit::isvirtual(unsafe { &*items }) && majit_rlib::jit::isconstant(&key)
+}
+
+/// `rordereddict.py ll_dict_setitem_with_hash` (`ll_dict_lookup` +
+/// `_ll_dict_setitem_lookup_done`) for a caller-pinned detached
+/// `ObjectSetStrategy` result box:
+/// `look_inside_iff(isvirtual(d) and isconstant(key))`.
+#[majit_macros::look_inside_iff(insert_key_into_result_storage_status_iff)]
+unsafe fn insert_key_into_result_storage_status(
+    items: *mut SetItemsStorage,
+    key: PyObjectRef,
     hash: i64,
-) -> Result<(), SetUpdateError> {
+) -> isize {
     let _roots = crate::gc_roots::push_roots();
-    let key_slot = crate::gc_roots::pin_roots(&[key.0]);
+    let key_slot = crate::gc_roots::pin_roots(&[key]);
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
     if let Some(result) = callback_free_set_op(|| {
         let entries = &mut *items;
@@ -6583,26 +6605,47 @@ unsafe fn insert_key_into_result_storage(
         entries.setitem_with_hash(hash as u64, live_key, ());
         true
     }) {
-        if result.map_err(SetUpdateError::Key)? {
+        let inserted = match result {
+            Ok(inserted) => inserted,
+            Err(_) => return SET_INSERT_KEY_ERROR,
+        };
+        if inserted {
             if crate::gc_hook::gc_alloc_failed_pending() {
-                return Err(SetUpdateError::Memory);
+                return SET_INSERT_MEMORY;
             }
             set_items_write_barrier(items);
         }
-        return Ok(());
+        return SET_INSERT_OK;
     }
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
-    let (found, key) = scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_STORE)
-        .map_err(SetUpdateError::Key)?;
+    let (found, key) =
+        match scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_STORE) {
+            Ok(pair) => pair,
+            Err(_) => return SET_INSERT_KEY_ERROR,
+        };
     if found.is_some() {
-        return Ok(());
+        return SET_INSERT_OK;
     }
     crate::rordereddict::ll_dict_setitem_lookup_done(&mut *items, hash as u64, -1, key, ());
     if crate::gc_hook::gc_alloc_failed_pending() {
-        return Err(SetUpdateError::Memory);
+        return SET_INSERT_MEMORY;
     }
     set_items_write_barrier(items);
-    Ok(())
+    SET_INSERT_OK
+}
+
+/// Insert a key with a known digest into a caller-pinned `ObjectSetStrategy`
+/// result storage box.
+unsafe fn insert_key_into_result_storage(
+    items: *mut SetItemsStorage,
+    key: crate::dictmultiobject::ObjectKey,
+    hash: i64,
+) -> Result<(), SetUpdateError> {
+    match insert_key_into_result_storage_status(items, key.0, hash) {
+        SET_INSERT_OK => Ok(()),
+        SET_INSERT_KEY_ERROR => Err(SetUpdateError::Key(crate::dictmultiobject::DictKeyError)),
+        _ => Err(SetUpdateError::Memory),
+    }
 }
 
 /// `AbstractUnwrappedSetStrategy._intersect_unwrapped` on `ObjectSetStrategy`.

@@ -35346,6 +35346,9 @@ fn set_op_inplace_sub(
     }
     set_inplace_self(args, set_method_difference_update)
 }
+/// `setobject.py W_SetObject.descr_inplace_and` — calls `intersect_update`
+/// directly instead of routing through the public `intersection_update`
+/// method so a subclass `__len__` override is not invoked.
 fn set_op_inplace_and(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
@@ -35353,7 +35356,13 @@ fn set_op_inplace_and(
     if set_op_requires_set(args) {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_inplace_self(args, set_method_intersection_update)
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    set_intersect_update(
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+    )?;
+    Ok(pyre_object::gc_roots::shadow_stack_get(base))
 }
 fn set_op_inplace_or(
     args: &[pyre_object::PyObjectRef],
