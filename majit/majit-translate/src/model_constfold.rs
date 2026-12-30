@@ -22,6 +22,7 @@
 //!   expect the block that the front ends at each call.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::codewriter::call::array_of_lltype_identity_for;
 use crate::flowspace::model::{ConstValue, Constant, Variable};
@@ -65,6 +66,14 @@ fn defined_type(value: &ConstValue) -> Option<LowLevelType> {
     }
 }
 
+/// `v.concretetype`, or None if it is not known.  The front stamps every result
+/// of the int bank as `ConcreteType::Signed`, whatever the operation gives, so
+/// a Signed says nothing: the operation has the type then.
+fn lowleveltype(v: &Variable) -> Option<LowLevelType> {
+    v.concretetype()
+        .filter(|concretetype| *concretetype != LowLevelType::Signed)
+}
+
 /// How the case of a switch on a variable of type `concretetype` is held.
 fn foldable_type(concretetype: &LowLevelType) -> Option<ValueType> {
     match concretetype {
@@ -90,9 +99,10 @@ fn constant_op(value: &ConstValue) -> OpKind {
 }
 
 /// `Constant(value, v.concretetype)`, or None if that type has no such value.
-/// Before the rtyper sets the type of `v`, it is [`defined_type`].
+/// Where [`lowleveltype`] does not know the type of `v`, it is
+/// [`defined_type`].
 fn constant_arg(v: &Variable, value: &ConstValue) -> Option<LinkArg> {
-    let concretetype = v.concretetype().or_else(|| defined_type(value))?;
+    let concretetype = lowleveltype(v).or_else(|| defined_type(value))?;
     let value = match &concretetype {
         LowLevelType::Number(n) => rint_new(n._type, value.python_int_eq_key()?).ok()?,
         _ => value.clone(),
@@ -187,28 +197,35 @@ fn fold_binary(op: &str, lhs: ConstValue, rhs: ConstValue) -> Option<ConstValue>
     Some(result)
 }
 
-/// The evaluation step of `fold_op_list`: the result of `kind` when every
+/// The evaluation step of `fold_op_list`: the result of `op` when every
 /// operand is a constant.
 fn fold_op(
-    kind: &OpKind,
+    op: &SpaceOperation,
     value_of: impl Fn(&Variable) -> Option<ConstValue>,
 ) -> Option<ConstValue> {
-    let (result, result_ty) = match kind {
+    let (result, result_ty) = match &op.kind {
         OpKind::ConstBool(flag) => return Some(ConstValue::Bool(*flag)),
         OpKind::ConstInt(n) => return Some(ConstValue::Int(*n)),
         OpKind::ConstUInt(n) => return Some(ConstValue::UInt(*n)),
-        OpKind::UnaryOp { op, operand, .. } if op == "same_as" => return value_of(operand),
         OpKind::UnaryOp {
-            op,
+            op: opname,
+            operand,
+            ..
+        } if opname == "same_as" => return enforce(op, value_of(operand)?),
+        OpKind::UnaryOp {
+            op: opname,
             operand,
             result_ty,
-        } => (fold_unary(op, value_of(operand)?)?, result_ty),
+        } => (fold_unary(opname, value_of(operand)?)?, result_ty),
         OpKind::BinOp {
-            op,
+            op: opname,
             lhs,
             rhs,
             result_ty,
-        } => (fold_binary(op, value_of(lhs)?, value_of(rhs)?)?, result_ty),
+        } => (
+            fold_binary(opname, value_of(lhs)?, value_of(rhs)?)?,
+            result_ty,
+        ),
         _ => return None,
     };
     let typed = match result_ty {
@@ -219,7 +236,17 @@ fn fold_op(
         ValueType::Unsigned => matches!(result, ConstValue::UInt(_)),
         _ => false,
     };
-    typed.then_some(result)
+    typed.then(|| enforce(op, result))?
+}
+
+/// `op(RESTYPE, *args)` ends with `lltype.enforce(RESTYPE, value)`: no fold for
+/// an operation whose result has another type, as far as [`lowleveltype`] knows
+/// it.
+fn enforce(op: &SpaceOperation, value: ConstValue) -> Option<ConstValue> {
+    match op.result.as_ref().and_then(lowleveltype) {
+        Some(concretetype) => foldable(&Constant::with_concretetype(value, concretetype)),
+        None => Some(value),
+    }
 }
 
 /// What `fold_ovf_op` says about an operation on constants.
@@ -228,15 +255,21 @@ enum FoldedOvf {
     AlwaysOverflows,
 }
 
-/// `fold_ovf_op`, or None if `kind` is not an `_ovf` operation on constants.
+/// `fold_ovf_op`, or None if `op` is not an `_ovf` operation on constants.
 fn fold_ovf_op(
-    kind: &OpKind,
+    op: &SpaceOperation,
     value_of: impl Fn(&Variable) -> Option<ConstValue>,
 ) -> Option<FoldedOvf> {
-    let OpKind::BinOp { op, lhs, rhs, .. } = kind else {
+    let OpKind::BinOp {
+        op: opname,
+        lhs,
+        rhs,
+        ..
+    } = &op.kind
+    else {
         return None;
     };
-    let ovfcheck = match op.as_str() {
+    let ovfcheck = match opname.as_str() {
         "add_ovf" => i64::checked_add,
         "sub_ovf" => i64::checked_sub,
         "mul_ovf" => i64::checked_mul,
@@ -246,7 +279,7 @@ fn fold_ovf_op(
         return None;
     };
     Some(match ovfcheck(a, b) {
-        Some(n) => FoldedOvf::Result(ConstValue::Int(n)),
+        Some(n) => FoldedOvf::Result(enforce(op, ConstValue::Int(n))?),
         None => FoldedOvf::AlwaysOverflows,
     })
 }
@@ -275,9 +308,9 @@ fn exit_for_ovf(block: &Block, folded: &FoldedOvf) -> Option<usize> {
     }
 }
 
-/// `vexit.concretetype`.  Before the rtyper sets it, the type is that of the
-/// operation that defines `vexit`, or of what all links into `block` pass for
-/// it.  None if it is not a type of a foldable constant.
+/// `vexit.concretetype`.  Where [`lowleveltype`] does not know it, the type is
+/// that of the operation that defines `vexit`, or of what all links into
+/// `block` pass for it.  None if it is not a type of a foldable constant.
 fn exitswitch_type(
     graph: &FunctionGraph,
     entries: &[Vec<(BlockId, usize)>],
@@ -296,8 +329,9 @@ fn exitswitch_type(
             .operations
             .iter()
             .find(|op| op.result.as_ref() == Some(&v));
+        let concretetype = lowleveltype(&v);
         let ty = match defined.map(|op| &op.kind) {
-            _ if v.has_concretetype() => foldable_type(&v.concretetype()?)?,
+            _ if concretetype.is_some() => foldable_type(&concretetype?)?,
             Some(OpKind::UnaryOp { op, .. }) if op == "bool" => ValueType::Bool,
             Some(OpKind::BinOp { op, .. })
                 if matches!(op.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "is_") =>
@@ -396,7 +430,7 @@ fn fold_block(
     for op in &mut graph.block_mut(block).operations {
         if let Some(result) = &op.result
             && !known.contains_key(result)
-            && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
+            && let Some(value) = fold_op(op, |v| known.get(v).cloned())
         {
             let constant = constant_op(&value);
             if op.kind != constant {
@@ -547,7 +581,7 @@ fn known_constants(graph: &FunctionGraph) -> KnownConstants {
             for op in &block.operations {
                 if let Some(result) = &op.result
                     && !known.contains_key(result)
-                    && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
+                    && let Some(value) = fold_op(op, |v| known.get(v).cloned())
                 {
                     known.insert(result.clone(), value);
                 }
@@ -744,7 +778,7 @@ fn fold_ovf_exit(
     let Some(op) = block.operations.last() else {
         return false;
     };
-    let Some(folded) = fold_ovf_op(&op.kind, |v| known.get(v).cloned()) else {
+    let Some(folded) = fold_ovf_op(op, |v| known.get(v).cloned()) else {
         return false;
     };
     let Some(exit) = exit_for_ovf(block, &folded) else {
@@ -828,7 +862,11 @@ fn complete_constants(
     let inputargs = &graph.block(link.target).inputargs;
     for (v1, v2) in link.args.iter().zip(inputargs) {
         let constant = constants.entry(v2.clone()).or_insert_with(|| v1.clone());
-        assert_eq!(constant, v1);
+        // `assert constants[v2] is v1`
+        assert!(match (&*constant, v1) {
+            (LinkArg::Const(c1), LinkArg::Const(c2)) => Rc::ptr_eq(c1, c2),
+            (v, v1) => v == v1,
+        });
     }
 }
 
@@ -876,7 +914,7 @@ fn prepare_constant_fold_link(
         // it folds nothing.
         let value = known.get(result).cloned().or_else(|| {
             let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
-            fold_op(&op.kind, value_of)
+            fold_op(op, value_of)
         });
         let Some((value, constant)) =
             value.and_then(|value| constant_arg(result, &value).map(|constant| (value, constant)))
@@ -902,10 +940,10 @@ fn prepare_constant_fold_link(
         }
         (_, Some(op)) => {
             let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
-            let (exit, value) = match fold_op(&op.kind, value_of) {
+            let (exit, value) = match fold_op(op, value_of) {
                 Some(value) => (exit_for_folded(block)?, Some(value)),
                 None => {
-                    let folded = fold_ovf_op(&op.kind, value_of)?;
+                    let folded = fold_ovf_op(op, value_of)?;
                     let exit = exit_for_ovf(block, &folded)?;
                     match folded {
                         FoldedOvf::Result(value) => (exit, Some(value)),
@@ -2106,7 +2144,6 @@ mod tests {
         assert_eq!(switched_field(ValueType::Unsigned, None), uint);
         for ty in [ValueType::Unknown, ValueType::Int] {
             for (concretetype, constant) in [
-                (LowLevelType::Signed, &int),
                 (LowLevelType::SignedLongLong, &int),
                 (LowLevelType::Unsigned, &uint),
                 (LowLevelType::UnsignedLongLong, &uint),
@@ -2116,6 +2153,14 @@ mod tests {
             ] {
                 assert_eq!(switched_field(ty.clone(), Some(concretetype)), *constant);
             }
+        }
+        // The int bank of the front.
+        for (ty, constant) in [
+            (ValueType::Int, &int),
+            (ValueType::Unsigned, &uint),
+            (ValueType::Unknown, &None),
+        ] {
+            assert_eq!(switched_field(ty, Some(LowLevelType::Signed)), *constant);
         }
         // Without a type there is no `Constant(llexitcase, concretetype)`.
         assert_eq!(switched_field(ValueType::Unknown, None), None);
@@ -2142,6 +2187,27 @@ mod tests {
         let byte = constant((*rffi::UCHAR).clone(), ConstValue::UInt(3));
         assert_eq!(byte, Some(rint_new(uchar._type, 3).unwrap()));
         assert_eq!(constant(LowLevelType::Float, ConstValue::Int(3)), None);
+    }
+
+    /// `lltype.enforce(UCHAR, 400)` raises, so the block and its links do not
+    /// get different values for the sum.
+    #[test]
+    fn a_result_of_another_type_is_not_folded() {
+        let sum_is_known = |concretetype: Option<LowLevelType>| {
+            let mut graph = FunctionGraph::new("sum");
+            let entry = graph.startblock;
+            let operand = push(&mut graph, entry, OpKind::ConstUInt(200));
+            let sum = binop("add", &operand, &operand, ValueType::Unsigned);
+            let sum = push(&mut graph, entry, sum);
+            sum.set_concretetype(concretetype);
+            known_constants(&graph).get(&sum).cloned()
+        };
+        let folded = Some(ConstValue::UInt(400));
+        assert_eq!(sum_is_known(None), folded);
+        assert_eq!(sum_is_known(Some(LowLevelType::Unsigned)), folded);
+        // The int bank of the front.
+        assert_eq!(sum_is_known(Some(LowLevelType::Signed)), folded);
+        assert_eq!(sum_is_known(Some((*rffi::UCHAR).clone())), None);
     }
 
     /// `same_as [Constant(3, UCHAR)]` keeps the type.  No operation here does,
