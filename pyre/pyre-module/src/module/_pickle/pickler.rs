@@ -2526,22 +2526,22 @@ fn pinned_get(slot: usize, i: usize) -> PyObjectRef {
     unsafe { pyre_object::listobject::w_list_getitem(list, i as i64) }.unwrap()
 }
 
-/// Advance the iterator pinned at `iter_slot`. A yielded object is pinned
-/// before returning because `_batch_appends` fetches its second item before
+/// Advance the iterator pinned at `iter_slot`. A yielded object is stored in
+/// `item_slot` because `_batch_appends` fetches its second item before
 /// saving the first, exactly like `interp_pickle.py`; the first save
 /// may run arbitrary Python and remove the second item from the source list.
-fn pinned_iter_next(iter_slot: usize) -> Result<Option<usize>, PyError> {
+fn pinned_iter_next(iter_slot: usize, item_slot: usize) -> Result<bool, PyError> {
     let next_item =
         pyre_interpreter::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(iter_slot));
     let err = match next_item {
         Ok(item) => {
-            let _ = pyre_object::gc_roots::pin_root(item);
-            return Ok(Some(pyre_object::gc_roots::shadow_stack_len() - 1));
+            pyre_object::gc_roots::shadow_stack_set(item_slot, item);
+            return Ok(true);
         }
         Err(e) => e,
     };
     let (stop, err) = err.matches_stop_iteration_keep();
-    if stop { Ok(None) } else { Err(err) }
+    if stop { Ok(false) } else { Err(err) }
 }
 
 /// Snapshot the iterable pinned at `source_slot` into a GC-walked list.
@@ -2627,40 +2627,37 @@ fn batch_appends(
 
     // `_batch_appends` keeps `w_it` as a local of this operation.
     // `ShadowStackFrameworkGCTransformer.push_roots` already covers the
-    // caller's live set; pin the iterator there. The inner batch bracket
-    // matches locals that die at the end of a batch.
+    // caller's live set; pin the iterator there.
     let w_iter =
         pyre_interpreter::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
     let _ = pyre_object::gc_roots::pin_root(w_iter);
     let iter_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    // The two slots are the locals `w_firstitem` and `w_item`.
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let first_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let mut index = 0usize;
 
     loop {
-        // Keep at most one batch of yielded items pinned. The iterator itself
-        // is below this guard and remains pinned for the whole function.
-        let _batch_roots = pyre_object::gc_roots::push_roots();
-        let first_slot = match pinned_iter_next(iter_slot)? {
-            Some(slot) => slot,
-            None => return Ok(()),
-        };
-        let mut item_slot = match pinned_iter_next(iter_slot)? {
-            Some(slot) => slot,
-            None => {
-                if let Err(err) = save(
-                    ctx,
-                    buf,
-                    pyre_object::gc_roots::shadow_stack_get(first_slot),
-                ) {
-                    return Err(add_reduce_note(
-                        err,
-                        obj_slot,
-                        rustpython_wtf8::Wtf8::new(format!("item {index}").as_str()),
-                    ));
-                }
-                buf.push(op::APPEND);
-                return Ok(());
+        if !pinned_iter_next(iter_slot, first_slot)? {
+            return Ok(());
+        }
+        if !pinned_iter_next(iter_slot, item_slot)? {
+            if let Err(err) = save(
+                ctx,
+                buf,
+                pyre_object::gc_roots::shadow_stack_get(first_slot),
+            ) {
+                return Err(add_reduce_note(
+                    err,
+                    obj_slot,
+                    rustpython_wtf8::Wtf8::new(format!("item {index}").as_str()),
+                ));
             }
-        };
+            buf.push(op::APPEND);
+            return Ok(());
+        }
 
         buf.push(op::MARK);
         if let Err(err) = save(
@@ -2689,38 +2686,21 @@ fn batch_appends(
             if count == BATCHSIZE {
                 break;
             }
-            item_slot = match pinned_iter_next(iter_slot)? {
-                Some(slot) => slot,
-                None => {
-                    buf.push(op::APPENDS);
-                    return Ok(());
-                }
-            };
+            if !pinned_iter_next(iter_slot, item_slot)? {
+                buf.push(op::APPENDS);
+                return Ok(());
+            }
         }
         buf.push(op::APPENDS);
     }
 }
 
-/// Advance a dict-items iterator and pin its unpacked `(key, value)` pair in a
-/// two-element GC-walked list.
-fn pinned_pair_next(iter_slot: usize) -> Result<Option<usize>, PyError> {
-    let next_item =
-        pyre_interpreter::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(iter_slot));
-    let mut stop_err = None;
-    let item = match next_item {
-        Ok(item) => Some(item),
-        Err(e) => {
-            stop_err = Some(e);
-            None
-        }
-    };
-    if let Some(e) = stop_err {
-        let (stop, e) = e.matches_stop_iteration_keep();
-        return if stop { Ok(None) } else { Err(e) };
+/// Advance a dict-items iterator into `item_slot`. The pair stays the
+/// 2-tuple the items iterator returned (`interp_pickle.py _batch_setitems`).
+fn pinned_pair_next(iter_slot: usize, item_slot: usize) -> Result<bool, PyError> {
+    if !pinned_iter_next(iter_slot, item_slot)? {
+        return Ok(false);
     }
-    let item = item.unwrap();
-    let _ = pyre_object::gc_roots::pin_root(item);
-    let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let item = pyre_object::gc_roots::shadow_stack_get(item_slot);
     if !unsafe { pyre_object::is_tuple(item) }
         || unsafe { pyre_object::tupleobject::w_tuple_len(item) } != 2
@@ -2729,11 +2709,7 @@ fn pinned_pair_next(iter_slot: usize) -> Result<Option<usize>, PyError> {
             "dict items iterator must return 2-tuples",
         ));
     }
-    let pair = vec![
-        unsafe { pyre_object::tupleobject::w_tuple_getitem(item, 0) }.unwrap(),
-        unsafe { pyre_object::tupleobject::w_tuple_getitem(item, 1) }.unwrap(),
-    ];
-    Ok(Some(pin_items(pair)))
+    Ok(true)
 }
 
 /// Save one `(key, value)` item and attach pickle.py's value context. Keys are
@@ -2745,8 +2721,28 @@ fn save_pair(
     pair_slot: usize,
     obj_slot: Option<usize>,
 ) -> Result<(), PyError> {
-    save(ctx, buf, pinned_get(pair_slot, 0))?;
-    match save(ctx, buf, pinned_get(pair_slot, 1)) {
+    save(
+        ctx,
+        buf,
+        unsafe {
+            pyre_object::tupleobject::w_tuple_getitem(
+                pyre_object::gc_roots::shadow_stack_get(pair_slot),
+                0,
+            )
+        }
+        .unwrap(),
+    )?;
+    match save(
+        ctx,
+        buf,
+        unsafe {
+            pyre_object::tupleobject::w_tuple_getitem(
+                pyre_object::gc_roots::shadow_stack_get(pair_slot),
+                1,
+            )
+        }
+        .unwrap(),
+    ) {
         Ok(()) => Ok(()),
         Err(err) => {
             // pickle.py only invokes the key's arbitrary __repr__ while
@@ -2755,8 +2751,15 @@ fn save_pair(
             let _roots = pyre_object::gc_roots::push_roots();
             let mut err = err;
             let slot = err.pin(&_roots);
-            let key_repr =
-                unsafe { pyre_interpreter::display::py_repr_wtf8(pinned_get(pair_slot, 0)) };
+            let key_repr = unsafe {
+                pyre_interpreter::display::py_repr_wtf8(
+                    pyre_object::tupleobject::w_tuple_getitem(
+                        pyre_object::gc_roots::shadow_stack_get(pair_slot),
+                        0,
+                    )
+                    .unwrap(),
+                )
+            };
             err.reload(&_roots, slot);
             let key_repr = key_repr?;
             Err(add_reduce_note(
@@ -2782,12 +2785,16 @@ fn batch_setitems(
     let _roots = pyre_object::gc_roots::push_roots();
     // `_batch_setitems` keeps `w_it` as a local of this operation.
     // `ShadowStackFrameworkGCTransformer.push_roots` already covers the
-    // caller's live set; pin the iterator there. The inner pair and batch
-    // brackets match locals that die at the end of a batch.
+    // caller's live set; pin the iterator there.
     let w_iter =
         pyre_interpreter::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
     let _ = pyre_object::gc_roots::pin_root(w_iter);
     let iter_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    // The two slots are the locals `w_firstitem` and `w_item`.
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let first_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
     if ctx.proto == 0 {
         // proto 0 — no SETITEMS, one SETITEM per pair.
@@ -2795,47 +2802,37 @@ fn batch_setitems(
         // W_Pickler._batch_setitems` uses `self.bin`; evidence: v3.15.0
         // `Modules/_pickle.c batch_dict`.
         loop {
-            let _pair_roots = pyre_object::gc_roots::push_roots();
-            let pair_slot = match pinned_pair_next(iter_slot)? {
-                Some(slot) => slot,
-                None => return Ok(()),
-            };
-            save_pair(ctx, buf, pair_slot, obj_slot)?;
+            if !pinned_pair_next(iter_slot, item_slot)? {
+                return Ok(());
+            }
+            save_pair(ctx, buf, item_slot, obj_slot)?;
             buf.push(op::SETITEM);
         }
     }
 
     loop {
-        let _batch_roots = pyre_object::gc_roots::push_roots();
-        let first_slot = match pinned_pair_next(iter_slot)? {
-            Some(slot) => slot,
-            None => return Ok(()),
-        };
-        let mut pair_slot = match pinned_pair_next(iter_slot)? {
-            Some(slot) => slot,
-            None => {
-                save_pair(ctx, buf, first_slot, obj_slot)?;
-                buf.push(op::SETITEM);
-                return Ok(());
-            }
-        };
+        if !pinned_pair_next(iter_slot, first_slot)? {
+            return Ok(());
+        }
+        if !pinned_pair_next(iter_slot, item_slot)? {
+            save_pair(ctx, buf, first_slot, obj_slot)?;
+            buf.push(op::SETITEM);
+            return Ok(());
+        }
 
         buf.push(op::MARK);
         save_pair(ctx, buf, first_slot, obj_slot)?;
         let mut count = 1;
         loop {
-            save_pair(ctx, buf, pair_slot, obj_slot)?;
+            save_pair(ctx, buf, item_slot, obj_slot)?;
             count += 1;
             if count == BATCHSIZE {
                 break;
             }
-            pair_slot = match pinned_pair_next(iter_slot)? {
-                Some(slot) => slot,
-                None => {
-                    buf.push(op::SETITEMS);
-                    return Ok(());
-                }
-            };
+            if !pinned_pair_next(iter_slot, item_slot)? {
+                buf.push(op::SETITEMS);
+                return Ok(());
+            }
         }
         buf.push(op::SETITEMS);
     }
