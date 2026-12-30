@@ -3636,6 +3636,53 @@ fn a_foreign_optional_constant_folds_its_match() {
     }
 }
 
+/// A body that changes its copy of a constant does not read the one object.
+#[test]
+fn a_changed_copy_of_a_constant_is_not_the_constant() {
+    let int = option_of(i32_ty());
+    let place =
+        |i: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": ty});
+    let payload = serde_json::json!({
+        "kind": {"Projection": [place(1, &int), {"Field": [1, 0]}]},
+        "ty": i32_ty()
+    });
+    let mut_ref = serde_json::json!({"Ref": ["Erased", i32_ty(), "Mut"]});
+    let two = const_expr_integer(true, "I32", "2");
+    let copy = serde_json::json!([place(1, &int), global_read(0, &int)]);
+    let assign = serde_json::json!([payload, {"Use": [{"Const": two}, "No"]}]);
+    let borrow = serde_json::json!([
+        place(2, &mut_ref),
+        {"Ref": {"place": payload, "kind": "Mut", "ptr_metadata": null}}
+    ]);
+    for (statements, is_shared) in [
+        (vec![copy.clone()], true),
+        (vec![copy.clone(), assign], false),
+        (vec![copy, borrow], false),
+    ] {
+        let body = assigning_body(
+            &[i32_ty(), int.clone(), mut_ref.clone()],
+            vec![(statements, serde_json::json!("Return"))],
+        );
+        let llbc = llbc_with_types_funs_globals(
+            "clock",
+            vec![option_enum(0)],
+            vec![
+                const_fun(
+                    0,
+                    &["clock", "MONOTONIC"],
+                    &int,
+                    option_body(&i32_ty(), Some(const_expr_integer(true, "I32", "6"))),
+                ),
+                const_fun(1, &["clock", "read"], &i32_ty(), body),
+            ],
+            vec![const_global(0, &["clock", "MONOTONIC"], &int, 0)],
+        );
+        let body = llbc.fn_by_id(1).unwrap().unstructured().unwrap();
+        let ty = &body.locals.locals[1].ty;
+        assert_eq!(!super::writes_into_type(&llbc, &body, ty), is_shared);
+    }
+}
+
 /// The literal of another artefact has the type its constant declares.
 #[test]
 fn an_attached_literal_has_the_declared_type() {

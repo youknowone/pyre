@@ -183,7 +183,7 @@ fn use_c_form(opname: &str) -> bool {
 // reads `r.kind` / `r.index` straight off the operand — no per-call
 // kind-search, no fallback — exactly mirroring RPython's
 // `Register(kind, index)` invariant from `flatten.py`.
-use crate::flowspace::model::ConstValue;
+use crate::flowspace::model::{ConstValue, HostGetAttrError};
 use crate::jitcode::{
     ConstIRelocDescriptor, ConstIRelocKind, ConstRRelocDescriptor, JitCodeBody, StrConstDescriptor,
     StrConstKind, unicode_const_bytes,
@@ -5546,11 +5546,13 @@ fn prebuilt_field_bits(
     class: &crate::flowspace::model::HostObject,
     name: &str,
 ) -> Option<i64> {
-    match obj
-        .instance_get(name)
-        .ok()
-        .or_else(|| class.class_get(name))?
-    {
+    let value = match obj.instance_get(name) {
+        Ok(value) => value,
+        // `except AttributeError`
+        Err(HostGetAttrError::Missing) => class.class_get(name)?,
+        Err(HostGetAttrError::Unsupported) => return None,
+    };
+    match value {
         ConstValue::Int(n) => Some(n),
         ConstValue::UInt(n) => Some(n as i64),
         ConstValue::Bool(flag) => Some(i64::from(flag)),

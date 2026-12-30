@@ -1061,8 +1061,9 @@ fn prepare_constant_fold_link(
     }
     let mut folded_count = 0;
     let mut position = 0;
-    // The nulls that `block` defines.  They are not in the scope of the link.
-    let mut nulls = Vec::new();
+    // The nulls and the prebuilt constants that `block` defines.  A link passes
+    // their Variables, and those are not in the scope of a link into `block`.
+    let mut definitions = Vec::new();
     for op in operations {
         let Some(result) = &op.result else {
             break;
@@ -1071,12 +1072,13 @@ fn prepare_constant_fold_link(
         // it folds nothing.
         if defines_null(&op.kind) {
             values.insert(result.clone(), Known::Value(ConstValue::None));
-            nulls.push(result);
+            definitions.push(result);
             position += 1;
             continue;
         }
         if let Some(prebuilt @ Known::Prebuilt(..)) = known.get(result) {
             values.insert(result.clone(), prebuilt.clone());
+            definitions.push(result);
             position += 1;
             continue;
         }
@@ -1095,14 +1097,14 @@ fn prepare_constant_fold_link(
         position += 1;
     }
 
-    let passes_null = |link: &Link| {
+    let passes_definition = |link: &Link| {
         let mut passed = link.args.iter().filter_map(LinkArg::as_variable);
-        passed.any(|v| nulls.contains(&v))
+        passed.any(|v| definitions.contains(&v))
     };
     if folded_count > 0 {
         // `rewire_links` does not split the block at its end.
         let is_split = position < block.operations.len() || block.exitswitch.is_some();
-        return (is_split || !block.exits.iter().any(passes_null))
+        return (is_split || !block.exits.iter().any(passes_definition))
             .then_some(FoldedLink::Split(position, constants));
     }
     // Nothing to fold: only the exits are left to try.
@@ -1134,7 +1136,7 @@ fn prepare_constant_fold_link(
         _ => return None,
     };
     let next = &block.exits[exit];
-    if passes_null(next) {
+    if passes_definition(next) {
         return None;
     }
     complete_constants(graph, link, &mut constants);
@@ -2297,6 +2299,49 @@ mod tests {
         assert!(!constant_fold_graph(&mut graph));
         assert_eq!(graph.block(entry).exits[0].target, empty);
         assert_eq!(graph.block(empty).inputargs, args);
+    }
+
+    /// A link that skips the block that defines a prebuilt constant does not
+    /// pass the Variable of that constant.
+    #[test]
+    fn a_skipped_block_keeps_its_prebuilt_constant() {
+        let mut graph = FunctionGraph::new("select");
+        let entry = graph.startblock;
+        let (join, args) = graph.create_block_with_arg_vars(1);
+        let flag = push(&mut graph, entry, OpKind::ConstBool(true));
+        graph.set_goto(entry, join, vec![flag]);
+        let constant = push(
+            &mut graph,
+            join,
+            OpKind::ConstPrebuilt {
+                key: PrebuiltGlobalKey {
+                    crate_name: "clock".into(),
+                    def_id: 1,
+                },
+                value: Arc::new(PrebuiltConst::Int(6)),
+            },
+        );
+        let (used, _) = graph.create_block_with_arg_vars(1);
+        let (unused, _) = graph.create_block_with_arg_vars(0);
+        graph.set_branch(
+            join,
+            args[0].clone(),
+            used,
+            vec![constant.clone()],
+            unused,
+            vec![],
+        );
+        // Switch on the inputarg itself: nothing in the block folds.
+        graph.block_mut(join).operations.pop();
+        graph.block_mut(join).exitswitch = Some(ExitSwitch::Value(args[0].clone()));
+        let mut known = KnownConstants::new();
+        known.insert(
+            graph.block(entry).operations[0].result.clone().unwrap(),
+            Known::Value(ConstValue::Bool(true)),
+        );
+        let definition = fold_op(&graph.block(join).operations[0], |_| None).unwrap();
+        known.insert(constant, definition);
+        assert!(prepare_constant_fold_link(&graph, &known, entry, 0).is_none());
     }
 
     /// Which of two module constants a branch passes on decides what the

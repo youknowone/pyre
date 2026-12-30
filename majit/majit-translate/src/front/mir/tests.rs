@@ -71917,6 +71917,19 @@ fn assert_strip_affix_diamond(
             "suffix stop is proven nonneg by ge(stop, 0); graph={}",
             graph.dump()
         );
+        let raises = graph.blocks.iter().any(|block| {
+            block.operations.iter().any(|op| {
+                matches!(&op.kind, crate::model::OpKind::Call {
+                        target: crate::model::CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.as_slice() == ["simple_call"])
+            }) && matches!(&block.exits[..], [exit] if exit.target == graph.exceptblock)
+        });
+        assert!(
+            raises,
+            "a negative stop raises AssertionError; graph={}",
+            graph.dump()
+        );
     }
     let has_unichr = paths.iter().any(|segments| {
         segments.last().map(String::as_str) == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)

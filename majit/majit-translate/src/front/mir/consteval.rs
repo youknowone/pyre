@@ -408,10 +408,19 @@ impl<'a> Lowering<'a> {
     /// Immutable aggregate `NamedConst` (`find_global` → `const(value)`).
     /// The constant that the linked artefacts share comes first: every read
     /// of it is the one object.
+    ///
+    /// `Constant.foldable` holds for a value that nothing changes. A use of a
+    /// Rust constant is a copy, so a body that writes into a place of the
+    /// constant's type may write into that copy, and the one object cannot
+    /// stand for it.
     pub(in crate::front::mir) fn eval_named_const_prebuilt_global(
         &self,
         def_id: u64,
+        ty: &TyRef,
     ) -> Option<OpKind> {
+        if writes_into_type(self.llbc, self.body, ty) {
+            return None;
+        }
         attached_foldable_lit(self.llbc, def_id)
             .filter(|op| matches!(op, OpKind::ConstPrebuilt { .. }))
             .or_else(|| named_const_prebuilt_op(self.llbc, def_id))
@@ -1057,6 +1066,34 @@ fn named_const_prebuilt_op(llbc: &Llbc, def_id: u64) -> Option<OpKind> {
         },
         value,
     })
+}
+
+/// Whether `body` changes a part of a place of type `ty`: it assigns to a
+/// projection of one, or borrows one or a part of one mutably.
+fn writes_into_type(llbc: &Llbc, body: &Unstructured, ty: &TyRef) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let is_ty = |place: &Place| {
+        tyref_node(&place.ty, llbc)
+            .is_some_and(|other| types_equal_after_subst(node, other, &[], llbc))
+    };
+    let is_inside = |place: &Place| {
+        let mut place = place;
+        while let PlaceKind::Projection(inner, _) = &place.kind {
+            if is_ty(inner) {
+                return true;
+            }
+            place = inner;
+        }
+        false
+    };
+    let mut writes = false;
+    for_each_assigned_place(llbc, body, |place| writes |= is_inside(place));
+    writes
+        || mutably_borrowed_places(llbc, body)
+            .into_iter()
+            .any(|place| is_ty(place) || is_inside(place))
 }
 
 /// Whether another artefact reads `value` as this prebuilt constant. A number

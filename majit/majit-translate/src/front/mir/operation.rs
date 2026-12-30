@@ -18281,7 +18281,7 @@ impl<'a> Lowering<'a> {
                     .or_else(|| encoding_name_const(&segments))
                     .or_else(|| gc_ref_null_const(&segments))
                     .or_else(|| bitflags_trait_empty_const(&segments))
-                    .or_else(|| self.eval_named_const_prebuilt_global(id))
+                    .or_else(|| self.eval_named_const_prebuilt_global(id, &place_ty))
                     .or_else(|| self.immutable_static_prebuilt_op(id))
                     .or_else(|| self.immutable_static_addr_op(id));
                 // No lane produced a value for this static.  The synthetic

@@ -1073,14 +1073,14 @@ fn acquire_timed(lock: &ThreadLock, mut microseconds: i64) -> Result<i64, crate:
     }
     // os_lock.py `endtime`, measured here on the monotonic clock the
     // `time_sleep` retry loop already uses for its deadline.
-    let endtime = monotonic_seconds() * 1e6 + microseconds as f64;
+    let endtime = monotonic_seconds()? * 1e6 + microseconds as f64;
     loop {
         let mut result = rthread_acquire_timed(lock, microseconds);
         if result == RPY_LOCK_INTR {
             // Run signal handlers if we were interrupted
             checksignals()?;
             if microseconds >= 0 {
-                microseconds = (endtime - monotonic_seconds() * 1e6 + 0.999) as i64;
+                microseconds = (endtime - monotonic_seconds()? * 1e6 + 0.999) as i64;
                 // Check for negative values, since those mean block forever
                 if microseconds <= 0 {
                     result = RPY_LOCK_FAILURE;

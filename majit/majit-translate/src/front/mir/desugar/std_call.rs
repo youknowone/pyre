@@ -13560,9 +13560,7 @@ impl<'a> Lowering<'a> {
                     // `stop = len(s) - len(pat)`; `sub` drops `nonneg`
                     // (`binaryop.py` integer `sub`). `endswith` being
                     // true implies `stop >= 0`, but that is not
-                    // knowntypedata on `stop`. `ge(stop, 0)` is the
-                    // `_compare_helper` disc `try_lower_str_split_once`
-                    // uses: the true link marks `stop` `nonneg=True`.
+                    // knowntypedata on `stop`: `splice_assert_stop_nonneg`.
                     let zero = this
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
@@ -13596,11 +13594,6 @@ impl<'a> Lowering<'a> {
                     for (src, dst) in ok_sources.iter().zip(ok_inputs.iter()) {
                         copy_concretetype(src, dst);
                     }
-                    let (fail_bb, fail_inputs) =
-                        this.graph.create_block_with_arg_vars(some_inputs.len());
-                    for (src, dst) in some_inputs.iter().zip(fail_inputs.iter()) {
-                        copy_concretetype(src, dst);
-                    }
                     let hay_on_ok = some_inputs
                         .iter()
                         .position(|v| v == &hay)
@@ -13614,12 +13607,10 @@ impl<'a> Lowering<'a> {
                     suffix_fixup = Some(StripSuffixGeFixup {
                         some_bb,
                         ok_bb,
-                        fail_bb,
                         ge_disc,
                         ok_sources,
                         some_inputs,
                         ok_inputs,
-                        fail_inputs,
                     });
                     (ok_bb, hay_on_ok, stop_on_ok)
                 } else {
@@ -13667,43 +13658,25 @@ impl<'a> Lowering<'a> {
             },
         )?;
         if let Some(fixup) = suffix_fixup {
-            let none_val = if niche {
-                let cast = self.option_niche_null_cast(dest_ty);
-                self.graph.push_niche_null(fixup.fail_bb, cast.as_ref())
-            } else {
-                crate::front::option_variant::emit_option_variant(
-                    &mut self.graph,
-                    fixup.fail_bb,
-                    option_owner.as_ref().expect("tagged Option owner"),
-                    0,
-                    None,
-                    none_vsid,
-                )
-            };
-            self.splice_ge_stop_nonneg(fixup, none_val);
+            self.splice_assert_stop_nonneg(fixup);
         }
         Ok(true)
     }
 
-    /// Close the `endswith` Some arm on `ge(stop, 0)` (`binaryop.py`
-    /// `_compare_helper`): true continues with `stop` as a nonneg
-    /// inputarg so `s[:stop]` (`__getslice_rangeto`) has a proven
-    /// non-negative stop. False is `None`, the same residual as
-    /// `endswith` being false — `try_lower_str_split_once` uses this
-    /// `ge` disc. An AssertionError arm is removed by
-    /// `remove_assertion_errors` and the leftover switch becomes a
-    /// goto, so `join_blocks` would put `getslice` on the `sub` result
-    /// before knowntypedata applies.
-    fn splice_ge_stop_nonneg(&mut self, fixup: StripSuffixGeFixup, none_val: Variable) {
+    /// `assert end >= 0` of `descr_removesuffix` (`stringmethods.py`) in the
+    /// `endswith` arm: the true link of the test marks `stop` `nonneg=True`
+    /// (`binaryop.py` `_compare_helper`), and the false one raises. The
+    /// exception is built by `exc_from_raise`, as for every `assert`
+    /// statement; `remove_assertion_errors` deletes only a link that raises
+    /// the constant class.
+    fn splice_assert_stop_nonneg(&mut self, fixup: StripSuffixGeFixup) {
         let StripSuffixGeFixup {
             some_bb,
             ok_bb,
-            fail_bb,
             ge_disc,
             ok_sources,
             some_inputs,
             ok_inputs,
-            fail_inputs,
         } = fixup;
         let exit = self
             .graph
@@ -13712,7 +13685,6 @@ impl<'a> Lowering<'a> {
             .first()
             .cloned()
             .expect("strip_suffix some arm goto");
-        let join = exit.target;
         let ok_args: Vec<Variable> = exit
             .args
             .iter()
@@ -13725,23 +13697,16 @@ impl<'a> Lowering<'a> {
                     .unwrap_or_else(|| v.clone())
             })
             .collect();
-        let fail_args: Vec<Variable> = exit
-            .args
-            .iter()
-            .map(|arg| {
-                let v = arg.expect_variable();
-                some_inputs
-                    .iter()
-                    .position(|s| s == v)
-                    .map(|i| fail_inputs[i].clone())
-                    .unwrap_or_else(|| none_val.clone())
-            })
-            .collect();
-        let fail_sources = some_inputs.clone();
+        let (fail_bb, _) = self.graph.create_block_with_arg_vars(0);
+        crate::front::exc_from_raise::lower_exc_from_raise(
+            &mut self.graph,
+            fail_bb,
+            "AssertionError",
+            Vec::new(),
+        );
         self.graph
-            .set_branch(some_bb, ge_disc, ok_bb, ok_sources, fail_bb, fail_sources);
-        self.graph.set_goto(ok_bb, join, ok_args);
-        self.graph.set_goto(fail_bb, join, fail_args);
+            .set_branch(some_bb, ge_disc, ok_bb, ok_sources, fail_bb, Vec::new());
+        self.graph.set_goto(ok_bb, exit.target, ok_args);
     }
 
     /// `str::split_once(s, pat)` / `str::rsplit_once(s, pat)` is
@@ -16944,12 +16909,10 @@ impl<'a> Lowering<'a> {
 struct StripSuffixGeFixup {
     some_bb: BlockId,
     ok_bb: BlockId,
-    fail_bb: BlockId,
     ge_disc: Variable,
     ok_sources: Vec<Variable>,
     some_inputs: Vec<Variable>,
     ok_inputs: Vec<Variable>,
-    fail_inputs: Vec<Variable>,
 }
 
 fn emit_str_marker_call(

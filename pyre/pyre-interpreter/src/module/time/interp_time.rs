@@ -167,23 +167,28 @@ fn clock_monotonic_duration() -> Result<std::time::Duration, crate::PyError> {
     ))
 }
 
-pub(crate) fn monotonic_seconds() -> f64 {
+/// `_monotonic`: a failed read raises, so that two reads always have the same
+/// origin. The process baseline is the clock of a host that has no
+/// `CLOCK_MONOTONIC`.
+pub(crate) fn monotonic_seconds() -> Result<f64, crate::PyError> {
     #[cfg(target_arch = "wasm32")]
     {
-        with_clock(|clock| clock.monotonic_nanos(), 0) as f64 / 1e9
+        Ok(with_clock(|clock| clock.monotonic_nanos(), 0) as f64 / 1e9)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
-        {
+        if let Some(clk) = majit_rlib::rtime::CLOCK_MONOTONIC {
             let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
-            if let Some(clk) = majit_rlib::rtime::CLOCK_MONOTONIC
-                && clock_gettime_timespec(clk as _, &mut ts).is_ok()
-            {
-                return timespec_to_seconds(&ts);
-            }
+            return match clock_gettime_timespec(clk as _, &mut ts) {
+                Ok(_) => Ok(timespec_to_seconds(&ts)),
+                Err(errno) => Err(crate::PyError::os_error_syscall(
+                    errno,
+                    pyre_object::PY_NULL,
+                )),
+            };
         }
-        monotonic_baseline().elapsed().as_secs_f64()
+        Ok(monotonic_baseline().elapsed().as_secs_f64())
     }
 }
 
@@ -335,7 +340,7 @@ pub fn time_ns() -> Result<PyObjectRef, crate::PyError> {
 /// syscall is unavailable.
 #[crate::pyre_function]
 pub fn monotonic() -> Result<PyObjectRef, crate::PyError> {
-    Ok(floatobject::w_float_new(monotonic_seconds()))
+    Ok(floatobject::w_float_new(monotonic_seconds()?))
 }
 
 /// time.sleep(seconds)
@@ -474,7 +479,7 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
 /// that `perf_counter` is also non-decreasing across calls.
 #[crate::pyre_function]
 pub fn perf_counter() -> Result<PyObjectRef, crate::PyError> {
-    Ok(floatobject::w_float_new(monotonic_seconds()))
+    Ok(floatobject::w_float_new(monotonic_seconds()?))
 }
 
 /// Monotonic clock as integer nanoseconds.
