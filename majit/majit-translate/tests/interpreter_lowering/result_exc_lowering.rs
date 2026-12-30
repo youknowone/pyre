@@ -121,9 +121,9 @@ fn optional_module() -> &'static Llbc {
 }
 
 #[test]
-fn pop_n_ok_payload_field_is_int() {
-    let g =
-        lower_function(interp(), "pyre_interpreter::shared_opcode::pop_n").expect("lower pop_n");
+fn vec_ok_payload_field_is_int() {
+    let g = lower_function(interp(), "pyre_interpreter::builtins::bind_builtin_kwargs")
+        .expect("lower bind_builtin_kwargs");
     let writes: Vec<(String, String, String)> = g
         .blocks
         .iter()
@@ -146,10 +146,11 @@ fn pop_n_ok_payload_field_is_int() {
             _ => None,
         })
         .collect();
+    assert!(!writes.is_empty(), "no Ok payload write in the graph");
     for (owner, ty, value) in &writes {
         assert!(
             ty == "Int" || ty == "Unsigned",
-            "pop_n {owner}.__pos_0 ty={ty} value={value}; \
+            "bind_builtin_kwargs {owner}.__pos_0 ty={ty} value={value}; \
              RustVecRepr.lowleveltype is raw Ptr, getkind int"
         );
     }
@@ -4410,15 +4411,12 @@ fn get_and_call_function_publish_retargets_to_publish_roots() {
     );
 }
 
-/// `call_explicit_args` / `call_kw` / `call_valuestack` do `args.reverse()`
+/// `call_valuestack` does `args.reverse()`
 /// on `Vec<PyObjectRef>`. rustc inlines that to `<[T]>::reverse`; the
 /// FunDecl is opaque, so the front must retarget it to `ll_vec_reverse_*`
 /// (`rlist.py ll_reverse`).
 #[test]
-fn call_explicit_args_reverse_is_ll_vec_reverse() {
-    let path = "pyre_interpreter::eval::<Impl>::call_explicit_args";
-    check_vec_reverse_helper(path);
-    check_vec_reverse_helper("pyre_interpreter::eval::<Impl>::call_kw");
+fn call_valuestack_reverse_is_ll_vec_reverse() {
     check_vec_reverse_helper("pyre_interpreter::baseobjspace::call_valuestack");
 }
 
