@@ -5439,8 +5439,12 @@ fn store(mut ns: PyObjectRef, name: &str, mut value: PyObjectRef) {
 /// `PyDict_SetDefaultRef` -- a name the namespace already holds keeps its
 /// value.
 fn store_absent(ns: PyObjectRef, name: &str, value: PyObjectRef) {
-    if !holds(ns, name) {
-        store(ns, name, value);
+    // The lookup can allocate.
+    let roots = pyre_object::gc_roots::push_roots();
+    let ns_slot = roots.pin_roots(&[ns, value]);
+    let reload = |slot| pyre_object::gc_roots::shadow_stack_get(slot);
+    if !holds(reload(ns_slot), name) {
+        store(reload(ns_slot), name, reload(ns_slot + 1));
     }
 }
 
@@ -5477,7 +5481,10 @@ fn publish_with_args(
     call_args: Option<crate::gateway::WrapperCallArgsFn>,
 ) {
     // `add_operators` skips a name the namespace already holds.
-    if holds(ns, dunder) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(ns);
+    if holds(pyre_object::gc_roots::shadow_stack_get(ns_slot), dunder) {
         return;
     }
     let wrapper = Box::leak(Box::new(crate::gateway::WrapperCall {
@@ -5485,10 +5492,11 @@ fn publish_with_args(
         call,
         call_args,
     }));
+    let function = crate::gateway::make_wrapper_over_slot(dunder, arity, wrapper);
     store(
-        ns,
+        pyre_object::gc_roots::shadow_stack_get(ns_slot),
         dunder,
-        crate::gateway::make_wrapper_over_slot(dunder, arity, wrapper),
+        function,
     );
 }
 
@@ -5594,12 +5602,12 @@ pub(crate) fn tp_new_wrapper_self(w_func: PyObjectRef) -> PyObjectRef {
 /// `add_tp_new_wrapper`. The type does not exist yet: `stamp_objclass` makes it
 /// the `__self__`.
 fn publish_new(ns: PyObjectRef, tp: *mut CPyTypeObject) {
-    if holds(ns, "__new__") {
-        return;
-    }
     let roots = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(ns);
+    if holds(pyre_object::gc_roots::shadow_stack_get(ns_slot), "__new__") {
+        return;
+    }
     let full_name = type_name_of(tp);
     let class = full_name
         .rsplit_once('.')
