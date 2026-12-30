@@ -56239,6 +56239,128 @@ fn null_mut_of_fixed_object_array_recasts_list_root() {
     assert_null_mut_recasts_object_gcarray("FixedObjectArray", ["len", "_items"]);
 }
 
+/// Recast dest of `null_mut::<FixedObjectArray>()` is the TypeDecl class
+/// root (`object_items_list_ptr_null_cast`). A crate-root Use dest strips
+/// to the leaf; CAST of that leaf is `SomeList` that noneifies and unions
+/// with a `SomeList` of objects (`annmodel.SomeList.noneify`).
+#[test]
+fn null_mut_of_fixed_object_array_ptr_null_cast_annotates_noneable_list() {
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::annotator::model::{SomeInstance, SomeValue};
+    use crate::flowspace::model::ConstValue;
+    use crate::front::StructFieldRegistry;
+
+    let usize_ty = interior_usize();
+    let pyobj = interior_struct(
+        1,
+        &["pyobject", "PyObject"],
+        &[("type_ptr", usize_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let items = interior_array_zero(interior_raw_mut(interior_adt(1)));
+    let block = interior_struct(
+        0,
+        &["object_array", "FixedObjectArray"],
+        &[("len", usize_ty), ("_items", items)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let ptr = interior_raw_mut(interior_adt(0));
+    let caller = interior_caller(
+        "null_items_block_ptr",
+        0,
+        vec![],
+        ptr.clone(),
+        vec![interior_local(0, None, &ptr)],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(1, vec![], interior_place(0, &ptr), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], ptr);
+    let llbc = llbc_with_types("fixture", vec![block, pyobj], vec![caller, null_mut]);
+    let graph = lower_interior(&llbc, "null_items_block_ptr");
+    let recast_root = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| crate::model::cast_instance_root(&op.kind).map(str::to_string))
+        .expect("null_mut must recast onto FixedObjectArray");
+    assert_eq!(
+        recast_root.rsplit("::").next(),
+        Some("FixedObjectArray"),
+        "recast root must be the GcArray pointee, got {recast_root}"
+    );
+
+    let bk = Rc::new(Bookkeeper::new());
+    let mut reg = StructFieldRegistry::default();
+    let identity = "object_array::FixedObjectArray";
+    let full = "pyre_object::object_array::FixedObjectArray";
+    let rows = vec![
+        ("len".to_string(), "usize".to_string()),
+        (
+            "_items".to_string(),
+            "[pyre_object::PyObjectRef; 0]".to_string(),
+        ),
+    ];
+    for key in [full, identity] {
+        reg.fields.insert(key.to_string(), rows.clone());
+    }
+    reg.fields.insert(
+        "pyobject::PyObject".to_string(),
+        vec![("type_ptr".to_string(), "usize".to_string())],
+    );
+    reg.note_declared_gc_name(identity);
+    reg.note_declared_gc_name(full);
+    bk.set_struct_fields(Rc::new(reg));
+    let intern = bk.project_struct_field_type(&format!("*mut {identity}"));
+    let s_null = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+    let s_root = bk
+        .immutablevalue(&ConstValue::byte_str(&recast_root))
+        .expect("recast root constant");
+    let null = crate::annotator::builtin::call_builtin(
+        Some(&bk),
+        crate::runtime_names::shims::CAST_INSTANCE,
+        &[Some(s_null), Some(s_root)],
+        &HashMap::new(),
+    )
+    .expect("CAST of recast FixedObjectArray")
+    .expect("CAST dest is a value");
+    assert!(
+        matches!(null, SomeValue::List(_)),
+        "recast FixedObjectArray must annotate SomeList, got {null:?}"
+    );
+    let noneified = null
+        .noneify()
+        .expect("SomeList.noneify is the list (unionof(SomeList, s_None))");
+    assert!(
+        matches!(noneified, SomeValue::List(_)),
+        "noneify of the recast list is the list, got {noneified:?}"
+    );
+    let live = crate::annotator::model::union(&null, &intern)
+        .expect("NULL FixedObjectArray unions with the live intern list");
+    assert!(matches!(live, SomeValue::List(_)), "got {live:?}");
+    let classdef =
+        crate::annotator::classdesc::ClassDef::new_standalone("pyobject::PyObject", None);
+    let s_item = SomeValue::Instance(SomeInstance::new(Some(classdef), false, Default::default()));
+    let objects = SomeValue::List(crate::annotator::model::SomeList::new(
+        crate::annotator::listdef::ListDef::new(Some(bk.clone()), s_item, false, false),
+    ));
+    let merged = crate::annotator::model::union(&null, &objects)
+        .expect("NULL FixedObjectArray unions with a SomeList of objects");
+    assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
+}
+
 /// `null_mut::<GcEntries>()` is `lltype.nullptr(DICTENTRYARRAY)`: the ITEM is
 /// an inlined struct, the wrapper is not a class, and a NULL arm unions with
 /// the live `SomePtr(GcArray(DICTENTRY))` (`rordereddict.py`).

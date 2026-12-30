@@ -695,9 +695,24 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let root = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)?;
-        (majit_ir::descr::is_object_gcarray_items_block(&root)
+        if !(majit_ir::descr::is_object_gcarray_items_block(&root)
             || type_spelling_is_fixed_object_array(&root))
-        .then_some((root.clone(), ValueType::Ref(Some(root))))
+        {
+            return None;
+        }
+        // A crate-root Use dest strips to the TypeDecl leaf. Harvest intern's
+        // the wrapper under the crate-stripped identity
+        // (`Bookkeeper.getdesc`). `resolved_owner_key` is that identity;
+        // an instantiated root keeps its arguments
+        // (`gcarray_wrapper_ptr_null_root`).
+        if root.contains('<') {
+            return Some((root.clone(), ValueType::Ref(Some(root))));
+        }
+        let root = self
+            .struct_fields
+            .and_then(|reg| reg.resolved_owner_key(&root))
+            .unwrap_or(root);
+        Some((root.clone(), ValueType::Ref(Some(root))))
     }
 
     /// Dest restore of `null_mut()` / `null()` whose dest is a declared
