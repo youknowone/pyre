@@ -6254,7 +6254,8 @@ static ABSTRACT_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGrou
 
 /// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
 /// Walker `QUASIIMMUT_FIELD` arg0 is the Terminator object start; offsets
-/// are `offset_of!` from that start (`GcStruct._first_struct`).
+/// are `offset_of!` from that start (`GcStruct._first_struct`). A node read
+/// through it has a class inside its subclass bounds.
 static TERMINATOR_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
     use pyre_object::mapdict::{TERMINATOR_CLASS, TERMINATOR_GC_TYPE_ID, Terminator};
     // The parent STRUCT owns the inherited FieldDescrs.
@@ -13864,7 +13865,7 @@ mod tests {
     fn mapdict_mutate_descr_offset_lands_on_quasiimmut_field() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
-            AbstractAttribute, CachedAttributeHolder, PlainAttribute, Terminator, TerminatorKind,
+            AbstractAttribute, CachedAttributeHolder, PlainAttribute, Terminator,
             UnboxedPlainAttribute,
         };
         use std::cell::Cell;
@@ -13882,8 +13883,6 @@ mod tests {
             allow_unboxing: Cell::new(true),
             mutate_allow_unboxing: pyre_object::quasiimmut::null_mutate_word(),
             mutate_allow_unboxing_lock: pyre_object::quasiimmut::null_mutate_lock(),
-            kind: TerminatorKind::NoDict,
-            devolved_dict_terminator: Cell::new(std::ptr::null()),
         };
         let mutate = terminator_mutate_allow_unboxing_descr();
         let off = mutate.as_field_descr().expect("mutate descr").offset();
@@ -16972,6 +16971,18 @@ mod tests {
                 &pyre_object::mapdict::TERMINATOR_CLASS as *const _ as usize,
             ),
             (
+                "mapdict::DictTerminator",
+                &pyre_object::mapdict::DICT_TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::NoDictTerminator",
+                &pyre_object::mapdict::NO_DICT_TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::DevolvedDictTerminator",
+                &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
                 "mapdict::PlainAttribute",
                 &pyre_object::mapdict::PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
             ),
@@ -19724,6 +19735,21 @@ fn publish_pyre_class_vtables_inner() {
         "pyre_object::mapdict::Terminator",
         &pyre_object::mapdict::TERMINATOR_CLASS as *const _ as usize,
         &pyre_object::mapdict::TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::DictTerminator",
+        &pyre_object::mapdict::DICT_TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::DICT_TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::NoDictTerminator",
+        &pyre_object::mapdict::NO_DICT_TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::NO_DICT_TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::DevolvedDictTerminator",
+        &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID,
     );
     publish(
         "pyre_object::mapdict::PlainAttribute",
