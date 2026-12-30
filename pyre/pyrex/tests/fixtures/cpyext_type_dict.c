@@ -3,6 +3,7 @@
    `__reduce_cython__` to `__reduce__` by writing one key and deleting the
    other. */
 #include "Python.h"
+#include <string.h>
 
 /* ── a type built from a spec, and one readied as a static ──────────── */
 
@@ -368,6 +369,72 @@ static PyObject *call_function_of(PyObject *self, PyObject *args)
         PyCFunction_GetSelf(function), &argument, 1, NULL);
 }
 
+static Py_hash_t seven(PyObject *self)
+{
+    (void)self;
+    return 7;
+}
+
+static PyObject *no_order(PyObject *self, PyObject *other, int operation)
+{
+    (void)self;
+    (void)other;
+    (void)operation;
+    Py_RETURN_NOTIMPLEMENTED;
+}
+
+#define HASH_TYPE(NAME, ...)                                      \
+    static PyTypeObject NAME = {                                  \
+        PyVarObject_HEAD_INIT(NULL, 0)                            \
+        .tp_name = "cpyext_type_dict." #NAME,                     \
+        .tp_basicsize = sizeof(PyObject),                         \
+        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,     \
+        .tp_new = PyType_GenericNew,                              \
+        __VA_ARGS__                                               \
+    }
+
+HASH_TYPE(Hashed, .tp_hash = seven);
+HASH_TYPE(Refused, .tp_hash = PyObject_HashNotImplemented);
+HASH_TYPE(Compared, .tp_richcompare = no_order);
+HASH_TYPE(HashedCompared, .tp_hash = seven, .tp_richcompare = no_order);
+HASH_TYPE(HashedChild, .tp_base = &Hashed);
+HASH_TYPE(RefusedChild, .tp_base = &Hashed, .tp_hash = PyObject_HashNotImplemented);
+HASH_TYPE(ComparedChild, .tp_base = &Hashed, .tp_richcompare = no_order);
+
+static PyObject *hash_slot(PyObject *self, PyObject *object)
+{
+    PyTypeObject *type = as_type(object);
+    (void)self;
+    if (type == NULL) {
+        return NULL;
+    }
+    return PyUnicode_FromString(
+        type->tp_hash == seven ? "seven"
+        : type->tp_hash == PyObject_HashNotImplemented ? "refused"
+        : type->tp_hash == NULL ? "null" : "other");
+}
+
+HASH_TYPE(OddKey, .tp_hash = seven);
+HASH_TYPE(OddDict, .tp_hash = seven);
+
+/* Readies a type whose `tp_dict` has a key that is no `str`, or is a list. */
+static PyObject *supply(PyObject *self, PyObject *key)
+{
+    PyTypeObject *type = key == Py_None ? &OddDict : &OddKey;
+    (void)self;
+    type->tp_dict = key == Py_None ? PyList_New(0) : PyDict_New();
+    if (type->tp_dict == NULL) {
+        return NULL;
+    }
+    if (key != Py_None && PyDict_SetItem(type->tp_dict, key, key) < 0) {
+        return NULL;
+    }
+    if (PyType_Ready(type) < 0) {
+        return NULL;
+    }
+    return Py_NewRef(type);
+}
+
 static PyMethodDef methods[] = {
     {"type_dict", type_dict, METH_O, NULL},
     {"declares", declares, METH_VARARGS, NULL},
@@ -376,6 +443,8 @@ static PyMethodDef methods[] = {
     {"rename_on_type_dict", rename_on_type_dict, METH_VARARGS, NULL},
     {"function_parts", function_parts, METH_O, NULL},
     {"call_function_of", call_function_of, METH_VARARGS, NULL},
+    {"hash_slot", hash_slot, METH_O, NULL},
+    {"supply", supply, METH_O, NULL},
     {NULL, NULL, 0, NULL}};
 
 static int type_dict_exec(PyObject *module)
@@ -413,6 +482,23 @@ static int type_dict_exec(PyObject *module)
     }
     if (PyType_Ready(&FilledCoexist) < 0) {
         return -1;
+    }
+    {
+        PyTypeObject *hashes[] = {
+            &Hashed, &Refused, &Compared, &HashedCompared,
+            &HashedChild, &RefusedChild, &ComparedChild,
+        };
+        size_t index;
+        for (index = 0; index < sizeof(hashes) / sizeof(*hashes); index++) {
+            const char *name;
+            if (PyType_Ready(hashes[index]) < 0) {
+                return -1;
+            }
+            name = strchr(hashes[index]->tp_name, '.') + 1;
+            if (PyModule_AddObjectRef(module, name, (PyObject *)hashes[index]) < 0) {
+                return -1;
+            }
+        }
     }
     /* Steals the reference PyObject_HEAD_INIT starts the static with. */
     if (PyModule_AddObject(module, "Slotted", (PyObject *)&Slotted) < 0) {

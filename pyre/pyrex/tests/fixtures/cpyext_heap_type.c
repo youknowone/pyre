@@ -3,6 +3,11 @@
 #include <Python.h>
 #include <structmember.h>
 
+#ifndef PyHeapType_GET_MEMBERS
+#define PyHeapType_GET_MEMBERS(etype) \
+    ((PyMemberDef *)(((char *)etype) + Py_TYPE(etype)->tp_basicsize))
+#endif
+
 typedef struct {
     PyObject_HEAD
     long first;
@@ -157,6 +162,41 @@ static PyType_Spec nameless_spec = {
     NULL,
 };
 
+static PyMemberDef two_rows[] = {
+    {"a", Py_T_LONG, offsetof(TwoObject, value), 0, NULL},
+    {"b", Py_T_LONG, offsetof(TwoObject, value), 0, NULL},
+    {NULL, 0, 0, 0, NULL},
+};
+
+static PyType_Slot repeated_members_slots[] = {
+    {Py_tp_members, (void *)two_members},
+    {Py_tp_members, (void *)two_rows},
+    {0, NULL},
+};
+
+static PyType_Slot repeated_doc_slots[] = {
+    {Py_tp_doc, (void *)"one"},
+    {Py_tp_doc, (void *)"two"},
+    {0, NULL},
+};
+
+static PyType_Slot null_members_slots[] = {
+    {Py_tp_members, NULL},
+    {0, NULL},
+};
+
+static PyObject *bad_slots(PyType_Slot *slots)
+{
+    PyType_Spec spec = {
+        "cpyext_heap_type.Bad",
+        sizeof(TwoObject),
+        0,
+        Py_TPFLAGS_DEFAULT,
+        slots,
+    };
+    return PyType_FromSpec(&spec);
+}
+
 static PyObject *heap_names(PyObject *self, PyObject *type)
 {
     PyHeapTypeObject *heap = (PyHeapTypeObject *)type;
@@ -222,6 +262,12 @@ static PyObject *bad_members(PyObject *self, PyObject *kind)
         return PyType_FromSpec(&bad_range_spec);
     case 3:
         return PyType_FromSpec(&nameless_spec);
+    case 4:
+        return bad_slots(repeated_members_slots);
+    case 5:
+        return bad_slots(repeated_doc_slots);
+    case 6:
+        return bad_slots(null_members_slots);
     default:
         PyErr_SetString(PyExc_ValueError, "unknown kind");
         return NULL;

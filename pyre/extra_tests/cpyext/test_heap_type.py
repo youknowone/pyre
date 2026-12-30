@@ -67,6 +67,9 @@ for kind, msg in (
     (1, 'With Py_RELATIVE_OFFSET, basicsize must be extended'),
     (2, 'Member offset out of range (0..extra_basicsize)'),
     (3, 'Type spec does not define the name field.'),
+    (4, 'type cpyext_heap_type.Bad has multiple Py_tp_members (72) slots'),
+    (5, 'type cpyext_heap_type.Bad has multiple Py_tp_doc (56) slots'),
+    (6, 'NULL not allowed for slot Py_tp_members'),
 ):
     try:
         m.bad_members(kind)

@@ -2463,14 +2463,7 @@ fn inherit_suites(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, own: bool) {
         nb_matrix_multiply,
         nb_inplace_matrix_multiply,
     );
-    suite!(
-        tp_as_async,
-        CPyAsyncMethods,
-        am_await,
-        am_aiter,
-        am_anext,
-        am_send
-    );
+    suite!(tp_as_async, CPyAsyncMethods, am_await, am_aiter, am_anext);
     suite!(
         tp_as_sequence,
         CPySequenceMethods,
@@ -5682,8 +5675,14 @@ fn inherit_special(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
 ///
 /// When `defined_only`, a field other than the attribute hooks is copied only
 /// if the base defines it: it is non-null, and `tp_base` is null or the field
-/// differs from `tp_base`'s.
-fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, defined_only: bool) {
+/// differs from `tp_base`'s. `compares` says that the namespace of `tp` has
+/// `__eq__` or `__hash__`.
+fn inherit_slots(
+    tp: *mut CPyTypeObject,
+    base: *mut CPyTypeObject,
+    defined_only: bool,
+    compares: bool,
+) {
     if base.is_null() {
         return;
     }
@@ -5709,10 +5708,8 @@ fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, defined_only:
     inherit!(
         tp_dealloc,
         tp_repr,
-        tp_hash,
         tp_call,
         tp_str,
-        tp_richcompare,
         tp_iter,
         tp_iternext,
         tp_descr_get,
@@ -5722,6 +5719,14 @@ fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, defined_only:
         tp_free,
         tp_finalize,
     );
+    // The comparison slots go together, and only to a type that defines
+    // neither of them nor their names.
+    unsafe {
+        if !compares && (*tp).tp_richcompare.is_null() && (*tp).tp_hash.is_null() {
+            (*tp).tp_richcompare = (*base).tp_richcompare;
+            (*tp).tp_hash = (*base).tp_hash;
+        }
+    }
     // `inherit_slots` takes each legacy attribute hook together with its
     // object-key twin: a type that filled either one has declared an attribute
     // hook of its own, and copying the twin over it would cover that hook,
@@ -5750,7 +5755,7 @@ fn install_supplied_dict(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(ns);
     let w_supplied = unsafe { pyobject::from_ref(supplied) };
-    if w_supplied.is_null() || !unsafe { pyre_object::is_dict(w_supplied) } {
+    if w_supplied.is_null() {
         return;
     }
     let entries: Vec<PyObjectRef> = unsafe { pyre_object::w_dict_items(w_supplied) }
@@ -5794,6 +5799,15 @@ fn install_namespace(ns: PyObjectRef, tp: *mut CPyTypeObject) {
     let tp_new = unsafe { (*tp).tp_new };
     if declares_tp_new(tp) && !tp_new.is_null() && !is_interpreter_slot(tp_new) {
         publish_new(reload(), tp);
+    }
+    // `_add_operators`: two special cases where `__hash__` is `None`.
+    let tp_hash = unsafe { (*tp).tp_hash };
+    let unhashable = std::ptr::eq(
+        tp_hash,
+        super::object::PyObject_HashNotImplemented as *const c_void,
+    ) || (tp_hash.is_null() && unsafe { !(*tp).tp_richcompare.is_null() });
+    if unhashable {
+        store_absent(reload(), "__hash__", pyre_object::w_none());
     }
     let scalars: [(
         &'static str,
@@ -6578,6 +6592,19 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             "PyType_Ready(): the type has no tp_name",
         ));
     }
+    // [3.15-spec] `W_PyCTypeObject.__init__` reads `tp_dict` with
+    // `space.listview` and asks `space.text_w` of every key.
+    // `type_ready_fill_dict` goes through `PyDict_SetDefaultRef`, which refuses
+    // anything but a dict and takes any key. The `supply` cases of
+    // `cpyext/test_type_dict.py`, measured on 3.15t, require both. No JIT hint
+    // governs the namespace before the type is published.
+    let supplied = unsafe { pyobject::from_ref((*tp).tp_dict) };
+    if !supplied.is_null() && !unsafe { pyre_object::is_dict(supplied) } {
+        return Err(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            "bad argument to internal function",
+        ));
+    }
     // The qualified name is handed on whole: a static type answers `__module__`
     // from its prefix.
 
@@ -6737,6 +6764,15 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             }
         }
     }
+    // `overrides_hash`.
+    let defines = |name: &str| {
+        let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+        holds(
+            unsafe { pyre_object::w_type_get_dict_ptr(w_type) } as PyObjectRef,
+            name,
+        )
+    };
+    let compares = defines("__eq__") || defines("__hash__");
     if several_bases {
         // [3.15-spec] `finish_type_2` walks `tp_bases` and takes any slot
         // that is set, so a `tp_init` the first base only inherited hides the
@@ -6759,7 +6795,7 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
                 }
                 let mirror = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(first + i))
                     as *mut CPyTypeObject;
-                inherit_slots(tp, mirror, true);
+                inherit_slots(tp, mirror, true, compares);
                 if is_heap_type(tp) {
                     inherit_suites(tp, mirror, true);
                 }
@@ -6775,10 +6811,24 @@ fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate
             inherit_suites(tp, base, false);
         }
     } else {
-        inherit_slots(tp, base, false);
+        inherit_slots(tp, base, false, compares);
         // A heap type names suites of its own, so a slot written to it does
         // not reach the base.
         inherit_suites(tp, base, is_heap_type(tp));
+    }
+    // [3.15-spec] `finish_type_2` leaves the slot of such a type null.
+    // `type_ready_set_hash` fills it. The `hash` cases of
+    // `cpyext/test_type_dict.py`, measured on 3.15t, require that. No JIT hint
+    // reads the slot.
+    if unsafe { (*tp).tp_hash.is_null() } {
+        let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+        let w_dict = unsafe { pyre_object::w_type_get_dict_ptr(w_type) } as PyObjectRef;
+        let entry = unsafe { pyre_object::w_dict_getitem_str(w_dict, "__hash__") };
+        if entry.is_some_and(|entry| unsafe { pyre_object::is_none(entry) }) {
+            unsafe {
+                (*tp).tp_hash = super::object::PyObject_HashNotImplemented as *const c_void;
+            }
+        }
     }
     if unsafe { (*tp).tp_alloc.is_null() } {
         unsafe { (*tp).tp_alloc = PyType_GenericAlloc as *const c_void };
@@ -7293,14 +7343,11 @@ fn special_offset(member: *mut CPyMemberDef) -> Result<isize, crate::PyError> {
 /// `basicsize` asks for, which a `Py_RELATIVE_OFFSET` member must lie in.
 ///
 /// # Safety
-/// `members` must be null or a name-terminated table.
+/// `members` must be a name-terminated table.
 unsafe fn count_members(
     members: *const CPyMemberDef,
     extra: isize,
 ) -> Result<usize, crate::PyError> {
-    if members.is_null() {
-        return Ok(0);
-    }
     let refused = |complaint| {
         Err(crate::PyError::new(
             crate::PyErrorKind::SystemError,
@@ -7504,6 +7551,7 @@ fn from_spec(
     let mut nmembers = 0usize;
     let slots = unsafe { (*spec).slots };
     let mut index = 0isize;
+    let (mut seen_members, mut seen_doc) = (false, false);
     while !slots.is_null() && unsafe { (*slots.offset(index)).slot } != 0 {
         let entry = unsafe { slots.offset(index) };
         index += 1;
@@ -7514,6 +7562,37 @@ fn from_spec(
                 format!("PyType_FromSpec() does not support slot {raw}"),
             ));
         };
+        if id == slot_id::TP_MEMBERS && unsafe { (*entry).pfunc }.is_null() {
+            return Err(crate::PyError::new(
+                crate::PyErrorKind::SystemError,
+                "NULL not allowed for slot Py_tp_members",
+            ));
+        }
+        // [3.15-spec] `PyType_FromModuleAndSpec` refuses a repeated
+        // `Py_tp_members` alone, with a text of its own. `slots.toml` rejects
+        // a repeated `Py_tp_doc` too, and a null `Py_tp_members`. The
+        // `bad_members` cases of `cpyext/test_heap_type.py`, measured on
+        // 3.15t, require the three texts. No JIT hint reads a spec.
+        let repeated = match id {
+            slot_id::TP_MEMBERS => Some(("Py_tp_members", &mut seen_members)),
+            slot_id::TP_DOC => Some(("Py_tp_doc", &mut seen_doc)),
+            _ => None,
+        };
+        if let Some((slot_name, seen)) = repeated
+            && std::mem::replace(seen, true)
+        {
+            let name = match unsafe { (*spec).name.is_null() } {
+                true => String::new(),
+                false => format!(
+                    " {}",
+                    unsafe { CStr::from_ptr((*spec).name) }.to_string_lossy()
+                ),
+            };
+            return Err(crate::PyError::new(
+                crate::PyErrorKind::SystemError,
+                format!("type{name} has multiple {slot_name} ({id}) slots"),
+            ));
+        }
         // `Py_tp_token` names no slot: it declares the type's identity, and
         // the null it may carry is `Py_TP_USE_SPEC`, which asks for the spec's
         // own address rather than for no token at all.
@@ -7628,7 +7707,7 @@ fn from_spec(
         };
         match id {
             slot_id::TP_TOKEN | slot_id::TP_BASE | slot_id::TP_BASES => {}
-            slot_id::TP_MEMBERS if !entry.pfunc.is_null() => unsafe {
+            slot_id::TP_MEMBERS => unsafe {
                 let own = (heap as *mut u8).add(head) as *mut CPyMemberDef;
                 copy_members(
                     own,

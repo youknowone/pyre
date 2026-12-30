@@ -183,7 +183,8 @@ eq('bound again', one.given == one.given, True)
 eq('hash again', hash(one.given) == hash(one.given), True)
 eq('bound to another', one.given == other.given, False)
 eq('bound to another, !=', one.given != other.given, True)
-eq('another function', one.given == one.both, False)
+eq('two names of one function', one.given == one.both, True)
+eq('another function', m.type_dict == m.function_parts, False)
 eq('another type', one.given == 3, False)
 
 # ── a static method has no receiver ────────────────────────────────────
@@ -196,5 +197,39 @@ for kind, module in (m.Subject, None), (m.Static, 'cpyext_type_dict'):
     eq('%s __module__' % label, kind.receiver.__module__, module)
     eq('%s __qualname__' % label, kind.receiver.__qualname__,
        '%s.receiver' % kind.__name__)
+
+# ── the hash slot ──────────────────────────────────────────────────────
+
+for kind, entry, slot in (
+    (m.Hashed, 'wrapper_descriptor', 'seven'),
+    (m.Refused, 'NoneType', 'refused'),
+    (m.Compared, 'NoneType', 'refused'),
+    (m.HashedCompared, 'wrapper_descriptor', 'seven'),
+    (m.HashedChild, None, 'seven'),
+    (m.RefusedChild, 'NoneType', 'refused'),
+    (m.ComparedChild, 'NoneType', 'refused'),
+):
+    label = 'hash of %s' % kind.__name__
+    found = kind.__dict__.get('__hash__', m)
+    eq('%s entry' % label, None if found is m else type(found).__name__, entry)
+    eq('%s slot' % label, m.hash_slot(kind), slot)
+    try:
+        answer = hash(kind())
+    except TypeError as exc:
+        answer = str(exc)
+    if slot == 'seven':
+        eq(label, answer, 7)
+    else:
+        eq(label, 'unhashable type' in str(answer), True)
+
+# ── a supplied dict with an odd key, and no dict at all ────────────────
+
+eq('supply a key', m.supply(3).__dict__[3], 3)
+try:
+    m.supply(None)
+except SystemError as exc:
+    eq('supply a list', 'bad argument to internal function' in str(exc), True)
+else:
+    raise AssertionError('a list was taken for a namespace')
 
 print('cpyext-type-dict-ok')
