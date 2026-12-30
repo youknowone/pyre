@@ -172,6 +172,9 @@ impl<'a> Lowering<'a> {
         {
             return self.emit_decoded_const(bb_id, DecodedConst::UniChar(code));
         }
+        if let Some(opt) = option_const_value(&op) {
+            return self.emit_folded_option_scalar(bb_id, place_ty, opt);
+        }
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -193,6 +196,48 @@ impl<'a> Lowering<'a> {
             kind: op,
         });
         res
+    }
+
+    /// Folded `Option` of a scalar: the tagged enum a live `Some`/`None`
+    /// aggregate emits (`flowcontext.py` `LOAD_GLOBAL` `Constant`).
+    fn emit_folded_option_scalar(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        place_ty: &TyRef,
+        opt: Option<i64>,
+    ) -> Variable {
+        let (option_owner, some_owner, payload_ty) = self
+            .resolve_option_dest_owners(place_ty)
+            .unwrap_or_else(|| {
+                (
+                    "core::option::Option".to_string(),
+                    "core::option::Option::Some".to_string(),
+                    crate::model::ValueType::Int,
+                )
+            });
+        let payload_var = opt.map(|n| {
+            let v = self.graph.alloc_value_var();
+            let kind = if matches!(payload_ty, crate::model::ValueType::Unsigned) {
+                OpKind::ConstUInt(n as u64)
+            } else {
+                OpKind::ConstInt(n)
+            };
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(v.clone()),
+                kind,
+            });
+            v
+        });
+        crate::front::option_variant::emit_option_variant(
+            &mut self.graph,
+            bb_id,
+            &option_owner,
+            i64::from(opt.is_some()),
+            payload_var
+                .as_ref()
+                .map(|v| (some_owner.as_str(), v.clone(), payload_ty)),
+            None,
+        )
     }
 
     /// Pointer type of a `NamedConst` whose initializer is `null_mut()` /
@@ -1699,7 +1744,10 @@ pub(in crate::front::mir) fn encode_foldable_op(op: &OpKind) -> Option<String> {
                 encoded.expect("a prebuilt constant serializes")
             ))
         }
-        _ => None,
+        _ => option_const_value(op).map(|opt| match opt {
+            None => "on".to_string(),
+            Some(n) => format!("os{n}"),
+        }),
     }
 }
 
@@ -1718,6 +1766,13 @@ pub(in crate::front::mir) fn decode_foldable_op(encoded: &str) -> Option<OpKind>
                 key,
                 value: std::sync::Arc::new(value),
             })
+        }
+        "o" => {
+            if rest == "n" {
+                Some(option_const_op(None))
+            } else {
+                Some(option_const_op(Some(rest.strip_prefix('s')?.parse().ok()?)))
+            }
         }
         _ => None,
     }
@@ -3365,6 +3420,10 @@ pub(in crate::front::mir) enum ConstLit {
     /// place. An aggregate field never carries it (the aggregate's place
     /// type is not `char`).
     Char(u32),
+    /// `Option` of a scalar (`None` / `Some(n)`). [`const_lit_to_op`]
+    /// emits [`option_const_op`]; `emit_const_op_for_place` expands it
+    /// to the tagged enum a live aggregate uses.
+    OptionScalar(Option<i64>),
 }
 
 thread_local! {
@@ -4897,7 +4956,23 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                         // public wrapper that is a one-field Rust struct
                         // (`repr.transparent` false on that wrapper).
                         Rvalue::Aggregate(kind, operands) => {
-                            if operands.is_empty()
+                            if let Some((type_id, variant)) = aggregate_adt_parts(kind)
+                                && type_decl_is_option(llbc, type_id)
+                            {
+                                match (variant, operands.as_slice()) {
+                                    (Some(0), []) => ConstLit::OptionScalar(None),
+                                    (Some(1), [op]) => {
+                                        let n = match eval_operand(&locals, op)? {
+                                            ConstLit::Int(n) => n,
+                                            ConstLit::UInt(n) => i64::try_from(n).ok()?,
+                                            ConstLit::Bool(b) => i64::from(b),
+                                            _ => return None,
+                                        };
+                                        ConstLit::OptionScalar(Some(n))
+                                    }
+                                    _ => return None,
+                                }
+                            } else if operands.is_empty()
                                 && let Some(disc) = unit_enum_discriminant(llbc, kind)
                             {
                                 ConstLit::EnumDisc(disc)
@@ -5794,6 +5869,41 @@ pub(in crate::front::mir) fn str_const_op(text: impl Into<String>) -> OpKind {
     }
 }
 
+pub(in crate::front::mir) fn option_const_op(value: Option<i64>) -> OpKind {
+    let mut segments = vec!["__option_const".to_string()];
+    match value {
+        None => segments.push("n".to_string()),
+        Some(n) => {
+            segments.push("s".to_string());
+            segments.push(n.to_string());
+        }
+    }
+    OpKind::Call {
+        target: CallTarget::function_path(segments),
+        args: crate::model::call_args(vec![]),
+        result_ty: ValueType::Ref(None),
+    }
+}
+
+fn option_const_value(op: &OpKind) -> Option<Option<i64>> {
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        args,
+        ..
+    } = op
+    else {
+        return None;
+    };
+    if !args.is_empty() || segments.first().map(String::as_str) != Some("__option_const") {
+        return None;
+    }
+    match segments.as_slice() {
+        [_, n] if n == "n" => Some(None),
+        [_, s, payload] if s == "s" => Some(Some(payload.parse().ok()?)),
+        _ => None,
+    }
+}
+
 pub(in crate::front::mir) fn const_lit_to_op(value: ConstLit) -> Option<OpKind> {
     match value {
         ConstLit::Int(n) => Some(OpKind::ConstInt(n)),
@@ -5804,6 +5914,7 @@ pub(in crate::front::mir) fn const_lit_to_op(value: ConstLit) -> Option<OpKind> 
         ConstLit::EnumDisc(n) => i64::try_from(n).ok().map(OpKind::ConstInt),
         ConstLit::Str(s) => Some(str_const_op(s)),
         ConstLit::Char(c) => Some(OpKind::ConstInt(i64::from(c))),
+        ConstLit::OptionScalar(opt) => Some(option_const_op(opt)),
         ConstLit::Checked(..) | ConstLit::CheckedUInt(..) | ConstLit::BitflagBits(_) => None,
     }
 }
