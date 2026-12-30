@@ -20994,7 +20994,10 @@ pub fn fixedview(
 /// `__length_hint__` is observable;
 /// `parity_tests/iterable_consumers_length_hint_order.py` records the
 /// order measured on v3.15.0. No `@jit.*` hint upstream reads the hint
-/// value.
+/// value. At tag `v3.15.0` `PyObject_LengthHint` is called for iteration
+/// only by `list_extend_iter_lock_held` (`Objects/listobject.c`);
+/// `PySequence_Tuple` (`Objects/abstract.c`) and `_PyDict_FromKeys`
+/// (`Objects/dictobject.c`) do not call it.
 pub fn fixedview_no_hint(
     w_obj: PyObjectRef,
     expected_length: isize,

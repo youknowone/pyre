@@ -13159,16 +13159,12 @@ fn drive_unpack_iterable_trace(
                     meta.partial_trace().is_none() && meta.has_compiled_targets(target)
                 })
             };
-            let jumped_into_existing = jump_into.is_some();
-            let outcome = if let Some(target) = jump_into {
-                let original = meta
-                    .trace_ctx()
-                    .map(|ctx| ctx.root_green_key())
-                    .unwrap_or(green_key);
-                meta.compile_trace_from_interp(target, &jump_boxes, original)
-            } else {
-                meta.compile_loop(&jump_boxes)
-            };
+            let original = meta
+                .trace_ctx()
+                .map(|ctx| ctx.root_green_key())
+                .unwrap_or(green_key);
+            let (outcome, jumped_into_existing) =
+                meta.compile_trace_then_loop(jump_into, &jump_boxes, original);
             refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
@@ -13903,16 +13899,12 @@ fn drive_list_extend_trace(
                     meta.partial_trace().is_none() && meta.has_compiled_targets(target)
                 })
             };
-            let jumped_into_existing = jump_into.is_some();
-            let outcome = if let Some(target) = jump_into {
-                let original = meta
-                    .trace_ctx()
-                    .map(|ctx| ctx.root_green_key())
-                    .unwrap_or(green_key);
-                meta.compile_trace_from_interp(target, &jump_boxes, original)
-            } else {
-                meta.compile_loop(&jump_boxes)
-            };
+            let original = meta
+                .trace_ctx()
+                .map(|ctx| ctx.root_green_key())
+                .unwrap_or(green_key);
+            let (outcome, jumped_into_existing) =
+                meta.compile_trace_then_loop(jump_into, &jump_boxes, original);
             refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
@@ -14539,16 +14531,12 @@ fn drive_update_set_trace(
                     meta.partial_trace().is_none() && meta.has_compiled_targets(target)
                 })
             };
-            let jumped_into_existing = jump_into.is_some();
-            let outcome = if let Some(target) = jump_into {
-                let original = meta
-                    .trace_ctx()
-                    .map(|ctx| ctx.root_green_key())
-                    .unwrap_or(green_key);
-                meta.compile_trace_from_interp(target, &jump_boxes, original)
-            } else {
-                meta.compile_loop(&jump_boxes)
-            };
+            let original = meta
+                .trace_ctx()
+                .map(|ctx| ctx.root_green_key())
+                .unwrap_or(green_key);
+            let (outcome, jumped_into_existing) =
+                meta.compile_trace_then_loop(jump_into, &jump_boxes, original);
             refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
@@ -14992,16 +14980,12 @@ fn drive_filter_trace(
                     meta.partial_trace().is_none() && meta.has_compiled_targets(target)
                 })
             };
-            let jumped_into_existing = jump_into.is_some();
-            let outcome = if let Some(target) = jump_into {
-                let original = meta
-                    .trace_ctx()
-                    .map(|ctx| ctx.root_green_key())
-                    .unwrap_or(green_key);
-                meta.compile_trace_from_interp(target, &jump_boxes, original)
-            } else {
-                meta.compile_loop(&jump_boxes)
-            };
+            let original = meta
+                .trace_ctx()
+                .map(|ctx| ctx.root_green_key())
+                .unwrap_or(green_key);
+            let (outcome, jumped_into_existing) =
+                meta.compile_trace_then_loop(jump_into, &jump_boxes, original);
             refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
@@ -15424,8 +15408,13 @@ fn run_compiled_filter(
             match resolution {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                     break Some(
-                        filter_crn_from_live(live.reds(), reverse, roots.get(base), roots.get(base + 1))
-                            .expect("a compiled bridge continues with every portal red"),
+                        filter_crn_from_live(
+                            live.reds(),
+                            reverse,
+                            roots.get(base),
+                            roots.get(base + 1),
+                        )
+                        .expect("a compiled bridge continues with every portal red"),
                     );
                 }
                 Some(crate::call_jit::BridgeResolution::Finished(cv)) => {
@@ -15905,16 +15894,12 @@ fn drive_unpack_into_trace(
                     meta.partial_trace().is_none() && meta.has_compiled_targets(target)
                 })
             };
-            let jumped_into_existing = jump_into.is_some();
-            let outcome = if let Some(target) = jump_into {
-                let original = meta
-                    .trace_ctx()
-                    .map(|ctx| ctx.root_green_key())
-                    .unwrap_or(green_key);
-                meta.compile_trace_from_interp(target, &jump_boxes, original)
-            } else {
-                meta.compile_loop(&jump_boxes)
-            };
+            let original = meta
+                .trace_ctx()
+                .map(|ctx| ctx.root_green_key())
+                .unwrap_or(green_key);
+            let (outcome, jumped_into_existing) =
+                meta.compile_trace_then_loop(jump_into, &jump_boxes, original);
             refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {

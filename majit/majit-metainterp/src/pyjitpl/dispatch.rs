@@ -5357,15 +5357,11 @@ where
         funcptr_reg: u16,
         func: i64,
         args: [&[JitCallArg]; 3],
-        trace_descr: &majit_ir::DescrRef,
         result_kind: Option<JitArgKind>,
     ) -> bool {
         let caller = self.frames.current_mut();
         let is_const = caller.int_regs[funcptr_reg as usize].is_some_and(|op| op.is_constant());
-        let elidable = trace_descr
-            .as_call_descr()
-            .is_some_and(|descr| descr.get_extra_info().check_is_elidable());
-        if !is_const || elidable || func == 0 {
+        if !is_const || func == 0 {
             return false;
         }
         let Some(jitcode) = crate::jitcode::global_build_descr_pool()
