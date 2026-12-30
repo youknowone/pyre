@@ -1,6 +1,7 @@
 //! `_pickle.Unpickler` — `interp_pickle.py W_Unpickler` (atom + container subset).
 
 use pyre_object::PyObjectRef;
+use pyre_object::rlist::{self, RList};
 
 use pyre_interpreter::PyError;
 
@@ -72,13 +73,12 @@ pub struct W_Unpickler {
     w_file_peek: PyObjectRef,
     /// Bound optional `readinto` of the input stream, `None` when absent.
     w_file_readinto: PyObjectRef,
-    /// Result stack — a Python `list` (GC-managed across `read` allocs).
-    /// Object strategy, like `w_memo`: a GET pushes the memoized object here
-    /// and whatever pops it must be that same object, which an unboxing
-    /// strategy breaks by wrapping a fresh one per read.
-    w_stack: PyObjectRef,
-    /// Saved stacks for the MARK machinery — a Python `list` of lists.
-    w_metastack: PyObjectRef,
+    /// `interp_pickle.py W_Unpickler.load` `self.stack = []`: an `RList`,
+    /// `PY_NULL` outside `load` before the first one. Declared as `PyObjectRef`
+    /// because that is the spelling `pyre_class` traces.
+    stack: PyObjectRef,
+    /// `self.metastack = []`: an `RList` of `RList`s.
+    metastack: PyObjectRef,
     /// Memo — a position-indexed Python `list` (`interp_pickle.py:2016`). Unset
     /// slots hold `PY_NULL`; the Object strategy keeps stored values by pointer
     /// identity (a GET returns the exact memoized object).
@@ -133,8 +133,8 @@ fn new_unpickler(cls: PyObjectRef) -> PyObjectRef {
             w_file_readline: pyre_object::w_none(),
             w_file_peek: pyre_object::w_none(),
             w_file_readinto: pyre_object::w_none(),
-            w_stack: pyre_object::w_none(),
-            w_metastack: pyre_object::w_none(),
+            stack: pyre_object::PY_NULL,
+            metastack: pyre_object::PY_NULL,
             w_memo: pyre_object::w_none(),
             w_memo_dict: pyre_object::w_none(),
             memo_index: 0,
@@ -248,8 +248,8 @@ impl W_Unpickler {
             current.w_file_readline = pyre_object::w_none();
             current.w_file_peek = pyre_object::w_none();
             current.w_file_readinto = pyre_object::w_none();
-            current.w_stack = pyre_object::w_none();
-            current.w_metastack = pyre_object::w_none();
+            current.stack = pyre_object::PY_NULL;
+            current.metastack = pyre_object::PY_NULL;
             current.w_memo = pyre_object::w_none();
             current.w_memo_dict = pyre_object::w_none();
             current.w_buffers = pyre_object::w_none();
@@ -334,8 +334,8 @@ impl W_Unpickler {
         current.w_memo_dict = pyre_object::w_none();
         current.memo_index = 0;
         current.proto = 0;
-        current.w_stack = pyre_object::w_none();
-        current.w_metastack = pyre_object::w_none();
+        current.stack = pyre_object::PY_NULL;
+        current.metastack = pyre_object::PY_NULL;
         unpickler_write_barrier(pyre_object::gc_roots::shadow_stack_get(self_slot));
         Ok(())
     }
@@ -722,7 +722,7 @@ fn cur(slot: usize) -> &'static mut W_Unpickler {
 }
 
 /// Old-to-young / incremental-mark write barrier for a store into the
-/// unpickler's own GC-pointer fields (`w_stack` / `w_metastack` / `w_memo` /
+/// unpickler's own GC-pointer fields (`stack` / `metastack` / `w_memo` /
 /// `w_input` / …). RPython's GC transform emits `ll_writebarrier` after every
 /// such store; the hand-written port must call it, or an incremental major
 /// collection sweeps a freshly stored (white) child that the already-marked
@@ -749,13 +749,13 @@ fn load_impl(slot: usize) -> Result<PyObjectRef, PyError> {
     // Fresh stack each load; the memo persists across `load` calls so a
     // later object can back-reference one memoized by an earlier load
     // (lazily created when the unpickler was built only via `__new__`).
-    let w_stack = pyre_object::listobject::w_list_new_empty();
+    let stack = new_stack()?;
     let me = cur(slot);
-    me.w_stack = w_stack;
+    me.stack = stack;
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
-    let w_metastack = pyre_object::listobject::w_list_new_empty();
+    let metastack = new_stack()?;
     let me = cur(slot);
-    me.w_metastack = w_metastack;
+    me.metastack = metastack;
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
     if unsafe { pyre_object::is_none(cur(slot).w_memo) } {
         let w_memo = pyre_object::listobject::w_list_new_empty();
@@ -783,9 +783,7 @@ fn load_impl(slot: usize) -> Result<PyObjectRef, PyError> {
         let opcode = read_opcode(slot)?;
         if opcode == op::STOP {
             skip_consumed(slot)?;
-            let me = cur(slot);
-            return unsafe { pyre_object::listobject::w_list_pop_end(me.w_stack) }
-                .ok_or_else(|| unpickling_error("STOP with empty stack"));
+            return pop(slot);
         }
         dispatch(slot, opcode)?;
     }
@@ -836,49 +834,97 @@ pub(super) fn loads(
 
 // ── stack / metastack helpers ────────────────────────────────────────
 
-fn push(slot: usize, obj: PyObjectRef) {
-    let me = cur(slot);
-    unsafe { pyre_object::listobject::w_list_append(me.w_stack, obj) };
+/// `Pdata_stack_underflow`.
+fn stack_underflow(slot: usize) -> PyError {
+    // [3.15-spec] one message, or "unexpected MARK found" under a MARK <->
+    // `interp_pickle.py` `data_pop` / `_stack_top` name the opcode; evidence:
+    // v3.15.0 `Modules/_pickle.c Pdata_stack_underflow`.
+    if unsafe { rlist::ll_length(cur(slot).metastack as *mut RList) } > 0 {
+        unpickling_error("unexpected MARK found")
+    } else {
+        unpickling_error("unpickling stack underflow")
+    }
+}
+
+fn push(slot: usize, obj: PyObjectRef) -> Result<(), PyError> {
+    if !unsafe { rlist::ll_append(cur(slot).stack as *mut RList, obj) } {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
+    Ok(())
 }
 
 /// `data_pop` — pop the top of the current stack.
 fn pop(slot: usize) -> Result<PyObjectRef, PyError> {
-    let me = cur(slot);
-    unsafe { pyre_object::listobject::w_list_pop_end(me.w_stack) }
-        .ok_or_else(|| unpickling_error("unpickling stack underflow"))
+    let stack = cur(slot).stack as *mut RList;
+    if unsafe { rlist::ll_length(stack) } == 0 {
+        return Err(stack_underflow(slot));
+    }
+    let obj = unsafe { rlist::ll_pop_default(stack) };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
+    Ok(obj)
 }
 
 /// `_stack_top` — the top of the current stack without removing it.
-fn top(slot: usize, opcode_name: &str) -> Result<PyObjectRef, PyError> {
-    let me = cur(slot);
-    let n = unsafe { pyre_object::listobject::w_list_len(me.w_stack) };
-    if n < 1 {
-        return Err(unpickling_error(&format!("stack empty in {opcode_name}")));
+fn top(slot: usize) -> Result<PyObjectRef, PyError> {
+    let stack = cur(slot).stack as *mut RList;
+    let n = unsafe { rlist::ll_length(stack) };
+    if n == 0 {
+        return Err(stack_underflow(slot));
     }
-    Ok(unsafe { pyre_object::listobject::w_list_getitem(me.w_stack, (n - 1) as i64).unwrap() })
+    Ok(unsafe { rlist::ll_getitem_fast(stack, n - 1) })
+}
+
+/// Replace the current stack top. The stack is not empty.
+fn set_top(slot: usize, obj: PyObjectRef) {
+    let stack = cur(slot).stack as *mut RList;
+    unsafe {
+        rlist::ll_setitem_fast(stack, rlist::ll_length(stack) - 1, obj);
+    }
+}
+
+fn new_stack() -> Result<PyObjectRef, PyError> {
+    let stack = rlist::ll_newemptylist();
+    if stack.is_null() {
+        Err(pyre_interpreter::runtime_ops::fetch_memory_error())
+    } else {
+        Ok(stack as PyObjectRef)
+    }
 }
 
 /// `load_mark` — save the current stack and start a fresh one.
-fn mark(slot: usize) {
+fn mark(slot: usize) -> Result<(), PyError> {
+    let new = new_stack()?;
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(new);
+    let new_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    if !unsafe { rlist::ll_append(cur(slot).metastack as *mut RList, cur(slot).stack) } {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
     let me = cur(slot);
-    unsafe { pyre_object::listobject::w_list_append(me.w_metastack, me.w_stack) };
-    let new_stack = pyre_object::listobject::w_list_new_empty();
-    let me = cur(slot);
-    me.w_stack = new_stack;
+    me.stack = pyre_object::gc_roots::shadow_stack_get(new_slot);
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
+    Ok(())
 }
 
 /// `pop_mark` — return the items pushed since the last MARK and restore the
 /// previous stack.
 fn pop_mark(slot: usize) -> Result<PyObjectRef, PyError> {
-    let me = cur(slot);
-    let mut items = me.w_stack;
+    // [3.15-spec] message <-> `interp_pickle.py pop_mark` "no items on stack";
+    // evidence: v3.15.0 `Modules/_pickle.c marker`.
+    if unsafe { rlist::ll_length(cur(slot).metastack as *mut RList) } == 0 {
+        return Err(unpickling_error("could not find MARK"));
+    }
+    let mut items = cur(slot).stack;
     let prev = pyre_object::with_roots!(items => unsafe {
-        pyre_object::listobject::w_list_pop_end(me.w_metastack)
-    })
-    .ok_or_else(|| unpickling_error("no items on stack"))?;
+        rlist::ll_pop_default(cur(slot).metastack as *mut RList)
+    });
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
     let me = cur(slot);
-    me.w_stack = prev;
+    me.stack = prev;
     unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
     Ok(items)
 }
@@ -906,20 +952,17 @@ fn load_next_buffer(slot: usize) -> Result<(), PyError> {
             });
         }
     };
-    push(slot, w_buf);
-    Ok(())
+    push(slot, w_buf)
 }
 
 /// `load_readonly_buffer` (READONLY_BUFFER) — replace the top buffer with a
 /// read-only memoryview onto it.
 fn load_readonly_buffer(slot: usize) -> Result<(), PyError> {
-    let mut w_buf = top(slot, "READONLY_BUFFER")?;
+    let mut w_buf = top(slot)?;
     let w_memoryview = pyre_object::with_roots!(w_buf => memoryview_type())?;
     let w_mv = call_fn(w_memoryview, &[w_buf])?;
-    let mut w_readonly = call_meth(w_mv, "toreadonly", &[])?;
-    // Replace the top of the stack (`stack[-1] = w_readonly`).
-    pyre_object::with_roots!(w_readonly => pop(slot))?;
-    push(slot, w_readonly);
+    let w_readonly = call_meth(w_mv, "toreadonly", &[])?;
+    set_top(slot, w_readonly);
     Ok(())
 }
 
@@ -1590,25 +1633,25 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             me.saved_input_len = me.input_len;
             me.input_len = me.frame_end;
         }
-        x if x == op::NONE => push(slot, pyre_object::w_none()),
-        x if x == op::NEWTRUE => push(slot, pyre_object::w_bool_from(true)),
-        x if x == op::NEWFALSE => push(slot, pyre_object::w_bool_from(false)),
+        x if x == op::NONE => push(slot, pyre_object::w_none())?,
+        x if x == op::NEWTRUE => push(slot, pyre_object::w_bool_from(true))?,
+        x if x == op::NEWFALSE => push(slot, pyre_object::w_bool_from(false))?,
         x if x == op::BININT => {
             let v = i32::from_le_bytes(read_array(slot)?) as i64;
-            push(slot, pyre_object::w_int_new(v));
+            push(slot, pyre_object::w_int_new(v))?;
         }
         x if x == op::BININT1 => {
             let v = read1(slot)? as i64;
-            push(slot, pyre_object::w_int_new(v));
+            push(slot, pyre_object::w_int_new(v))?;
         }
         x if x == op::BININT2 => {
             let v = u16::from_le_bytes(read_array(slot)?) as i64;
-            push(slot, pyre_object::w_int_new(v));
+            push(slot, pyre_object::w_int_new(v))?;
         }
         x if x == op::LONG1 => {
             let n = read1(slot)? as usize;
             let d = read(slot, n)?;
-            push(slot, decode_long(&d));
+            push(slot, decode_long(&d))?;
         }
         x if x == op::LONG4 => {
             let n = i32::from_le_bytes(read_array(slot)?);
@@ -1617,11 +1660,11 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 return Err(unpickling_error("LONG pickle has negative byte count"));
             }
             let d = read(slot, n as usize)?;
-            push(slot, decode_long(&d));
+            push(slot, decode_long(&d))?;
         }
         x if x == op::BINFLOAT => {
             let f = f64::from_be_bytes(read_array(slot)?);
-            push(slot, pyre_object::w_float_new(f));
+            push(slot, pyre_object::w_float_new(f))?;
         }
         x if x == op::INT => {
             let s = read_line(slot)?;
@@ -1630,7 +1673,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 "01" => pyre_object::w_bool_from(true),
                 _ => parse_int_text(&s)?,
             };
-            push(slot, w);
+            push(slot, w)?;
         }
         x if x == op::LONG => {
             let mut s = read_line(slot)?;
@@ -1638,7 +1681,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             if s.ends_with('L') {
                 s.pop();
             }
-            push(slot, parse_int_text(&s)?);
+            push(slot, parse_int_text(&s)?)?;
         }
         x if x == op::FLOAT => {
             let s = read_line(slot)?;
@@ -1646,7 +1689,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 .trim()
                 .parse::<f64>()
                 .map_err(|_| PyError::value_error("could not convert string to float"))?;
-            push(slot, pyre_object::w_float_new(f));
+            push(slot, pyre_object::w_float_new(f))?;
         }
         x if x == op::UNICODE => {
             // raw-unicode-escape over the line's raw bytes.
@@ -1657,39 +1700,39 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 "decode",
                 &[pyre_object::w_str_new("raw-unicode-escape")],
             )?;
-            push(slot, w_uni);
+            push(slot, w_uni)?;
         }
         x if x == op::SHORT_BINUNICODE => {
             let n = read1(slot)? as usize;
             let d = read(slot, n)?;
-            push(slot, str_from_utf8(&d)?);
+            push(slot, str_from_utf8(&d)?)?;
         }
         x if x == op::BINUNICODE => {
             let n = u32::from_le_bytes(read_array(slot)?) as usize;
             let d = read(slot, n)?;
-            push(slot, str_from_utf8(&d)?);
+            push(slot, str_from_utf8(&d)?)?;
         }
         x if x == op::BINUNICODE8 => {
             let nb = read_array::<8>(slot)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BINUNICODE"))?;
             let d = read(slot, n)?;
-            push(slot, str_from_utf8(&d)?);
+            push(slot, str_from_utf8(&d)?)?;
         }
         x if x == op::SHORT_BINBYTES => {
             let n = read1(slot)? as usize;
             let d = read_counted_bytes(slot, n)?;
-            push(slot, pyre_object::w_bytes_from_bytes(&d));
+            push(slot, pyre_object::w_bytes_from_bytes(&d))?;
         }
         x if x == op::BINBYTES => {
             let n = u32::from_le_bytes(read_array(slot)?) as usize;
             let d = read_counted_bytes(slot, n)?;
-            push(slot, pyre_object::w_bytes_from_bytes(&d));
+            push(slot, pyre_object::w_bytes_from_bytes(&d))?;
         }
         x if x == op::BINBYTES8 => {
             let nb = read_array::<8>(slot)?;
             let n = calc_binsize(&nb).ok_or_else(|| binsize_overflow("BINBYTES"))?;
             let d = read_counted_bytes(slot, n)?;
-            push(slot, pyre_object::w_bytes_from_bytes(&d));
+            push(slot, pyre_object::w_bytes_from_bytes(&d))?;
         }
         // ── legacy protocol-0/1 str ───────────────────────────────────
         x if x == op::STRING => {
@@ -1699,7 +1742,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             let data = strip_string_quotes(&line)?;
             let raw = escape_decode(&data)?;
             let w = decode_string(slot, &raw)?;
-            push(slot, w);
+            push(slot, w)?;
         }
         x if x == op::BINSTRING => {
             // Deprecated BINSTRING uses a signed 32-bit length.
@@ -1709,63 +1752,62 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             }
             let d = read(slot, n as usize)?;
             let w = decode_string(slot, &d)?;
-            push(slot, w);
+            push(slot, w)?;
         }
         x if x == op::SHORT_BINSTRING => {
             let n = read1(slot)? as usize;
             let d = read(slot, n)?;
             let w = decode_string(slot, &d)?;
-            push(slot, w);
+            push(slot, w)?;
         }
         // ── stack ────────────────────────────────────────────────────
-        x if x == op::MARK => mark(slot),
+        x if x == op::MARK => mark(slot)?,
         x if x == op::POP => {
-            // Pop a stack item, or discard the topmost MARK group.
-            let me = cur(slot);
-            let n = unsafe { pyre_object::listobject::w_list_len(me.w_stack) };
-            if n > 0 {
+            if unsafe { rlist::ll_length(cur(slot).stack as *mut RList) } > 0 {
                 pop(slot)?;
-            } else {
+            } else if unsafe { rlist::ll_length(cur(slot).metastack as *mut RList) } > 0 {
                 pop_mark(slot)?;
+            } else {
+                return Err(stack_underflow(slot));
             }
         }
         x if x == op::POP_MARK => {
             pop_mark(slot)?;
         }
         x if x == op::DUP => {
-            let v = top(slot, "DUP")?;
-            push(slot, v);
+            let v = top(slot)?;
+            push(slot, v)?;
         }
         // ── tuple ─────────────────────────────────────────────────────
-        x if x == op::EMPTY_TUPLE => push(slot, pyre_object::tupleobject::w_tuple_new(Vec::new())),
+        x if x == op::EMPTY_TUPLE => push(slot, pyre_object::tupleobject::w_tuple_new(Vec::new()))?,
         x if x == op::TUPLE => {
             let items = pop_mark(slot)?;
-            push(slot, list_to_tuple(items));
+            push(slot, items_to_tuple(items))?;
         }
         x if x == op::TUPLE1 => {
             let a = pop(slot)?;
-            push(slot, pyre_object::tupleobject::w_tuple_new(vec![a]));
+            push(slot, pyre_object::tupleobject::w_tuple_new(vec![a]))?;
         }
         x if x == op::TUPLE2 => {
             let mut b = pop(slot)?;
             let a = pyre_object::with_roots!(b => pop(slot))?;
-            push(slot, pyre_object::tupleobject::w_tuple_new(vec![a, b]));
+            push(slot, pyre_object::tupleobject::w_tuple_new(vec![a, b]))?;
         }
         x if x == op::TUPLE3 => {
             let mut c = pop(slot)?;
             let mut b = pyre_object::with_roots!(c => pop(slot))?;
             let a = pyre_object::with_roots!(b, c => pop(slot))?;
-            push(slot, pyre_object::tupleobject::w_tuple_new(vec![a, b, c]));
+            push(slot, pyre_object::tupleobject::w_tuple_new(vec![a, b, c]))?;
         }
         // ── list ──────────────────────────────────────────────────────
-        x if x == op::EMPTY_LIST => push(slot, pyre_object::listobject::w_list_new(Vec::new())),
+        x if x == op::EMPTY_LIST => push(slot, pyre_object::listobject::w_list_new(Vec::new()))?,
         x if x == op::LIST => {
             let items = pop_mark(slot)?;
-            push(slot, list_copy(items));
+            push(slot, items_to_list(items))?;
         }
         x if x == op::APPEND => {
             let mut value = pop(slot)?;
-            let w_list = pyre_object::with_roots!(value => top(slot, "APPEND"))?;
+            let w_list = pyre_object::with_roots!(value => top(slot))?;
             call_meth(w_list, "append", &[value])?;
         }
         x if x == op::APPENDS => {
@@ -1775,33 +1817,36 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             let _roots = pyre_object::gc_roots::push_roots();
             let _ = pyre_object::gc_roots::pin_root(items);
             let items_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let w_list = top(slot, "APPENDS")?;
+            let w_list = top(slot)?;
             match pyre_interpreter::baseobjspace::findattr_result(w_list, "extend")? {
                 Some(extend) if !unsafe { pyre_object::is_none(extend) } => {
+                    let _ = pyre_object::gc_roots::pin_root(extend);
+                    let extend_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                    let w_items =
+                        items_to_list(pyre_object::gc_roots::shadow_stack_get(items_slot));
                     call_fn(
-                        extend,
-                        &[pyre_object::gc_roots::shadow_stack_get(items_slot)],
+                        pyre_object::gc_roots::shadow_stack_get(extend_slot),
+                        &[w_items],
                     )?;
                 }
                 _ => {
                     // `do_append`: GetAttr `append` even when the item list
                     // is empty (`b'N(e.'` must raise AttributeError).
-                    let w_list = top(slot, "APPENDS")?;
+                    let w_list = top(slot)?;
                     let append = pyre_interpreter::baseobjspace::getattr_str(w_list, "append")?;
                     let _ = pyre_object::gc_roots::pin_root(append);
                     let append_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
                     let n = unsafe {
-                        pyre_object::listobject::w_list_len(
-                            pyre_object::gc_roots::shadow_stack_get(items_slot),
+                        rlist::ll_length(
+                            pyre_object::gc_roots::shadow_stack_get(items_slot) as *mut RList
                         )
                     };
                     for i in 0..n {
                         let item = unsafe {
-                            pyre_object::listobject::w_list_getitem(
-                                pyre_object::gc_roots::shadow_stack_get(items_slot),
-                                i as i64,
+                            rlist::ll_getitem_fast(
+                                pyre_object::gc_roots::shadow_stack_get(items_slot) as *mut RList,
+                                i,
                             )
-                            .unwrap()
                         };
                         call_fn(
                             pyre_object::gc_roots::shadow_stack_get(append_slot),
@@ -1812,66 +1857,70 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             }
         }
         // ── dict ──────────────────────────────────────────────────────
-        x if x == op::EMPTY_DICT => push(slot, pyre_object::dictmultiobject::w_dict_new()),
+        x if x == op::EMPTY_DICT => push(slot, pyre_object::dictmultiobject::w_dict_new())?,
         x if x == op::DICT => {
-            let items = pop_mark(slot)?;
-            let w_dict = pyre_object::dictmultiobject::w_dict_new();
-            let w_dict = dict_update_from_pairs(w_dict, items)?;
-            push(slot, w_dict);
+            let mut items = pop_mark(slot)?;
+            let w_dict =
+                pyre_object::with_roots!(items => pyre_object::dictmultiobject::w_dict_new());
+            let w_dict = dict_update_from_pairs(w_dict, items, "DICT")?;
+            push(slot, w_dict)?;
         }
         x if x == op::SETITEM => {
             let mut value = pop(slot)?;
             let mut key = pyre_object::with_roots!(value => pop(slot))?;
-            let w_dict = pyre_object::with_roots!(key, value => top(slot, "SETITEM"))?;
+            let w_dict = pyre_object::with_roots!(key, value => top(slot))?;
             pyre_interpreter::baseobjspace::setitem(w_dict, key, value)?;
         }
         x if x == op::SETITEMS => {
             let mut items = pop_mark(slot)?;
-            let w_dict = pyre_object::with_roots!(items => top(slot, "SETITEMS"))?;
-            dict_update_from_pairs(w_dict, items)?;
+            let w_dict = pyre_object::with_roots!(items => top(slot))?;
+            dict_update_from_pairs(w_dict, items, "SETITEMS")?;
         }
         // ── set / frozenset ───────────────────────────────────────────
-        x if x == op::EMPTY_SET => push(slot, pyre_object::setobject::w_set_new()),
+        x if x == op::EMPTY_SET => push(slot, pyre_object::setobject::w_set_new())?,
         x if x == op::FROZENSET => {
             let items = pop_mark(slot)?;
-            push(slot, list_to_frozenset(items));
+            let w_set = items_to_frozenset(items)?;
+            push(slot, w_set)?;
         }
         x if x == op::ADDITEMS => {
             let items = pop_mark(slot)?;
             let _roots = pyre_object::gc_roots::push_roots();
             let _ = pyre_object::gc_roots::pin_root(items);
             let items_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let w_set = top(slot, "ADDITEMS")?;
+            let w_set = top(slot)?;
             let w_set_type =
                 pyre_interpreter::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
             if unsafe { pyre_interpreter::baseobjspace::isinstance_w(w_set, w_set_type) } {
                 // `PySet_Check`: `set` and its subclasses (not `frozenset`)
                 // take the `update` path; `set.update(items)` dispatches
                 // through the (possibly overridden) method.
+                let _ = pyre_object::gc_roots::pin_root(w_set);
+                let set_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                let w_tuple = items_to_tuple(pyre_object::gc_roots::shadow_stack_get(items_slot));
                 call_meth(
-                    w_set,
+                    pyre_object::gc_roots::shadow_stack_get(set_slot),
                     "update",
-                    &[pyre_object::gc_roots::shadow_stack_get(items_slot)],
+                    &[w_tuple],
                 )?;
             } else {
                 // `load_additems`: GetAttr `add` even when the item list is
                 // empty (`b'N(\x90.'` must raise AttributeError).
-                let w_set = top(slot, "ADDITEMS")?;
+                let w_set = top(slot)?;
                 let add = pyre_interpreter::baseobjspace::getattr_str(w_set, "add")?;
                 let _ = pyre_object::gc_roots::pin_root(add);
                 let add_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
                 let n = unsafe {
-                    pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(
-                        items_slot,
-                    ))
+                    rlist::ll_length(
+                        pyre_object::gc_roots::shadow_stack_get(items_slot) as *mut RList
+                    )
                 };
                 for i in 0..n {
                     let item = unsafe {
-                        pyre_object::listobject::w_list_getitem(
-                            pyre_object::gc_roots::shadow_stack_get(items_slot),
-                            i as i64,
+                        rlist::ll_getitem_fast(
+                            pyre_object::gc_roots::shadow_stack_get(items_slot) as *mut RList,
+                            i,
                         )
-                        .unwrap()
                     };
                     call_fn(pyre_object::gc_roots::shadow_stack_get(add_slot), &[item])?;
                 }
@@ -1885,7 +1934,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             push(
                 slot,
                 pyre_object::bytearrayobject::w_bytearray_from_bytes(&d),
-            );
+            )?;
         }
         // ── proto-5 out-of-band buffers ───────────────────────────────
         x if x == op::NEXT_BUFFER => load_next_buffer(slot)?,
@@ -1910,12 +1959,12 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    push(slot, packed_list_sentinel(kind));
+                    push(slot, packed_list_sentinel(kind))?;
                     return Ok(());
                 }
             }
             let v = call_find_class_names(slot, &module, &name)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::STACK_GLOBAL => {
             let mut w_name = pop(slot)?;
@@ -1925,7 +1974,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 return Err(unpickling_error("STACK_GLOBAL requires str"));
             }
             let v = call_find_class(slot, w_module, w_name)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::EXT1 => {
             let code = read1(slot)? as i64;
@@ -1941,7 +1990,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
         }
         x if x == op::REDUCE => {
             let mut w_args = pop(slot)?;
-            let w_func = pyre_object::with_roots!(w_args => top(slot, "REDUCE"))?;
+            let w_func = pyre_object::with_roots!(w_args => top(slot))?;
             let _roots = pyre_object::gc_roots::push_roots();
             let _ = pyre_object::gc_roots::pin_root(w_args);
             let args_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
@@ -1976,14 +2025,7 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
                 )?;
                 let _ = pyre_object::gc_roots::pin_root(w_obj);
                 let result_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                let me = cur(slot);
-                unsafe {
-                    pyre_object::listobject::w_list_setitem(
-                        me.w_stack,
-                        pyre_object::listobject::w_list_len(me.w_stack) as i64 - 1,
-                        pyre_object::gc_roots::shadow_stack_get(result_slot),
-                    );
-                }
+                set_top(slot, pyre_object::gc_roots::shadow_stack_get(result_slot));
                 return Ok(());
             }
             // PyPy `Arguments(space, [], w_stararg=w_args)` accepts every
@@ -2005,36 +2047,29 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             let result_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             // The callable remains in place at stack[-1], matching PyPy's
             // `_stack_top`; replace it with the reduction result.
-            let me = cur(slot);
-            unsafe {
-                pyre_object::listobject::w_list_setitem(
-                    me.w_stack,
-                    pyre_object::listobject::w_list_len(me.w_stack) as i64 - 1,
-                    pyre_object::gc_roots::shadow_stack_get(result_slot),
-                );
-            }
+            set_top(slot, pyre_object::gc_roots::shadow_stack_get(result_slot));
         }
         x if x == op::NEWOBJ => {
             let mut w_args = pop(slot)?;
             let w_cls = pyre_object::with_roots!(w_args => pop(slot))?;
             let w_obj = new_instance_star(w_cls, w_args, None)?;
-            push(slot, w_obj);
+            push(slot, w_obj)?;
         }
         x if x == op::NEWOBJ_EX => {
             let mut w_kwargs = pop(slot)?;
             let mut w_args = pyre_object::with_roots!(w_kwargs => pop(slot))?;
             let w_cls = pyre_object::with_roots!(w_args, w_kwargs => pop(slot))?;
             let w_obj = new_instance_star(w_cls, w_args, Some(w_kwargs))?;
-            push(slot, w_obj);
+            push(slot, w_obj)?;
         }
         x if x == op::BUILD => {
             let mut w_state = pop(slot)?;
-            let w_inst = pyre_object::with_roots!(w_state => top(slot, "BUILD"))?;
+            let w_inst = pyre_object::with_roots!(w_state => top(slot))?;
             build_instance(w_inst, w_state)?;
         }
         // ── memo ──────────────────────────────────────────────────────
         x if x == op::MEMOIZE => {
-            let v = top(slot, "MEMOIZE")?;
+            let v = top(slot)?;
             memo_append(slot, v);
         }
         x if x == op::PUT => {
@@ -2042,33 +2077,33 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             if i < 0 {
                 return Err(PyError::value_error("negative PUT argument"));
             }
-            let v = top(slot, "PUT")?;
+            let v = top(slot)?;
             memo_put(slot, i, v);
         }
         x if x == op::BINPUT => {
             let i = read1(slot)? as i64;
-            let v = top(slot, "BINPUT")?;
+            let v = top(slot)?;
             memo_put(slot, i, v);
         }
         x if x == op::LONG_BINPUT => {
             let i = u32::from_le_bytes(read_array(slot)?) as i64;
-            let v = top(slot, "LONG_BINPUT")?;
+            let v = top(slot)?;
             memo_put(slot, i, v);
         }
         x if x == op::GET => {
             let i = read_line_int(slot)?;
             let v = memo_get(slot, i)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::BINGET => {
             let i = read1(slot)? as i64;
             let v = memo_get(slot, i)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::LONG_BINGET => {
             let i = u32::from_le_bytes(read_array(slot)?) as i64;
             let v = memo_get(slot, i)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::PERSID => {
             let pid = read_line_bytes(slot)?;
@@ -2079,65 +2114,30 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             }
             let w_pid = str_from_utf8(&pid)?;
             let v = persistent_load(slot, w_pid)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::BINPERSID => {
             let w_pid = pop(slot)?;
             let v = persistent_load(slot, w_pid)?;
-            push(slot, v);
+            push(slot, v)?;
         }
         x if x == op::INST => {
             let module = read_line(slot)?;
             let name = read_line(slot)?;
             let mut w_cls = call_find_class_names(slot, &module, &name)?;
-            let w_args = pyre_object::with_roots!(w_cls => pop_mark(slot))?;
-            let v = instantiate(w_cls, w_args)?;
-            push(slot, v);
+            let items = pyre_object::with_roots!(w_cls => pop_mark(slot))?;
+            let v = instantiate(w_cls, items, 0)?;
+            push(slot, v)?;
         }
         x if x == op::OBJ => {
-            let args = pop_mark(slot)?;
-            let _obj_roots = pyre_object::gc_roots::push_roots();
-            let args_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(args);
-            let n = unsafe {
-                pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(
-                    args_slot,
-                ))
-            };
+            let items = pop_mark(slot)?;
+            let n = unsafe { rlist::ll_length(items as *mut RList) };
             if n == 0 {
-                return Err(unpickling_error("OBJ opcode with empty stack"));
+                return Err(stack_underflow(slot));
             }
-            let mut w_cls = unsafe {
-                pyre_object::listobject::w_list_getitem(
-                    pyre_object::gc_roots::shadow_stack_get(args_slot),
-                    0,
-                )
-                .unwrap()
-            };
-            let cls_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_cls);
-            let mut rest_slots = Vec::with_capacity((n as usize).saturating_sub(1));
-            for i in 1..n {
-                let item = unsafe {
-                    pyre_object::listobject::w_list_getitem(
-                        pyre_object::gc_roots::shadow_stack_get(args_slot),
-                        i as i64,
-                    )
-                    .unwrap()
-                };
-                let item_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(item);
-                rest_slots.push(item_slot);
-            }
-            w_cls = pyre_object::gc_roots::shadow_stack_get(cls_slot);
-            let rest: Vec<PyObjectRef> = rest_slots
-                .iter()
-                .map(|&s| pyre_object::gc_roots::shadow_stack_get(s))
-                .collect();
-            let w_rest =
-                pyre_object::with_roots!(w_cls => pyre_object::listobject::w_list_new(rest));
-            let v = instantiate(w_cls, w_rest)?;
-            push(slot, v);
+            let w_cls = unsafe { rlist::ll_getitem_fast(items as *mut RList, 0) };
+            let v = instantiate(w_cls, items, 1)?;
+            push(slot, v)?;
         }
         _ => {
             return Err(unpickling_error("unsupported opcode in this build"));
@@ -2146,59 +2146,22 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
     Ok(())
 }
 
-/// Build a tuple from the items of a (popped) stack list.
-fn list_to_tuple(items: PyObjectRef) -> PyObjectRef {
-    let n = unsafe { pyre_object::listobject::w_list_len(items) };
-    // `w_list_getitem` boxes on the Range/Integer/Float strategies, so each
-    // item is pinned as it arrives rather than gathered into a plain `Vec`.
-    // The popped list has no stack owner left, so retain and reload it too.
-    let list_roots = pyre_object::gc_roots::push_roots();
-    let list_slot = list_roots.publish(&[items]);
-    list_roots.normalize(list_slot, 1);
-    let mut rooted = pyre_object::gc_roots::RootedItems::new();
-    for i in 0..n {
-        rooted.push(unsafe {
-            pyre_object::listobject::w_list_getitem(list_roots.get(list_slot), i as i64).unwrap()
-        });
-    }
-    let v = rooted.take();
-    pyre_object::tupleobject::w_tuple_new(v)
+fn items_to_tuple(items: PyObjectRef) -> PyObjectRef {
+    pyre_object::tupleobject::w_tuple_new(unsafe { rlist::ll_items_to_vec(items as *mut RList) })
 }
 
-/// Build a frozenset from the items of a (popped) stack list.
-fn list_to_frozenset(items: PyObjectRef) -> PyObjectRef {
-    let n = unsafe { pyre_object::listobject::w_list_len(items) };
-    // `w_list_getitem` boxes on the Range/Integer/Float strategies, so each
-    // item is pinned as it arrives rather than gathered into a plain `Vec`.
-    let list_roots = pyre_object::gc_roots::push_roots();
-    let list_slot = list_roots.publish(&[items]);
-    list_roots.normalize(list_slot, 1);
-    let mut rooted = pyre_object::gc_roots::RootedItems::new();
-    for i in 0..n {
-        rooted.push(unsafe {
-            pyre_object::listobject::w_list_getitem(list_roots.get(list_slot), i as i64).unwrap()
-        });
-    }
-    let v = rooted.take();
-    pyre_object::setobject::w_frozenset_from_items(&v)
+/// `objspace.py newfrozenset`: the items as a tuple, then the ordinary
+/// `frozenset` initialization, which raises the error of an element's
+/// `__hash__` or `__eq__`.
+fn items_to_frozenset(items: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let mut w_tuple = items_to_tuple(items);
+    let mut w_set = pyre_object::with_roots!(w_tuple => pyre_object::setobject::w_frozenset_new());
+    pyre_object::with_roots!(w_set => pyre_interpreter::typedef::set_init_from_iterable_impl(w_set, w_tuple, true))?;
+    Ok(w_set)
 }
 
-/// Copy a (popped) stack list into a fresh list.
-fn list_copy(items: PyObjectRef) -> PyObjectRef {
-    let n = unsafe { pyre_object::listobject::w_list_len(items) };
-    // `w_list_getitem` boxes on the Range/Integer/Float strategies, so each
-    // item is pinned as it arrives rather than gathered into a plain `Vec`.
-    let list_roots = pyre_object::gc_roots::push_roots();
-    let list_slot = list_roots.publish(&[items]);
-    list_roots.normalize(list_slot, 1);
-    let mut rooted = pyre_object::gc_roots::RootedItems::new();
-    for i in 0..n {
-        rooted.push(unsafe {
-            pyre_object::listobject::w_list_getitem(list_roots.get(list_slot), i as i64).unwrap()
-        });
-    }
-    let v = rooted.take();
-    pyre_object::listobject::w_list_new(v)
+fn items_to_list(items: PyObjectRef) -> PyObjectRef {
+    pyre_object::listobject::w_list_new(unsafe { rlist::ll_items_to_vec(items as *mut RList) })
 }
 
 /// PyPy `_ascii_list_from_packed` / `_bytes_list_from_packed`.
@@ -2274,7 +2237,11 @@ fn packed_list_from_args(
 }
 
 /// Set `dict[items[2k]] = items[2k+1]` for each pair in a (popped) stack list.
-fn dict_update_from_pairs(w_dict: PyObjectRef, items: PyObjectRef) -> Result<PyObjectRef, PyError> {
+fn dict_update_from_pairs(
+    w_dict: PyObjectRef,
+    items: PyObjectRef,
+    opcode: &str,
+) -> Result<PyObjectRef, PyError> {
     // `pop_mark()` detached `items` from the unpickler's traced stack and the
     // DICT opcode passes a freshly allocated dictionary.  Keep both containers
     // alive while key hashing/equality can call back into Python and collect.
@@ -2283,10 +2250,12 @@ fn dict_update_from_pairs(w_dict: PyObjectRef, items: PyObjectRef) -> Result<PyO
     let _ = pyre_object::gc_roots::pin_root(w_dict);
     let _ = pyre_object::gc_roots::pin_root(items);
     let n = unsafe {
-        pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(base + 1))
+        rlist::ll_length(pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut RList)
     };
     if !n.is_multiple_of(2) {
-        return Err(unpickling_error("odd number of items for DICT"));
+        return Err(unpickling_error(&format!(
+            "odd number of items for {opcode}"
+        )));
     }
     let mut i = 0;
     let k_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2295,13 +2264,10 @@ fn dict_update_from_pairs(w_dict: PyObjectRef, items: PyObjectRef) -> Result<PyO
     let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
     while i < n {
         let current_items = pyre_object::gc_roots::shadow_stack_get(base + 1);
-        let k =
-            unsafe { pyre_object::listobject::w_list_getitem(current_items, i as i64).unwrap() };
+        let k = unsafe { rlist::ll_getitem_fast(current_items as *mut RList, i) };
         pyre_object::gc_roots::shadow_stack_set(k_slot, k);
         let current_items = pyre_object::gc_roots::shadow_stack_get(base + 1);
-        let v = unsafe {
-            pyre_object::listobject::w_list_getitem(current_items, (i + 1) as i64).unwrap()
-        };
+        let v = unsafe { rlist::ll_getitem_fast(current_items as *mut RList, i + 1) };
         pyre_object::gc_roots::shadow_stack_set(v_slot, v);
         pyre_interpreter::baseobjspace::setitem(
             pyre_object::gc_roots::shadow_stack_get(base),
@@ -2476,7 +2442,7 @@ fn get_extension(slot: usize, code: i64) -> Result<(), PyError> {
         pyre_object::gc_roots::shadow_stack_get(code_slot),
     )? && !unsafe { pyre_object::is_none(obj) }
     {
-        push(slot, obj);
+        push(slot, obj)?;
         return Ok(());
     }
     let w_inverted = unsafe { std::ptr::addr_of!((*state).w_inverted_registry).read() };
@@ -2523,7 +2489,7 @@ fn get_extension(slot: usize, code: i64) -> Result<(), PyError> {
         pyre_object::gc_roots::shadow_stack_get(code_slot),
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
     )?;
-    push(slot, pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    push(slot, pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
     Ok(())
 }
 
@@ -2644,15 +2610,17 @@ fn persistent_load(slot: usize, w_pid: PyObjectRef) -> Result<PyObjectRef, PyErr
 /// `_instantiate` — build an old-style INST / OBJ instance. With args, or a
 /// non-type class, or a `__getinitargs__`, call the class; otherwise build
 /// via `__new__` without invoking `__init__`.
-fn instantiate(mut w_cls: PyObjectRef, mut w_args: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let n = unsafe { pyre_object::listobject::w_list_len(w_args) };
-    let has_getinitargs = pyre_object::with_roots!(w_args, w_cls => pyre_interpreter::baseobjspace::findattr_result(w_cls, "__getinitargs__"))?.is_some();
+fn instantiate(
+    mut w_cls: PyObjectRef,
+    mut items: PyObjectRef,
+    start: usize,
+) -> Result<PyObjectRef, PyError> {
+    let n = unsafe { rlist::ll_length(items as *mut RList) } - start;
+    let has_getinitargs = pyre_object::with_roots!(items, w_cls => pyre_interpreter::baseobjspace::findattr_result(w_cls, "__getinitargs__"))?.is_some();
     let is_type = unsafe { pyre_object::typeobject::is_type(w_cls) };
     if n > 0 || !is_type || has_getinitargs {
-        let args: Vec<PyObjectRef> = (0..n)
-            .map(|i| unsafe { pyre_object::listobject::w_list_getitem(w_args, i as i64).unwrap() })
-            .collect();
-        call_fn(w_cls, &args)
+        let args = unsafe { rlist::ll_items_to_vec(items as *mut RList) };
+        call_fn(w_cls, &args[start..])
     } else {
         new_instance(w_cls, &[])
     }
