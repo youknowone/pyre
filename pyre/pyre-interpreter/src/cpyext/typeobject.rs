@@ -597,7 +597,8 @@ pub(super) unsafe fn forget_type_mirror(raw: *mut CPyObject) {
 }
 
 /// `type_traverse`'s `visit(tp_dict)`, `visit(tp_mro)`, `visit(tp_bases)` and
-/// `visit(tp_base)`, read as [`super::gc::c_edges`] reads a `tp_traverse`.
+/// `visit(tp_base)`, and the two names of a heap type, read as
+/// [`super::gc::c_edges`] reads a `tp_traverse`.
 ///
 /// A type's MRO names the type itself, so the tuple minted for `tp_mro` refers
 /// back through the mirror holding it: the tuple's count roots the tuple, the
@@ -618,12 +619,21 @@ pub(super) fn type_mirror_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
             true => unsafe { &raw mut (*base).ob_base.ob_base },
             false => std::ptr::null_mut(),
         };
+        let (name, qualname) = match is_heap_type(mirror) {
+            true => {
+                let heap = mirror as *mut CPyHeapTypeObject;
+                unsafe { ((*heap).ht_name, (*heap).ht_qualname) }
+            }
+            false => (std::ptr::null_mut(), std::ptr::null_mut()),
+        };
         let referents: Vec<usize> = unsafe {
             [
                 (*mirror).tp_dict,
                 (*mirror).tp_bases,
                 (*mirror).tp_mro,
                 base,
+                name,
+                qualname,
             ]
         }
         .into_iter()
