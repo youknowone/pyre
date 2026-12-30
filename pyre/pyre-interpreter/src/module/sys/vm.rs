@@ -1575,7 +1575,7 @@ fn exc_info_next_instruction(
     else {
         return None;
     };
-    Some((opcode_pc, instruction.deoptimize(), op_arg))
+    Some((opcode_pc, instruction, op_arg))
 }
 
 /// Return the wrapped constant loaded by `instruction`, preserving the
@@ -1626,7 +1626,7 @@ fn exc_info_result_needs_traceback_at(frame: &crate::pyframe::PyFrame, call_pc: 
     let Some((call_instruction, _)) = crate::pyopcode::decode_instruction_at(code, call_pc) else {
         return true;
     };
-    if !matches!(call_instruction.deoptimize(), Instruction::Call { .. }) {
+    if !matches!(call_instruction, Instruction::Call { .. }) {
         return true;
     }
 
@@ -5428,7 +5428,7 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(pc, unit)| {
-                matches!(unit.op.deoptimize(), Instruction::Call { .. }).then_some(pc)
+                matches!(unit.op, Instruction::Call { .. }).then_some(pc)
             })
             .expect("source must contain CALL");
         frame.last_instr = call_pc as isize;
