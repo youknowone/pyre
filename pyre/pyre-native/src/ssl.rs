@@ -10,7 +10,6 @@ use std::io::Cursor;
 #[cfg(not(feature = "host_env"))]
 use std::io::Write;
 use std::sync::Arc;
-#[cfg(not(feature = "host_env"))]
 use std::sync::Once;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +27,6 @@ use rustpython_host_env::ssl::session::{ClientSessionKind, SESSION_CACHE_SIZE};
 #[cfg(feature = "host_env")]
 use rustpython_host_env::ssl::{cipher, keylog, msg, providers::CryptoExt};
 
-#[cfg(not(feature = "host_env"))]
 static INSTALL_PROVIDER: Once = Once::new();
 
 /// Install the process-wide rustls provider before constructing TLS state.
@@ -38,20 +36,22 @@ static INSTALL_PROVIDER: Once = Once::new();
 /// name is already admitted by CPython's `test_ssl` backend-version check.
 #[inline(never)]
 pub fn ensure_provider() {
-    #[cfg(feature = "host_env")]
-    {
-        use rustls::crypto::aws_lc_rs;
-        let ext = CryptoExt {
-            all_cipher_suites: Some(CIPHER_SUITES),
-            default_cipher_suites: Some(CIPHER_SUITES),
-            all_kx_groups: Some(aws_lc_rs::ALL_KX_GROUPS),
-            any_supported_key: Some(aws_lc_rs::sign::any_supported_type),
-            ticketer: aws_lc_rs::Ticketer::new,
-        };
-        let _ = CryptoExt::set_provider(aws_lc_rs::default_provider(), ext);
-    }
-    #[cfg(not(feature = "host_env"))]
+    // `set_provider` fails for the second caller even while the first one has
+    // not stored the `CryptoExt` yet, so the others wait for it here.
     INSTALL_PROVIDER.call_once(|| {
+        #[cfg(feature = "host_env")]
+        {
+            use rustls::crypto::aws_lc_rs;
+            let ext = CryptoExt {
+                all_cipher_suites: Some(CIPHER_SUITES),
+                default_cipher_suites: Some(CIPHER_SUITES),
+                all_kx_groups: Some(aws_lc_rs::ALL_KX_GROUPS),
+                any_supported_key: Some(aws_lc_rs::sign::any_supported_type),
+                ticketer: aws_lc_rs::Ticketer::new,
+            };
+            let _ = CryptoExt::set_provider(aws_lc_rs::default_provider(), ext);
+        }
+        #[cfg(not(feature = "host_env"))]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
