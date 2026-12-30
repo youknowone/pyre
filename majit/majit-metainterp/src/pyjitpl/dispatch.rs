@@ -5516,7 +5516,12 @@ where
         else {
             return false;
         };
-        if jitcode.jitdriver_sd().is_some() || jitcode.must_be_called_by_tracer() {
+        // The state slots belong to the portal frame, so a callee that reads
+        // them runs as the residual call.
+        if jitcode.jitdriver_sd().is_some()
+            || jitcode.reads_identity_slots()
+            || jitcode.must_be_called_by_tracer()
+        {
             if crate::majit_log_enabled() {
                 eprintln!("[jit] indirect call of {} stays residual", jitcode.name());
             }

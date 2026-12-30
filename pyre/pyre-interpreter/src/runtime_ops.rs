@@ -2404,6 +2404,9 @@ fn unpack_ex_slots(
                 list_len,
             );
         }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(fetch_memory_error());
+        }
     }
     let mut slots = Vec::with_capacity(before + 1 + after);
     slots.extend((0..before).map(|i| pyre_object::gc_roots::shadow_stack_get(head_base + i)));
