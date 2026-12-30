@@ -643,6 +643,26 @@ impl Framer {
     }
 }
 
+/// `PyMember_SetOne` for `Py_T_INT`: the value of `__index__` as a C `int`,
+/// and whether it was truncated.
+/// [3.15-spec] `__index__` then C `int` truncation <-> `interp_pickle.py`
+/// `W_Pickler.set_fast_w` `space.int_w`; evidence: v3.15.0
+/// `Python/structmember.c PyMember_SetOne`.
+fn int_member_w(w_value: PyObjectRef) -> Result<(i32, bool), PyError> {
+    let long_overflow = || PyError::overflow_error("Python int too large to convert to C long");
+    let value = match pyre_interpreter::baseobjspace::int_w(
+        pyre_interpreter::baseobjspace::space_index(w_value)?,
+    ) {
+        Err(err) if err.kind == pyre_interpreter::PyErrorKind::OverflowError => {
+            return Err(long_overflow());
+        }
+        value => value?,
+    };
+    let long = std::ffi::c_long::try_from(value).map_err(|_| long_overflow())?;
+    let truncated = i32::try_from(long).is_err();
+    Ok((long as i32, truncated))
+}
+
 #[pyre_interpreter::pyre_methods(
     doc = "Pickler(file, protocol=None) -> pickler writing to file.",
     _text_signature_ = "(file, protocol=None, fix_imports=True, buffer_callback=None)"
@@ -831,7 +851,20 @@ impl W_Pickler {
 
     #[setter]
     fn set_bin(&mut self, w_value: PyObjectRef) -> Result<(), PyError> {
-        self.bin = pyre_interpreter::baseobjspace::int_w(w_value)?;
+        let _roots = pyre_object::gc_roots::push_roots();
+        let _ = pyre_object::gc_roots::pin_root(self as *mut W_Pickler as PyObjectRef);
+        let self_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let _ = pyre_object::gc_roots::pin_root(w_value);
+        let value_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let (value, truncated) = int_member_w(pyre_object::gc_roots::shadow_stack_get(value_slot))?;
+        cur_pickler(self_slot).bin = value as i64;
+        if truncated {
+            pyre_interpreter::warn::warn_category(
+                "Truncation of value to int",
+                "RuntimeWarning",
+                1,
+            )?;
+        }
         Ok(())
     }
 
@@ -843,8 +876,20 @@ impl W_Pickler {
 
     #[setter]
     fn set_fast(&mut self, w_value: PyObjectRef) -> Result<(), PyError> {
-        // `interp_pickle.py` stores `space.int_w(w_val)`.
-        self.fast = pyre_interpreter::baseobjspace::int_w(w_value)?;
+        let _roots = pyre_object::gc_roots::push_roots();
+        let _ = pyre_object::gc_roots::pin_root(self as *mut W_Pickler as PyObjectRef);
+        let self_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let _ = pyre_object::gc_roots::pin_root(w_value);
+        let value_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let (value, truncated) = int_member_w(pyre_object::gc_roots::shadow_stack_get(value_slot))?;
+        cur_pickler(self_slot).fast = value as i64;
+        if truncated {
+            pyre_interpreter::warn::warn_category(
+                "Truncation of value to int",
+                "RuntimeWarning",
+                1,
+            )?;
+        }
         Ok(())
     }
 

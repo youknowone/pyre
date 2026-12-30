@@ -82,4 +82,47 @@ u.persistent_load = lambda pid: pid
 assert raises(TypeError, lambda: pickle.Unpickler.__init__(u, io.BytesIO(), buffers=42))
 pickle.Unpickler.__init__(u, io.BytesIO(b"\x80\x02U\x02idQ."))
 assert raises(pickle.UnpicklingError, u.load)
+
+
+class UE(pickle.UnpicklingError):
+    pass
+
+
+class NI(NotImplementedError):
+    pass
+
+
+class Pay:
+    def __init__(self):
+        self.n = 1
+
+    def read(self, n):
+        if self.n:
+            self.n = 0
+            return b"K"
+        raise UE("u")
+
+    def readline(self):
+        return b""
+
+
+assert raises(EOFError, lambda: load(no_peek(b"", read_exc=UE("u"))), "Ran out of input")
+assert raises(UE, lambda: load(Pay()))
+assert raises(EOFError, lambda: load(File(one, peek_exc=UE("pk"))), "Ran out of input")
+assert load(File(one, peek_exc=NI("no"))) == [1, "a"]
+
+
+class B:
+    def __bool__(self):
+        raise KeyError("bool")
+
+
+assert raises(KeyError, lambda: pickle.loads("s", fix_imports=B(), encoding=1))
+assert raises(KeyError, lambda: pickle.Unpickler(1, fix_imports=B(), encoding=1))
+body = b"K\x01.K\x02."
+data = b"\x80\x04\x95" + len(body).to_bytes(8, "little") + body + b"K\x03."
+for src in (no_peek(data), io.BytesIO(data)):
+    u = pickle.Unpickler(src)
+    assert u.load() == 1 and u.load() == 2 and u.load() == 3
+    assert raises(EOFError, u.load, "Ran out of input")
 print("OK")

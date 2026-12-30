@@ -194,6 +194,11 @@ pub(crate) fn unpickling_error(msg: &str) -> PyError {
     pickle_exc("_pickle.UnpicklingError", msg.into())
 }
 
+pub(crate) fn unpickling_error_class() -> PyObjectRef {
+    pyre_interpreter::builtins::lookup_exc_class("_pickle.UnpicklingError")
+        .unwrap_or(pyre_object::PY_NULL)
+}
+
 pub(crate) fn pickling_error(msg: impl Into<rustpython_wtf8::Wtf8Buf>) -> PyError {
     pickle_exc("_pickle.PicklingError", msg.into())
 }

@@ -3,6 +3,8 @@
 # pyre-check: pypy-diverges[AssertionError]: PyPy has no Pickler.bin
 import io
 import pickle
+import struct
+import warnings
 
 
 class Item:
@@ -100,4 +102,29 @@ p = pickle.Pickler(io.BytesIO(), 2); p.memo = {1: (2**32, o)}
 assert raises(pickle.PicklingError, lambda: p.dump(o), "memo id too large for LONG_BINGET")
 out = io.BytesIO(); p = pickle.Pickler(out, 0); p.memo = {1: (2**32, o)}; p.dump(o)
 assert out.getvalue() == b"g4294967296\n."
+
+
+class Idx:
+    def __int__(self):
+        return 5
+
+    def __index__(self):
+        return 0
+
+
+for attr in ("bin", "fast"):
+    p = pickle.Pickler(io.BytesIO(), 2)
+    setattr(p, attr, Idx())
+    assert getattr(p, attr) == 0
+    for v, want in ((1 << 32, 0), ((1 << 32) | 1, 1)):
+        if struct.calcsize("l") == 8:
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                setattr(p, attr, v)
+            assert getattr(p, attr) == want
+            assert len(w) == 1 and w[0].category is RuntimeWarning and str(w[0].message) == "Truncation of value to int"
+        else:
+            assert raises(OverflowError, lambda: setattr(p, attr, v), "Python int too large to convert to C long")
+    assert raises(TypeError, lambda: setattr(p, attr, 1.5), "'float' object cannot be interpreted as an integer")
+    assert raises(OverflowError, lambda: setattr(p, attr, 2 ** 70), "Python int too large to convert to C long")
 print("OK")
