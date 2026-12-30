@@ -65070,6 +65070,110 @@ fn iter_of_a_vec_view_does_not_follow_a_reassigned_reference() {
     assert!(!iter_of_vec_view_walks_the_vec(true));
 }
 
+/// A one-word slice formal is the list (`AbstractBaseListRepr`), so a
+/// whole-`Vec` view passed to it is the header, not the item address
+/// `Vec::deref` binds.
+#[test]
+fn call_of_a_whole_rust_vec_view_passes_the_header() {
+    use crate::model::{CallTarget, OpKind};
+    let span = fixture_span();
+    let generics = mir_json::no_generics();
+    let f64_ty = serde_json::json!({"Scalar": {"Float": "F64"}});
+    let unit = serde_json::json!({"Tuple": []});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": {"types": [f64_ty.clone()]}}
+    });
+    let vec_ref = serde_json::json!({"Ref": ["'_", vec_ty, "Shared"]});
+    let slice_ty = serde_json::json!({"Ref": ["'_", {"Slice": [f64_ty, null]}, "Shared"]});
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let assign = |dest: serde_json::Value, src: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, {"Use": [{"Read": src}, "No"]}]}});
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 1, "locals": [
+            local(0, Some("ret"), &vec_ref),
+            local(1, Some("vec"), &vec_ref),
+            local(2, Some("slice"), &slice_ty),
+            local(3, Some("unit"), &unit),
+        ]},
+        "body": [
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
+                    "args": [{"Read": place(1, &vec_ref)}]
+                },
+                "dest": place(2, &slice_ty),
+                "target": 1,
+                "on_unwind": 3
+            }}}},
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": 2}, "generics": generics}},
+                    "args": [{"Read": place(2, &slice_ty)}]
+                },
+                "dest": place(3, &unit),
+                "target": 2,
+                "on_unwind": 3
+            }}}},
+            {"statements": [assign(place(0, &vec_ref), place(1, &vec_ref))], "kind": "Regular",
+             "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular",
+             "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               fun_body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": mir_json::signature(&inputs, &output),
+            "body": fun_body,
+        })
+    };
+    let opaque = serde_json::json!("Opaque");
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["alloc", "vec", "Vec"]), "kind": {"Struct": []}},
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "view"], vec![vec_ref.clone()], vec_ref.clone(), body),
+                fun(1, &["alloc", "vec", "<Impl>", "deref"], vec![vec_ref], slice_ty.clone(), opaque.clone()),
+                fun(2, &["fixture", "take"], vec![slice_ty], unit, opaque),
+            ],
+        }),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "view")
+        .unwrap_or_else(|err| panic!("lower view: {err}"));
+    let (block, receiver) = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.operations.iter().find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("take") => {
+                    Some((block, args[0].clone()))
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| panic!("no take in {}", graph.dump()));
+    assert!(
+        block.exits[0].args.contains(&receiver),
+        "take must receive the Vec header; graph={}",
+        graph.dump()
+    );
+}
+
 /// One-word `Vec<i64>` / `Vec<f64>` deref: the trait-impl path emits the
 /// same `ll_vec_items_*` / `ll_vec_length_*` calls as `alloc::vec::<Impl>::deref`.
 #[test]

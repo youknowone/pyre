@@ -1618,6 +1618,37 @@ impl<'a> Lowering<'a> {
                 .expect("cast_instance of a Variable stays a Variable")
                 .clone();
         }
+        // A whole-`Vec` view is the item address (`Vec::deref` with no
+        // length slot). `iter` already walks the header
+        // (`vec_header_of_whole_slice_view`); a one-word slice formal is
+        // the same list (`AbstractBaseListRepr`). Passing the address
+        // annotates the parameter as Integer and `next` cannot
+        // `getanyitem` it.
+        for (index, formal) in call_formals.iter().enumerate() {
+            if pair_lens.iter().any(|(i, _)| *i == index) {
+                continue;
+            }
+            if object_pointer_slice_list_root(formal, self.llbc).is_some()
+                || slice_ty_item_is_object_pointer(formal, self.llbc)
+            {
+                continue;
+            }
+            if tyref_is_u8_window(formal, self.llbc)
+                || tyref_is_shared_ref_to_u8_window(formal, self.llbc)
+            {
+                continue;
+            }
+            if !tyref_is_fat_slice(formal, self.llbc) {
+                continue;
+            }
+            let Some(local) = arg_locals.get(index).copied().flatten() else {
+                continue;
+            };
+            let Some(header) = self.vec_header_of_whole_slice_view(bb_id, local) else {
+                continue;
+            };
+            args[index] = header;
+        }
         // `pairtype(Repr, GCRefRepr).convert_from_to` (`rgcref.py`):
         // a residual GCREF formal (`llmemory.GCREF`) recasts at the
         // call edge (`cast_instance_to_gcref` /
