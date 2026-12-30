@@ -812,6 +812,8 @@ impl ObjectConverter {
 
     fn ignore_tag(&self, object: PyObjectRef) -> AstResult<super::type_comments::IgnoreTag> {
         let value = self.field(object, "tag", "TypeIgnore")?;
+        // [3.15-spec] ast.py `check_string` accepts subclasses; `obj2ast_string`
+        // (Python/Python-ast.c at v3.15.0) takes an exact `str` or `bytes`.
         if unsafe { pyre_object::is_str(value) && pyre_object::is_exact_builtin_instance(value) } {
             Ok(super::type_comments::IgnoreTag::Str(
                 unsafe { pyre_object::w_str_get_wtf8(value) }.to_owned(),
@@ -982,6 +984,9 @@ impl ObjectConverter {
                 self.repr(object)?
             )));
         };
+        // [3.15-spec] ast.py `Module.from_object` fetches both fields before it
+        // converts them; `obj2ast_mod` (Python/Python-ast.c at v3.15.0) converts
+        // `body` before it looks up `type_ignores`.
         let body = pyre_object::with_roots!(object => self.body(object, "body", node))?;
         if node == "Module" {
             self.carried_ignores = self.type_ignores(object)?;
@@ -1211,6 +1216,9 @@ impl ObjectConverter {
                     && self.is_node(pyre_object::gc_roots::shadow_stack_get(base), "If")?
                 {
                     let mut nested = pyre_object::gc_roots::shadow_stack_get(base);
+                    // [3.15-spec] ast.py `If.from_object` converts the position last;
+                    // `obj2ast_stmt` (Python/Python-ast.c at v3.15.0) reads it before
+                    // anything else.
                     let (clause_range, clause_index) =
                         pyre_object::with_roots!(nested => self.location(nested, "stmt"))?.parts();
                     let clause_test =

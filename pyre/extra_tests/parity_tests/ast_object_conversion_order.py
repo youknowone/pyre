@@ -30,6 +30,14 @@ for tag in ("x", b"x", "\udc80"):
     assert got == tag
     assert type(got) is type(tag)
 
+got = compile(
+    ast.Module(body=[], type_ignores=[ast.TypeIgnore(-1, "x")]),
+    "<x>",
+    "exec",
+    ast.PyCF_ONLY_AST,
+)
+assert got.type_ignores[0].lineno == -1
+
 
 class StrSub(str):
     pass
