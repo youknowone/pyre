@@ -33861,15 +33861,16 @@ fn convert_set_to_frozenset(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, c
         let src_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
         let w_frozenset = pyre_object::w_frozenset_new();
-        let w_frozenset = pyre_object::gc_roots::pin_root(w_frozenset);
+        let result_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_frozenset);
         pyre_object::w_set_copy_storage_from(
-            w_frozenset,
+            pyre_object::gc_roots::shadow_stack_get(result_slot),
             pyre_object::gc_roots::shadow_stack_get(src_slot),
         );
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        Ok(Some(w_frozenset))
+        Ok(Some(pyre_object::gc_roots::shadow_stack_get(result_slot)))
     }
 }
 
@@ -34926,15 +34927,16 @@ pub fn set_method_intersection(
     unsafe {
         if pyre_object::is_frozenset(operand_roots.get(operand_base)) {
             let w_frozenset = pyre_object::w_frozenset_new();
-            let w_frozenset = pyre_object::gc_roots::pin_root(w_frozenset);
+            let frozenset_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_frozenset);
             pyre_object::w_set_copy_storage_from(
-                w_frozenset,
+                pyre_object::gc_roots::shadow_stack_get(frozenset_slot),
                 pyre_object::gc_roots::shadow_stack_get(result_slot),
             );
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
-            return Ok(w_frozenset);
+            return Ok(pyre_object::gc_roots::shadow_stack_get(frozenset_slot));
         }
     }
     Ok(pyre_object::gc_roots::shadow_stack_get(result_slot))
@@ -35026,15 +35028,16 @@ pub(crate) fn set_method_symmetric_difference(
     unsafe {
         if pyre_object::is_frozenset(pyre_object::gc_roots::shadow_stack_get(receiver_slot)) {
             let w_frozenset = pyre_object::w_frozenset_new();
-            let w_frozenset = pyre_object::gc_roots::pin_root(w_frozenset);
+            let frozenset_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_frozenset);
             pyre_object::w_set_copy_storage_from(
-                w_frozenset,
+                pyre_object::gc_roots::shadow_stack_get(frozenset_slot),
                 pyre_object::gc_roots::shadow_stack_get(new_slot),
             );
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
-            return Ok(w_frozenset);
+            return Ok(pyre_object::gc_roots::shadow_stack_get(frozenset_slot));
         }
     }
     Ok(pyre_object::gc_roots::shadow_stack_get(new_slot))
