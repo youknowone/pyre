@@ -66112,6 +66112,153 @@ fn owned_ctor_push_str_move_paints_stringbuilder_and_str() {
     );
 }
 
+/// `let mut s = String::new(); s.push_str(x); if s.is_empty() { .. }; s` with
+/// `reader` as the call between the append and the return: `String::is_empty`
+/// reads the builder's length, and any other `&mut String` callee writes the
+/// buffer in place.
+fn lower_string_new_push_then(
+    name: &str,
+    reader: Value,
+    borrow_kind: &str,
+    reader_ty: Value,
+) -> crate::model::FunctionGraph {
+    let string = string_adt();
+    let word = word_ty();
+    let unit = unit_ty();
+    let borrow = ref_string("Mut");
+    let read_borrow = ref_string(borrow_kind);
+    lower_owned_concat(
+        name,
+        vec![string_decl()],
+        vec![
+            subject_decl(
+                name,
+                1,
+                vec![word.clone()],
+                string.clone(),
+                vec![
+                    local_of(0, &string),
+                    local_of(1, &word),
+                    local_of(2, &string),
+                    local_of(3, &borrow),
+                    local_of(4, &unit),
+                    local_of(5, &read_borrow),
+                    local_of(6, &reader_ty),
+                ],
+                vec![
+                    bb(vec![], call_term(1, vec![], place_of(2, &string), 1, 4)),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(3, &borrow),
+                            ref_rvalue(place_of(2, &string), "Mut"),
+                        )],
+                        call_term(
+                            2,
+                            vec![move_op(place_of(3, &borrow)), copy_op(place_of(1, &word))],
+                            place_of(4, &unit),
+                            2,
+                            4,
+                        ),
+                    ),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(5, &read_borrow),
+                            ref_rvalue(place_of(2, &string), borrow_kind),
+                        )],
+                        call_term(
+                            3,
+                            vec![move_op(place_of(5, &read_borrow))],
+                            place_of(6, &reader_ty),
+                            3,
+                            4,
+                        ),
+                    ),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(0, &string),
+                            use_move(place_of(2, &string)),
+                        )],
+                        json!("Return"),
+                    ),
+                    bb(vec![], json!("UnwindResume")),
+                ],
+            ),
+            string_new_decl(),
+            string_push_str_decl(),
+            reader,
+        ],
+    )
+}
+
+/// `s.is_empty()` between the appends and the return keeps `s` a builder:
+/// `StringBuilder.getlength()` compared with zero. The graph returns what
+/// `ll_build` built, so a residual call of it converts the native `String`.
+#[test]
+fn a_length_read_of_a_string_builder_is_getlength() {
+    let graph = lower_string_new_push_then(
+        "push_then_is_empty",
+        json!({
+            "def_id": 3,
+            "item_meta": str_builder_meta(vec![
+                ident_seg("alloc"),
+                ident_seg("string"),
+                ident_seg("String"),
+                string_impl_seg(),
+                ident_seg("is_empty"),
+            ], false),
+            "signature": mir_json::signature(json!([ref_string("Shared")]), bool_ty()),
+            "body": "Opaque",
+        }),
+        "Shared",
+        bool_ty(),
+    );
+    for leaf in [
+        crate::runtime_names::shims::STRINGBUILDER_NEW,
+        crate::runtime_names::shims::STRINGBUILDER_APPEND,
+        crate::runtime_names::shims::STRINGBUILDER_GETLENGTH,
+        crate::runtime_names::shims::STRINGBUILDER_BUILD,
+    ] {
+        assert!(has_path_leaf(&graph, leaf), "{leaf}: {graph:#?}");
+    }
+    for leaf in ["new", "push_str", "is_empty"] {
+        assert!(!has_path_leaf(&graph, leaf), "{leaf}: {graph:#?}");
+    }
+    assert!(graph.returns_str_for_rust_string(), "{graph:#?}");
+}
+
+/// `String::new()` whose buffer an opaque `fill(&mut s)` writes is that call,
+/// not the constant `""`: the graph returns `s`, and a constant would make
+/// every caller fold the result to the empty string. What it returns is the
+/// native header.
+#[test]
+fn a_string_mutated_in_place_is_not_born_as_the_empty_constant() {
+    let graph = lower_string_new_push_then(
+        "push_then_fill",
+        json!({
+            "def_id": 3,
+            "item_meta": str_builder_meta(vec![ident_seg("fixture"), ident_seg("fill")], true),
+            "signature": mir_json::signature(json!([ref_string("Mut")]), unit_ty()),
+            "body": "Opaque",
+        }),
+        "Mut",
+        unit_ty(),
+    );
+    assert!(has_path_leaf(&graph, "new"), "{graph:#?}");
+    assert!(has_path_leaf(&graph, "fill"), "{graph:#?}");
+    let empty_constant = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(&op.kind, OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().is_some_and(|segment| segment == "__str_const"))
+        });
+    assert!(!empty_constant, "{graph:#?}");
+    assert!(!graph.return_is_str, "{graph:#?}");
+}
+
 /// `let buf = Wtf8Buf::from_string(s); return buf` appends nothing, so `buf`
 /// is `s` itself. The same constructor followed by an append is a builder.
 #[test]

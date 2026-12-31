@@ -203,6 +203,13 @@ extern "C" fn majit_stringbuilder_build_jit_abi(builder: i64) -> i64 {
     )
 }
 
+/// Residual ABI for the `__majit_stringbuilder_getlength` marker when rtyper
+/// did not lower it to `ll_getlength`. One receiver, the builder word.
+extern "C" fn majit_stringbuilder_getlength_jit_abi(builder: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::majit_stringbuilder_getlength_jit_abi");
+    pyre_object::rbuilder::rbuilder_runtime::ll_getlength(builder)
+}
+
 /// Residual ABI for the `__majit_stringbuilder_append` marker when rtyper did
 /// not lower it to `getattr` + `append`. Receiver and piece are builder/str
 /// words (`flowspace_adapter` `__majit_stringbuilder_append`).
@@ -8323,6 +8330,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::jit_ll_build",
         pyre_object::rbuilder::rbuilder_runtime::jit_ll_build,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_object::rbuilder::jit_ll_getlength",
+        "pyre_object::jit_ll_getlength",
+        pyre_object::rbuilder::rbuilder_runtime::jit_ll_getlength,
+    );
     cpa2!(
         &mut entries,
         "pyre_object::rbuilder::ll_append_res0",
@@ -8330,12 +8343,17 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::rbuilder::rbuilder_runtime::jit_ll_append_res0,
     );
     // Front markers the rtyper lowers to `newstringbuilder` / `ll_new` /
-    // `ll_append` / `ll_build`. A residual that still names a marker needs
-    // this address.
+    // `ll_append` / `ll_getlength` / `ll_build`. A residual that still names
+    // a marker needs this address.
     cp2!(
         &mut entries,
         "__majit_stringbuilder_append",
         majit_stringbuilder_append_jit_abi,
+    );
+    cp1!(
+        &mut entries,
+        "__majit_stringbuilder_getlength",
+        majit_stringbuilder_getlength_jit_abi,
     );
     cp1!(
         &mut entries,
@@ -16251,6 +16269,8 @@ mod tests {
         assert_eq!(bindings["__majit_stringbuilder_new"], sb_new);
         let sb_build = majit_stringbuilder_build_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_build"], sb_build);
+        let sb_getlength = majit_stringbuilder_getlength_jit_abi as *const () as usize as i64;
+        assert_eq!(bindings["__majit_stringbuilder_getlength"], sb_getlength);
         let sb_append = majit_stringbuilder_append_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_append"], sb_append);
         let first_non_ascii =
