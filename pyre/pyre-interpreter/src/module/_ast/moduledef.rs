@@ -678,6 +678,7 @@ fn ast_init_from(positional: &[PyObjectRef], kwargs: Option<PyObjectRef>) -> cra
             return Err(crate::PyError::attribute_error_with_context(
                 format!("type object '{owner}' has no attribute '_fields'"),
                 roots.get(w_type_slot),
+                pyre_object::PY_NULL,
                 "_fields",
             ));
         }

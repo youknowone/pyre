@@ -4021,7 +4021,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::setattr_str",
         crate::opcode_ops::jit_baseobjspace_setattr_str,
     );
-    cpa3!(
+    cpa4!(
         &mut entries,
         "pyre_interpreter::baseobjspace::object_setattr",
         "pyre_interpreter::object_setattr",
@@ -14747,8 +14747,8 @@ mod tests {
             (
                 "pyresult-getattr-miss-error",
                 "pyre_interpreter::baseobjspace::getattr_miss_error",
-                2,
-                "getattr_miss_error must be registered at arity 2",
+                3,
+                "getattr_miss_error must be registered at arity 3",
             ),
             (
                 "pyresult-getattr-special",

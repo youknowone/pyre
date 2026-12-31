@@ -1933,7 +1933,7 @@ fn lazy_import_descr_getattro(args: &[PyObjectRef]) -> Result<PyObjectRef, crate
     }
     let name_s = str_value(name).unwrap_or("");
     match pyre_object::with_roots!(name, self_ => {
-        crate::baseobjspace::object_getattribute(self_, name_s)
+        crate::baseobjspace::object_getattribute(self_, name, name_s)
     }) {
         Ok(v) => Ok(v),
         Err(e) if e.kind == crate::PyErrorKind::AttributeError => {

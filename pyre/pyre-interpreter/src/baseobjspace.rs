@@ -8700,7 +8700,11 @@ unsafe fn getattr_str_instance_like_override(
             );
     if !owner_dispatches_getattribute {
         if pyre_object::descriptor::is_super(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
-            return super_getattribute_str(pyre_object::gc_roots::shadow_stack_get(obj_slot), name);
+            return super_getattribute_str(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                name,
+            );
         }
         return object_getattr_miss(pyre_object::gc_roots::shadow_stack_get(obj_slot), name);
     }
@@ -8846,7 +8850,11 @@ fn getattr_impl(obj: PyObjectRef, w_name: PyObjectRef, name: &str, suppress: boo
     if suppress {
         return Ok(PY_NULL);
     }
-    getattr_miss_error(pyre_object::gc_roots::shadow_stack_get(obj_slot), name)
+    getattr_miss_error(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+        name,
+    )
 }
 
 /// `descroperation.py _handle_getattribute` without its `except`: the
@@ -9079,10 +9087,10 @@ fn getattr_default(obj: PyObjectRef, name: &str, suppress: bool) -> PyResult {
 }
 
 /// [`getattr_default`] for a caller that wants the AttributeError.
-fn getattr_default_or_raise(mut obj: PyObjectRef, name: &str) -> PyResult {
-    let value = pyre_object::with_roots!(obj => getattr_default(obj, name, false))?;
+fn getattr_default_or_raise(mut obj: PyObjectRef, mut w_name: PyObjectRef, name: &str) -> PyResult {
+    let value = pyre_object::with_roots!(obj, w_name => getattr_default(obj, name, false))?;
     if value.is_null() {
-        return getattr_miss_error(obj, name);
+        return getattr_miss_error(obj, w_name, name);
     }
     Ok(value)
 }
@@ -9090,8 +9098,14 @@ fn getattr_default_or_raise(mut obj: PyObjectRef, name: &str) -> PyResult {
 /// `descroperation.py raiseattrerror` for a read.
 // dont_look_inside: builds the message; slow path.
 #[majit_macros::dont_look_inside]
-fn getattr_miss_error(obj: PyObjectRef, name: &str) -> PyResult {
-    Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get))
+fn getattr_miss_error(obj: PyObjectRef, w_name: PyObjectRef, name: &str) -> PyResult {
+    Err(raiseattrerror(
+        obj,
+        w_name,
+        name,
+        PY_NULL,
+        AttrErrorSite::Get,
+    ))
 }
 
 /// [`getattr_impl`] for a caller that holds the attribute name as text.
@@ -9190,18 +9204,17 @@ unsafe fn super_getattribute_wtf8(
 /// is what that selected builtin slot executes.  Keeping the two levels apart
 /// lets a `super` subclass override the slot without making an inherited or
 /// explicit `super.__getattribute__(obj, name)` call recurse.
-fn super_getattribute_str(mut obj: PyObjectRef, name: &str) -> PyResult {
+fn super_getattribute_str(mut obj: PyObjectRef, mut w_name: PyObjectRef, name: &str) -> PyResult {
     unsafe {
         if name != "__class__"
-            && let Some(value) =
-                pyre_object::with_roots!(obj => super_getattribute_wtf8(obj, Wtf8::new(name)))?
+            && let Some(value) = pyre_object::with_roots!(obj, w_name => super_getattribute_wtf8(obj, Wtf8::new(name)))?
         {
             return Ok(value);
         }
     }
-    let value = pyre_object::with_roots!(obj => object_getattr_miss(obj, name))?;
+    let value = pyre_object::with_roots!(obj, w_name => object_getattr_miss(obj, name))?;
     if value.is_null() {
-        return getattr_miss_error(obj, name);
+        return getattr_miss_error(obj, w_name, name);
     }
     Ok(value)
 }
@@ -9219,7 +9232,7 @@ pub fn super_getattribute(mut obj: PyObjectRef, mut w_name: PyObjectRef) -> PyRe
     }
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
     if unsafe { pyre_object::dictmultiobject::wtf8_key_is_utf8(name) } {
-        super_getattribute_str(obj, unsafe {
+        super_getattribute_str(obj, w_name, unsafe {
             pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name)
         })
     } else {
@@ -9250,7 +9263,7 @@ pub(crate) unsafe fn super_getattribute_code_name(
     w_name: PyObjectRef,
 ) -> PyResult {
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    super_getattribute_str(obj, unsafe {
+    super_getattribute_str(obj, w_name, unsafe {
         pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name)
     })
 }
@@ -9487,6 +9500,7 @@ pub fn setattr(obj: PyObjectRef, w_name: PyObjectRef, value: PyObjectRef) -> PyR
         if pyre_object::dictmultiobject::wtf8_key_is_utf8(name) {
             object_setattr(
                 obj,
+                w_name,
                 pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name),
                 value,
             )
@@ -9523,6 +9537,7 @@ pub fn delattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
         if pyre_object::dictmultiobject::wtf8_key_is_utf8(name) {
             object_delattr(
                 obj,
+                w_name,
                 pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name),
             )
         } else {
@@ -9676,12 +9691,12 @@ pub(crate) unsafe fn object_getattribute_surrogate(
         if is_module(obj) {
             let w_dict = pyre_object::w_module_get_w_dict(obj);
             if !w_dict.is_null()
-                && let Some(v) = pyre_object::with_roots!(obj => finditem(w_dict, w_name))?
+                && let Some(v) = pyre_object::with_roots!(obj, w_name => finditem(w_dict, w_name))?
                 && !v.is_null()
             {
                 return Ok(v);
             }
-            return Err(attr_error_wtf8(obj, name));
+            return Err(attr_error_wtf8(obj, w_name, name));
         }
         if is_type(obj) {
             // typeobject.py W_TypeObject.descr_getattribute. A
@@ -9705,7 +9720,7 @@ pub(crate) unsafe fn object_getattribute_surrogate(
             let descr_slot = descr_roots.pin_roots(&[w_descr_obj]);
             if has_w_descr
                 && is_data_descr(descr_roots.get(descr_slot))
-                && let Some(result) = pyre_object::with_roots!(metatype, obj => get(
+                && let Some(result) = pyre_object::with_roots!(metatype, obj, w_name => get(
                     descr_roots.get(descr_slot),
                     obj,
                     metatype,
@@ -9720,7 +9735,7 @@ pub(crate) unsafe fn object_getattribute_surrogate(
             // it back to `w_None` only for a Python-visible `__get__` call.
             if let Some(mut w_value) = lookup_in_type_where_wtf8(obj, name) {
                 if let Some(result) =
-                    pyre_object::with_roots!(w_value => get(w_value, PY_NULL, obj))?
+                    pyre_object::with_roots!(w_value, w_name => get(w_value, PY_NULL, obj))?
                 {
                     return Ok(result);
                 }
@@ -9730,13 +9745,14 @@ pub(crate) unsafe fn object_getattribute_surrogate(
             // `space.get(w_descr, self)`.
             if has_w_descr {
                 let mut descr = descr_roots.get(descr_slot);
-                if let Some(result) = pyre_object::with_roots!(descr => get(descr, obj, metatype))?
+                if let Some(result) =
+                    pyre_object::with_roots!(descr, w_name => get(descr, obj, metatype))?
                 {
                     return Ok(result);
                 }
                 return Ok(descr);
             }
-            return Err(attr_error_wtf8(obj, name));
+            return Err(attr_error_wtf8(obj, w_name, name));
         }
         // Instance / general object: the full descriptor protocol keyed
         // through the WTF-8 MRO view, mirroring object_getattribute.  A
@@ -9774,7 +9790,8 @@ pub(crate) unsafe fn object_getattribute_surrogate(
         // on the same miss; [`exception_peek_dict_backing`] does not.
         let w_dict = pyre_object::with_roots!(obj, w_name, w_type => peek_dict_backing(obj))?;
         if !w_dict.is_null()
-            && let Some(v) = pyre_object::with_roots!(obj, w_type => finditem(w_dict, w_name))?
+            && let Some(v) =
+                pyre_object::with_roots!(obj, w_name, w_type => finditem(w_dict, w_name))?
             && !v.is_null()
         {
             return Ok(v);
@@ -9782,7 +9799,7 @@ pub(crate) unsafe fn object_getattribute_surrogate(
         if has_w_descr {
             let mut descr = descr_roots.get(descr_slot);
             if let Some(result) =
-                pyre_object::with_roots!(descr, obj, w_type => get(descr, obj, w_type))?
+                pyre_object::with_roots!(descr, obj, w_name, w_type => get(descr, obj, w_type))?
             {
                 return Ok(result);
             }
@@ -9795,7 +9812,7 @@ pub(crate) unsafe fn object_getattribute_surrogate(
             }
             return Ok(descr);
         }
-        Err(attr_error_wtf8(obj, name))
+        Err(attr_error_wtf8(obj, w_name, name))
     }
 }
 
@@ -9872,7 +9889,7 @@ pub unsafe fn object_setattr_surrogate(
             setitem(w_dict, w_name, value)?;
             return Ok(w_none());
         }
-        Err(attr_error_wtf8(obj, name))
+        Err(attr_error_wtf8(obj, w_name, name))
     }
 }
 
@@ -9917,6 +9934,7 @@ pub(crate) unsafe fn object_delattr_surrogate(
             }
             return Err(attr_error_wtf8(
                 pyre_object::gc_roots::shadow_stack_get(base),
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
                 name,
             ));
         }
@@ -9933,8 +9951,7 @@ pub(crate) unsafe fn object_delattr_surrogate(
                 )));
             }
             let _roots = pyre_object::gc_roots::push_roots();
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(obj);
+            let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_name]);
             if crate::type_dict_delete_wtf8(pyre_object::gc_roots::shadow_stack_get(obj_slot), name)
             {
                 // A lone surrogate has no `&str` form, so `mutated` falls
@@ -9945,6 +9962,7 @@ pub(crate) unsafe fn object_delattr_surrogate(
             }
             return Err(attr_error_wtf8(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(obj_slot + 1),
                 name,
             ));
         }
@@ -9961,6 +9979,7 @@ pub(crate) unsafe fn object_delattr_surrogate(
         }
         Err(attr_error_wtf8(
             pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
             name,
         ))
     }
@@ -9971,7 +9990,7 @@ pub(crate) unsafe fn object_delattr_surrogate(
 /// exception argument as WTF-8 instead of reducing it to a Rust string.
 // dont_look_inside: like `raiseattrerror`, builds an error message.
 #[majit_macros::dont_look_inside]
-fn attr_error_wtf8(obj: PyObjectRef, name: &Wtf8) -> PyError {
+fn attr_error_wtf8(obj: PyObjectRef, w_name: PyObjectRef, name: &Wtf8) -> PyError {
     // The name goes in verbatim between the quotes. 3.14 keeps the code point
     // itself, so `getattr(Sub, '\udcfe')` reports `... has no attribute
     // '\udcfe'` holding the lone surrogate; `descroperation.py` renders it
@@ -9987,7 +10006,11 @@ fn attr_error_wtf8(obj: PyObjectRef, name: &Wtf8) -> PyError {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
-    let w_name = pyre_object::w_str_from_wtf8_managed(name.to_wtf8_buf());
+    let w_name = if w_name.is_null() {
+        pyre_object::w_str_from_wtf8_managed(name.to_wtf8_buf())
+    } else {
+        w_name
+    };
     let name_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_name);
     let exc = pyre_object::interp_exceptions::w_exception_new_wtf8(
@@ -10009,7 +10032,7 @@ fn attr_error_wtf8(obj: PyObjectRef, name: &Wtf8) -> PyError {
 
 /// `object.__getattribute__` terminal — the default descriptor protocol
 /// without the user `__getattribute__` override check.
-pub fn object_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
+pub fn object_getattribute(mut obj: PyObjectRef, w_name: PyObjectRef, name: &str) -> PyResult {
     unsafe {
         if is_instance(obj) || is_type(obj) {
             // descroperation.py `Object.descr__getattribute__` uses
@@ -10028,7 +10051,7 @@ pub fn object_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
             // One live set: a pin of the descriptor alone would stale `obj`
             // and `w_type` before the data-descr `get` (`pin_roots`).
             let descr_roots = pyre_object::gc_roots::push_roots();
-            let live_base = descr_roots.pin_roots(&[w_descr_obj, obj, w_type]);
+            let live_base = descr_roots.pin_roots(&[w_descr_obj, obj, w_type, w_name]);
             let descr_slot = live_base;
             obj = descr_roots.get(live_base + 1);
             w_type = descr_roots.get(live_base + 2);
@@ -10091,6 +10114,7 @@ pub fn object_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
                     w_type_get_name(w_type),
                 ),
                 obj,
+                descr_roots.get(live_base + 3),
                 name,
             ));
         }
@@ -10099,26 +10123,34 @@ pub fn object_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
     // their pure descriptor protocol with no `__getattr__` fallback — that
     // belongs to space.getattr, not the bare object.__getattribute__ slot
     // (descroperation.py).
-    getattr_default_or_raise(obj, name)
+    getattr_default_or_raise(obj, w_name, name)
 }
 
 /// typeobject.py `W_TypeObject.descr_getattribute` — the canonical
 /// metatype-data-descriptor, class-MRO, metatype-non-data-descriptor lookup.
-pub(crate) fn type_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
-    let value = pyre_object::with_roots!(obj => object_getattr_miss(obj, name))?;
+pub(crate) fn type_getattribute(
+    mut obj: PyObjectRef,
+    mut w_name: PyObjectRef,
+    name: &str,
+) -> PyResult {
+    let value = pyre_object::with_roots!(obj, w_name => object_getattr_miss(obj, name))?;
     if value.is_null() {
-        return getattr_miss_error(obj, name);
+        return getattr_miss_error(obj, w_name, name);
     }
     Ok(value)
 }
 
 /// module.py `Module.descr_getattribute` — run the object-default descriptor
 /// protocol, then the module-dict `__getattr__` hook on AttributeError.
-pub(crate) fn module_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
-    match pyre_object::with_roots!(obj => object_getattribute(obj, name)) {
+pub(crate) fn module_getattribute(
+    mut obj: PyObjectRef,
+    mut w_name: PyObjectRef,
+    name: &str,
+) -> PyResult {
+    match pyre_object::with_roots!(obj, w_name => object_getattribute(obj, w_name, name)) {
         Ok(value) => Ok(value),
         Err(err) if err.kind == PyErrorKind::AttributeError => unsafe {
-            module_getattr_hook(obj, PY_NULL, name, false)
+            module_getattr_hook(obj, w_name, name, false)
         },
         Err(err) => Err(err),
     }
@@ -10178,7 +10210,7 @@ unsafe fn module_miss_error(obj: PyObjectRef, name: &Wtf8) -> Result<PyError, Py
     unsafe {
         let mut w_dict = pyre_object::w_module_get_w_dict(obj);
         if w_dict.is_null() {
-            return Ok(attr_error_wtf8(obj, &name));
+            return Ok(attr_error_wtf8(obj, PY_NULL, &name));
         }
         let w_modname = match pyre_object::with_roots!(w_dict => finditem_str(w_dict, "__name__"))?
         {
@@ -11422,7 +11454,7 @@ fn object_getattr_special(obj: PyObjectRef, name: &str) -> PyResult {
                     "__code__" | "__globals__" | "__closure__" | "__defaults__" | "__kwdefaults__"
                 )
             {
-                return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get));
+                return Ok(PY_NULL);
             }
             match name {
                 "__code__" => {
@@ -11486,7 +11518,7 @@ fn object_getattr_special(obj: PyObjectRef, name: &str) -> PyResult {
                     // type, and this arm would otherwise answer through
                     // `fget___module__`.
                     if crate::function::is_method_descriptor(obj) {
-                        return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get));
+                        return Ok(PY_NULL);
                     }
                     // `pypy/interpreter/function.py fget___module__`
                     // lazy-resolves from `w_func_globals['__name__']` on
@@ -16675,6 +16707,7 @@ pub fn setattr_str(obj: PyObjectRef, name: &str, value: PyObjectRef) -> PyResult
     }
     object_setattr(
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        PY_NULL,
         name,
         pyre_object::gc_roots::shadow_stack_get(value_slot),
     )
@@ -17102,7 +17135,12 @@ pub(crate) fn exception_attr_set(
 /// that bypasses user `__setattr__` overrides and writes directly
 /// through the descriptor / instance-dict path.  Called by
 /// `object.__setattr__` and as the default path in `setattr`.
-pub fn object_setattr(mut obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> PyResult {
+pub fn object_setattr(
+    mut obj: PyObjectRef,
+    mut w_name: PyObjectRef,
+    name: &str,
+    mut value: PyObjectRef,
+) -> PyResult {
     // `W_BaseException` carries its instance dict on the typed `w_dict` slot but
     // installs no `__dict__` getset in its namespace, so the descriptor walk
     // below finds no exception `__dict__` setter.  A plain base mixed into an
@@ -17134,7 +17172,7 @@ pub fn object_setattr(mut obj: PyObjectRef, name: &str, mut value: PyObjectRef) 
         if w_type.is_null() {
             None
         } else if let Some(mut descr) = lookup_in_type_where(w_type, name) {
-            if pyre_object::with_roots!(descr, obj, value => set(descr, obj, value))? {
+            if pyre_object::with_roots!(descr, obj, w_name, value => set(descr, obj, value))? {
                 return Ok(w_none());
             }
             // descroperation.py:124-126 — `__delete__` but no `__set__`
@@ -17307,7 +17345,7 @@ pub fn object_setattr(mut obj: PyObjectRef, name: &str, mut value: PyObjectRef) 
     let has_w_descr = w_descr.is_some();
     let mut w_descr_obj = w_descr.unwrap_or(PY_NULL);
     if !has_w_descr && unsafe { pyre_object::is_exception(obj) } {
-        let handled = pyre_object::with_roots!(obj, value, w_descr_obj => {
+        let handled = pyre_object::with_roots!(obj, w_name, value, w_descr_obj => {
             exception_attr_set(obj, name, value)
         })?;
         if !handled.is_null() {
@@ -17318,10 +17356,16 @@ pub fn object_setattr(mut obj: PyObjectRef, name: &str, mut value: PyObjectRef) 
     // return` — exception extras land in the lazily allocated
     // `W_BaseException.w_dict` (interp_exceptions.py, 222-225) via
     // the `getdict` exception arm.
-    if pyre_object::with_roots!(obj, w_descr_obj => setdictvalue(obj, name, value))? {
+    if pyre_object::with_roots!(obj, w_name, w_descr_obj => setdictvalue(obj, name, value))? {
         return Ok(w_none());
     }
-    Err(raiseattrerror(obj, name, w_descr_obj, AttrErrorSite::Set))
+    Err(raiseattrerror(
+        obj,
+        w_name,
+        name,
+        w_descr_obj,
+        AttrErrorSite::Set,
+    ))
 }
 
 /// A direct `W_BaseException` reference slot whose hard-coded getattr/setattr
@@ -17765,13 +17809,13 @@ pub(crate) enum AttrErrorSite {
 /// descroperation.py raiseattrerror.
 ///
 /// ```python
-/// def raiseattrerror(space, w_obj, name, w_descr=None):
+/// def raiseattrerror(space, w_obj, w_name, w_descr=None):
 ///     if w_descr is None:
-///         raise oefmt(space.w_AttributeError,
-///                     "'%T' object has no attribute '%s'", w_obj, name)
+///         raise oefmt_attribute_error(space, w_obj, w_name,
+///                                     "'%T' object has no attribute %R")
 ///     else:
 ///         raise oefmt(space.w_AttributeError,
-///                     "'%T' object attribute '%s' is read-only", w_obj, name)
+///                     "'%T' object attribute %R is read-only", w_obj, w_name)
 /// ```
 ///
 /// `w_descr` is `PY_NULL` for the default `None`.
@@ -17784,6 +17828,7 @@ pub(crate) enum AttrErrorSite {
 #[majit_macros::dont_look_inside(word_enums(AttrErrorSite))]
 pub(crate) fn raiseattrerror(
     mut obj: PyObjectRef,
+    mut w_name: PyObjectRef,
     name: &str,
     w_descr: PyObjectRef,
     site: AttrErrorSite,
@@ -17800,7 +17845,7 @@ pub(crate) fn raiseattrerror(
     let has_w_descr = !w_descr.is_null();
     let mut w_descr_obj = w_descr;
     let no_dict_slot = site != AttrErrorSite::Get
-        && pyre_object::with_roots!(obj, w_descr_obj => getdict_backing(obj))
+        && pyre_object::with_roots!(obj, w_name, w_descr_obj => getdict_backing(obj))
             .is_ok_and(|dict| dict.is_null());
     let _ = w_descr_obj;
     // descroperation.py raiseattrerror — with a descriptor in hand, the attribute
@@ -17838,14 +17883,14 @@ pub(crate) fn raiseattrerror(
     let has_suffix = site != AttrErrorSite::Get
         && no_dict_slot
         && (site == AttrErrorSite::Namespace
-            || pyre_object::with_roots!(obj => has_generic_setattro(obj)));
+            || pyre_object::with_roots!(obj, w_name => has_generic_setattro(obj)));
     let no_dict_suffix = if has_suffix {
         " and no __dict__ for setting new attributes"
     } else {
         ""
     };
     let message = format!("{subject} has no attribute '{name}'{no_dict_suffix}");
-    PyError::attribute_error_with_context(message, obj, name)
+    PyError::attribute_error_with_context(message, obj, w_name, name)
 }
 
 /// `Py_TYPE(obj)->tp_setattro == PyObject_GenericSetAttr`: the type overrides
@@ -17928,7 +17973,7 @@ pub fn delattr_str(obj: PyObjectRef, name: &str) -> PyResult {
             }
         }
     }
-    object_delattr(obj, name)
+    object_delattr(obj, PY_NULL, name)
 }
 
 /// True for an exception attribute whose class registers a `GetSetProperty`
@@ -17997,7 +18042,7 @@ pub(crate) fn exception_attr_delete(obj: PyObjectRef, name: &str) -> PyResult {
         // `interp_exceptions.py W_OSError.descr_del_written`.
         "characters_written" => return descr_del_written(obj),
         _ if unsafe { exception_deletable_slot(obj, name) } => {
-            return object_setattr(obj, name, w_none());
+            return object_setattr(obj, PY_NULL, name, w_none());
         }
         _ => {}
     }
@@ -18005,7 +18050,7 @@ pub(crate) fn exception_attr_delete(obj: PyObjectRef, name: &str) -> PyResult {
 }
 
 /// Terminal `object.__delattr__` — bypasses user override.
-pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
+pub fn object_delattr(mut obj: PyObjectRef, mut w_name: PyObjectRef, name: &str) -> PyResult {
     if unsafe { pyre_object::function::is_method(obj) } && name == "__class__" {
         return Err(PyError::type_error("can't delete __class__ attribute"));
     }
@@ -18065,7 +18110,7 @@ pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
             let w_dict = pyre_object::w_module_get_w_dict(obj);
             if !w_dict.is_null() {
                 let _name_roots = pyre_object::gc_roots::push_roots();
-                let obj_slot = _name_roots.pin_roots(&[obj, w_dict]);
+                let obj_slot = _name_roots.pin_roots(&[obj, w_dict, w_name]);
                 let name_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
                 match delitem(
@@ -18078,6 +18123,7 @@ pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
                         // returning False raises AttributeError immediately.
                         return Err(raiseattrerror(
                             _name_roots.get(obj_slot),
+                            _name_roots.get(obj_slot + 2),
                             name,
                             PY_NULL,
                             AttrErrorSite::Namespace,
@@ -18124,7 +18170,7 @@ pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
                 if name == "__annotate__" {
                     return Err(PyError::type_error("cannot delete __annotate__ attribute"));
                 }
-                if pyre_object::with_roots!(obj => crate::type_dict_delete(obj, name)) {
+                if pyre_object::with_roots!(obj, w_name => crate::type_dict_delete(obj, name)) {
                     // typeobject.py descr_del___abstractmethods__.
                     if name == "__abstractmethods__" {
                         pyre_object::w_type_set_abstract(obj, false);
@@ -18135,7 +18181,13 @@ pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
                     mutated(obj, name);
                     return Ok(w_none());
                 }
-                return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Namespace));
+                return Err(raiseattrerror(
+                    obj,
+                    w_name,
+                    name,
+                    PY_NULL,
+                    AttrErrorSite::Namespace,
+                ));
             }
         }
     }
@@ -18161,15 +18213,15 @@ pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
     let mut w_descr_obj = w_descr.unwrap_or(PY_NULL);
     if !has_w_descr && unsafe { pyre_object::is_exception(obj) } {
         let handled =
-            pyre_object::with_roots!(obj, w_descr_obj => exception_attr_delete(obj, name))?;
+            pyre_object::with_roots!(obj, w_name, w_descr_obj => exception_attr_delete(obj, name))?;
         if !handled.is_null() {
             return Ok(handled);
         }
     }
     // Instance/general: remove from the instance dict.
-    let w_dict = pyre_object::with_roots!(obj, w_descr_obj => getdict_backing(obj))?;
+    let w_dict = pyre_object::with_roots!(obj, w_name, w_descr_obj => getdict_backing(obj))?;
     if !w_dict.is_null() {
-        let removed = pyre_object::with_roots!(obj, w_descr_obj => unsafe {
+        let removed = pyre_object::with_roots!(obj, w_name, w_descr_obj => unsafe {
             pyre_object::w_dict_delitem_str(w_dict, name)
         });
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -18188,6 +18240,7 @@ pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
     // so a tagged immediate never reaches a raw `ob_type` deref here.
     Err(raiseattrerror(
         obj,
+        w_name,
         name,
         w_descr_obj,
         AttrErrorSite::Delete,
@@ -19902,6 +19955,7 @@ pub fn length_hint(mut w_obj: PyObjectRef, default: i64) -> Result<i64, crate::P
             }
             match getattr_default_or_raise(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                PY_NULL,
                 "__length_hint__",
             ) {
                 Ok(m) => {
@@ -21293,7 +21347,7 @@ unsafe fn iter_check_is_iterator(mut w_obj: PyObjectRef, mut w_iterator: PyObjec
         false
     } else {
         pyre_object::with_roots!(w_obj, w_iterator => {
-            getattr_default_or_raise(w_iterator, "__next__")
+            getattr_default_or_raise(w_iterator, PY_NULL, "__next__")
         })
         .is_ok()
     };

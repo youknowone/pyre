@@ -11812,6 +11812,7 @@ fn exception_getset_absent(w_obj: PyObjectRef, name: &str) -> crate::PyError {
             crate::baseobjspace::object_functionstr_type_name(w_obj)
         ),
         w_obj,
+        PY_NULL,
         name,
     )
 }

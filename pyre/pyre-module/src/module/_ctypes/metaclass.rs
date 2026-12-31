@@ -405,10 +405,10 @@ fn structure_setattr(args: &[PyObjectRef]) -> PyResult {
         ));
     }
     let obj = args[0];
-    let Some(name) = (unsafe { pyre_object::w_str_get_value_opt(args[1]) }) else {
+    let w_name = args[1];
+    let Some(name) = (unsafe { pyre_object::w_str_get_value_opt(w_name) }) else {
         // A lone surrogate names no field. `object_setattr_surrogate` stores
         // it the way `object.__setattr__` stores any other name.
-        let w_name = args[1];
         let text = unsafe { pyre_object::w_str_get_wtf8(w_name) };
         return unsafe {
             pyre_interpreter::baseobjspace::object_setattr_surrogate(obj, w_name, text, args[2])
@@ -428,7 +428,7 @@ fn structure_setattr(args: &[PyObjectRef]) -> PyResult {
             name,
         )));
     }
-    pyre_interpreter::baseobjspace::object_setattr(obj, name, args[2])
+    pyre_interpreter::baseobjspace::object_setattr(obj, w_name, name, args[2])
 }
 
 #[pyre_macros::gc_roots]
