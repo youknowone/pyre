@@ -9021,51 +9021,6 @@ fn getattr_default(obj: PyObjectRef, name: &str, suppress: bool) -> PyResult {
             }
             return Ok(value);
         }
-        // typeobject.py `W_TypeObject.descr_getattribute`: a data
-        // descriptor on the metatype wins; otherwise the value found in the
-        // receiver's own MRO is bound as `space.get(w_value, space.w_None,
-        // self)`. A metatype `__dict__` descriptor, metatype values and the
-        // terminal miss stay with `object_getattr_miss`.
-        if is_type(pyre_object::gc_roots::shadow_stack_get(obj_slot))
-            && let Some(w_metatype) =
-                crate::typedef::r#type(pyre_object::gc_roots::shadow_stack_get(obj_slot))
-        {
-            let metatype_slot = pyre_object::gc_roots::shadow_stack_len();
-            let w_metatype = pyre_object::gc_roots::pin_root(w_metatype.as_ptr());
-            let w_descr = lookup_in_type_where(w_metatype, name).unwrap_or(PY_NULL);
-            let has_data_descr = !w_descr.is_null() && is_data_descr(w_descr);
-            if has_data_descr && name != "__dict__" {
-                match get(
-                    w_descr,
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    pyre_object::gc_roots::shadow_stack_get(metatype_slot),
-                ) {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            if !has_data_descr || name != "__dict__" {
-                let w_value =
-                    lookup_in_type_where(pyre_object::gc_roots::shadow_stack_get(obj_slot), name)
-                        .unwrap_or(PY_NULL);
-                if !w_value.is_null() {
-                    let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let w_value = pyre_object::gc_roots::pin_root(w_value);
-                    match get(
-                        w_value,
-                        PY_NULL,
-                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    ) {
-                        Ok(Some(result)) => return Ok(result),
-                        Ok(None) => {
-                            return Ok(pyre_object::gc_roots::shadow_stack_get(value_slot));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        }
     }
     if !unsafe { is_type(pyre_object::gc_roots::shadow_stack_get(obj_slot)) }
         && let Some(w_type) =
@@ -9082,6 +9037,9 @@ fn getattr_default(obj: PyObjectRef, name: &str, suppress: bool) -> PyResult {
             return Ok(value);
         }
         return object_getattr_special(pyre_object::gc_roots::shadow_stack_get(obj_slot), name);
+    }
+    if unsafe { is_type(pyre_object::gc_roots::shadow_stack_get(obj_slot)) } {
+        return type_getattr(pyre_object::gc_roots::shadow_stack_get(obj_slot), name);
     }
     object_getattr_miss(pyre_object::gc_roots::shadow_stack_get(obj_slot), name)
 }
@@ -10133,7 +10091,7 @@ pub(crate) fn type_getattribute(
     mut w_name: PyObjectRef,
     name: &str,
 ) -> PyResult {
-    let value = pyre_object::with_roots!(obj, w_name => object_getattr_miss(obj, name))?;
+    let value = pyre_object::with_roots!(obj, w_name => type_getattr(obj, name))?;
     if value.is_null() {
         return getattr_miss_error(obj, w_name, name);
     }
@@ -11086,12 +11044,108 @@ pub(crate) fn exception_attr_get(obj: PyObjectRef, name: &str) -> PyResult {
     Ok(pyre_object::PY_NULL)
 }
 
+/// typeobject.py `W_TypeObject.descr_getattribute` up to its `raise`: a
+/// metatype data descriptor, then the class's own MRO value bound with
+/// `__get__(None, type)`, then a metatype non-data descriptor.
+///
+/// Null when none of them answers. `__dict__` and `__annotations__` are null
+/// too: [`object_getattr_miss`] reads both ahead of the metatype's descriptor.
+unsafe fn type_descr_getattribute(
+    obj: PyObjectRef,
+    w_metatype: PyObjectRef,
+    name: &str,
+) -> PyResult {
+    if name == "__dict__" || name == "__annotations__" {
+        return Ok(PY_NULL);
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_metatype]);
+    let w_metatype_slot = obj_slot + 1;
+    let w_descr = lookup_in_type_where(
+        pyre_object::gc_roots::shadow_stack_get(w_metatype_slot),
+        name,
+    );
+    let has_descr = w_descr.is_some();
+    // `get` can run Python; the descriptor is read back from its slot.
+    let descr_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_descr.unwrap_or(PY_NULL));
+    if has_descr && is_data_descr(pyre_object::gc_roots::shadow_stack_get(descr_slot)) {
+        match get(
+            pyre_object::gc_roots::shadow_stack_get(descr_slot),
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_metatype_slot),
+        ) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let w_value = lookup_in_type_where(pyre_object::gc_roots::shadow_stack_get(obj_slot), name);
+    let has_value = w_value.is_some();
+    if !has_value && !has_descr {
+        return Ok(PY_NULL);
+    }
+    // `space.get(w_value, space.w_None, self)`, or `space.get(w_descr, self)`
+    // when the class has no value. A null receiver keeps the unbound form
+    // apart from a lookup on the `None` singleton; `get` materialises
+    // `w_None` for a custom `__get__`.
+    let bound_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(if has_value {
+        w_value.unwrap_or(PY_NULL)
+    } else {
+        pyre_object::gc_roots::shadow_stack_get(descr_slot)
+    });
+    let w_obj = if has_value {
+        PY_NULL
+    } else {
+        pyre_object::gc_roots::shadow_stack_get(obj_slot)
+    };
+    let w_owner = if has_value {
+        pyre_object::gc_roots::shadow_stack_get(obj_slot)
+    } else {
+        pyre_object::gc_roots::shadow_stack_get(w_metatype_slot)
+    };
+    match get(
+        pyre_object::gc_roots::shadow_stack_get(bound_slot),
+        w_obj,
+        w_owner,
+    ) {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => Ok(pyre_object::gc_roots::shadow_stack_get(bound_slot)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The default read of the type object `obj`. `Ok(PY_NULL)` is a miss.
+fn type_getattr(obj: PyObjectRef, name: &str) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    if let Some(w_metatype) =
+        crate::typedef::r#type(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+    {
+        let value = unsafe {
+            type_descr_getattribute(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                w_metatype.as_ptr(),
+                name,
+            )
+        }?;
+        if !value.is_null() {
+            return Ok(value);
+        }
+    }
+    object_getattr_miss(pyre_object::gc_roots::shadow_stack_get(obj_slot), name)
+}
+
 /// The attribute-miss / special-attribute path of `getattribute`, reached only
 /// after the fast descriptor and instance-dict lookups return nothing (a hot
 /// attribute that resolves never enters here). Its `[Option<PyObjectRef>; 2]`
 /// metaclass walks and array indexing are opaque to the annotator; it returns
 /// the blessed `PyResult` carrier, so the whole cold path is residualised
 /// behind one boundary. `Ok(PY_NULL)` is a miss.
+/// A type receiver has already missed in [`type_descr_getattribute`]; only
+/// `__dict__` and `__annotations__` are left here.
 #[majit_macros::dont_look_inside]
 pub(crate) fn object_getattr_miss(obj: PyObjectRef, name: &str) -> PyResult {
     // The receiver may be a nursery exception (or another moving object).
@@ -11108,8 +11162,6 @@ pub(crate) fn object_getattr_miss(obj: PyObjectRef, name: &str) -> PyResult {
             return Ok(dict);
         }
     }
-    // Type objects: look up in type's own dict → base dicts
-    // PyPy: typeobject.py lookup_where → MRO search + descriptor unwrap
     unsafe {
         if is_type(obj) {
             // CPython/PyPy `type_get_annotations` is metadata owned by the
@@ -11204,205 +11256,6 @@ pub(crate) fn object_getattr_miss(obj: PyObjectRef, name: &str) -> PyResult {
                     ));
                 }
                 return Ok(pyre_object::w_dict_proxy_new(w_dict));
-            }
-            // typeobject.py — `space.lookup(self, name)` searches the
-            // complete metaclass MRO, and any data descriptor found there is
-            // consulted before the class's own MRO.  This includes getsets
-            // defined by `type` itself: for example `type.__module__` must
-            // invoke type's descriptor with `type` as its receiver rather
-            // than return the raw descriptor from type's own dictionary.
-            let mut mc_i2 = 0usize;
-            while mc_i2 < w_metaclasses.len() {
-                let w_metaclass = match w_metaclasses[mc_i2] {
-                    Some(w_metaclass) => w_metaclass,
-                    None => {
-                        mc_i2 += 1;
-                        continue;
-                    }
-                };
-                mc_i2 += 1;
-                if is_type(w_metaclass)
-                    && let Some(descr) = lookup_in_type_where(w_metaclass, name)
-                    && is_data_descr(descr)
-                {
-                    match get(descr, obj, w_metaclass) {
-                        Ok(Some(result)) => return Ok(result),
-                        Ok(None) => {}
-                        Err(e) => {
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-
-            // Special type attributes — PyPy: typeobject.py
-            if name == "__class__" {
-                // `pypy/objspace/std/typeobject.py:198 type___class__getter`
-                // returns `self.w_metaclass` (the metaclass).  pyre stamps
-                // each registered builtin type's `w_class` to the
-                // `type` typeobject in `init_typeobjects`'s post-loop
-                // (`typedef.rs`).  Return that directly; falling
-                // through to `lookup_in_type_where` would hit the
-                // `__class__` getset descriptor on the metatype and
-                // recurse.  When `w_class` is null (bootstrap or a
-                // type built before `init_typeobjects`), fall back to
-                // the `type` typeobject so `int.__class__ is type`
-                // still holds.
-                let mc = crate::objspace::std::mapdict::instance_getclass(obj);
-                if !mc.is_null() {
-                    return Ok(mc);
-                }
-                let w_type_type = crate::typedef::w_type();
-                if !w_type_type.is_null() {
-                    return Ok(w_type_type);
-                }
-            }
-            if name == "__name__" {
-                return Ok(pyre_object::w_type_get_name_obj(obj));
-            }
-            if name == "__qualname__" {
-                return Ok(pyre_object::w_type_get_qualname_obj(obj));
-            }
-            if name == "__mro__" {
-                let mro_ptr = w_type_get_mro(obj);
-                if !mro_ptr.is_null() {
-                    return Ok(w_tuple_new((*mro_ptr).to_vec()));
-                }
-            }
-            if name == "__flags__" {
-                // typeobject.py descr__flags — the `tp_flags` bitmask.
-                // A getset on `type`, so a metaclass (a `type` subclass) carries
-                // it in its own MRO; without this short-circuit the type's-own-MRO
-                // path below would bind it with `obj=None` and yield the raw
-                // descriptor instead of the bitmask.
-                return Ok(w_int_new(w_type_get_flags(obj)));
-            }
-            if name == "__bases__" {
-                // typeobject.py descr_get__bases__ — `object` (the root
-                // type) carries no bases tuple; surface the empty tuple rather
-                // than the null sentinel so `reversed(cls.__bases__)` and the
-                // C3 helpers in `functools` don't dereference null.
-                let bases = w_type_get_bases(obj);
-                if bases.is_null() {
-                    return Ok(w_tuple_new(vec![]));
-                }
-                return Ok(bases);
-            }
-            if name == "__base__" {
-                // typeobject.py descr__base — choose the base whose
-                // instance layout is extended, not merely bases[0].
-                let base = pyre_object::typeobject::w_type_get_best_base(obj);
-                if base.is_null() {
-                    return Ok(pyre_object::w_none());
-                }
-                return Ok(base);
-            }
-            if name == "__annotations__" {
-                return type_get_annotations(obj);
-            }
-            if name == "__type_params__" {
-                return type_get_type_params(obj);
-            }
-            // PEP 649: `__annotate__` and `__annotate_func__` are the
-            // same slot. Bytecode stores it as `__annotate_func__` in the
-            // class dict; user code reads it as `__annotate__`. Forward
-            // either name to the other, matching CPython's mapping in
-            // typeobject.c type_get___annotate__.
-            if name == "__annotate__" {
-                return type_get_annotate(obj);
-            }
-            if name == "__annotate_func__" {
-                if let Some(v) = crate::type_dict_lookup(obj, name) {
-                    return Ok(v);
-                }
-                if let Some(v) = crate::type_dict_lookup(obj, "__annotate__") {
-                    return Ok(v);
-                }
-                return Ok(w_none());
-            }
-            // `__abstractmethods__` is a descriptor on `type` that raises
-            // AttributeError when the slot is not populated, NOT a getter
-            // that returns None. abc.update_abstractmethods relies on
-            // hasattr() returning False to short-circuit non-ABCs.
-            if name == "__abstractmethods__" {
-                // typeobject.py uses `w_type.getdictvalue`, i.e.
-                // this type's own dictionary only.  Inheriting a base's
-                // `__abstractmethods__` here makes `inspect.isabstract`
-                // believe ABCMeta.__new__ has already finished while
-                // __init_subclass__ is still running.
-                if let Some(v) = crate::type_dict_lookup(obj, name) {
-                    return Ok(v);
-                }
-                return Err(PyError::new(
-                    PyErrorKind::AttributeError,
-                    format!(
-                        "type object '{}' has no attribute '__abstractmethods__'",
-                        w_type_get_name(obj),
-                    ),
-                ));
-            }
-            if name == "__doc__" {
-                return type_get_doc(obj);
-            }
-            // `__code__` / `__func__` / `__self__` / `__globals__` /
-            // `__closure__` / `__defaults__` / `__kwdefaults__` are NOT
-            // short-circuited here.  typeobject.py defines no such branch: a
-            // class has these only when its MRO does, and the ordinary
-            // descriptor path below both finds that value and raises
-            // AttributeError when there is none.  Answering `None` instead
-            // broke the standard unwrap idiom `getattr(fn, "__func__", fn)`,
-            // which then carries `None` forward — the same failure the
-            // `__wrapped__` exclusion was written to avoid.
-
-            // `__module__` is NOT in the short-circuit list — it falls
-            // through to the normal descriptor protocol so type's
-            // `__module__` GetSetProperty (`typedef.rs init_type_type`)
-            // can resolve via PyPy's `typeobject.py get_module`
-            // (heaptype reads class dict, builtin types use the dot-
-            // split of the class name with `"builtins"` fallback).
-
-            // typeobject.py:820-823 — the type's own MRO value, bound via
-            // `space.get(w_value, space.w_None, self)` = `__get__(None, type)`
-            // (functions stay unbound, classmethod binds the class, a custom
-            // descriptor sees `obj is None`).  A null internal receiver keeps
-            // this distinct from looking up a descriptor on the actual None
-            // singleton; `get` materialises `w_None` for custom `__get__`.
-            if let Some(value) = lookup_in_type_where(obj, name) {
-                let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                let value = pyre_object::gc_roots::pin_root(value);
-                match get(value, PY_NULL, obj) {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => return Ok(pyre_object::gc_roots::shadow_stack_get(value_slot)),
-                    Err(e) => {
-                        return Err(e);
-                    }
-                }
-            }
-            // typeobject.py:824-825 — a metatype non-data descriptor, bound as
-            // `space.get(w_descr, self)`.  Binding is handled by load_method.
-            let mut mc_i3 = 0usize;
-            while mc_i3 < w_metaclasses.len() {
-                let w_metaclass = match w_metaclasses[mc_i3] {
-                    Some(w_metaclass) => w_metaclass,
-                    None => {
-                        mc_i3 += 1;
-                        continue;
-                    }
-                };
-                mc_i3 += 1;
-                if is_type(w_metaclass)
-                    && let Some(value) = lookup_in_type_where(w_metaclass, name)
-                {
-                    let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let value = pyre_object::gc_roots::pin_root(value);
-                    match get(value, obj, w_metaclass) {
-                        Ok(Some(result)) => return Ok(result),
-                        Ok(None) => return Ok(pyre_object::gc_roots::shadow_stack_get(value_slot)),
-                        Err(e) => {
-                            return Err(e);
-                        }
-                    }
-                }
             }
             return Ok(pyre_object::PY_NULL);
         }

@@ -28315,28 +28315,17 @@ fn init_object_type(ns: PyObjectRef) {
                     let _roots = pyre_object::gc_roots::push_roots();
                     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(obj);
-                    unsafe {
-                        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                        if pyre_object::is_instance(obj) {
-                            // `w_obj.getrepr(space, '%s object' % fulltypename)`.
-                            let name = crate::baseobjspace::getfulltypename(obj);
-                            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                            let addr = crate::display::repr_gc_addr(obj);
-                            return Ok(pyre_object::w_str_from_wtf8_managed(
-                                crate::display::wtf8_format!(
-                                    "<",
-                                    name,
-                                    format!(" object at {addr}>")
-                                ),
-                            ));
-                        }
-                    }
-                    // For non-instances, delegate to display
+                    // `w_obj.getrepr(space, '%s object' % fulltypename)`.
+                    let name = unsafe {
+                        crate::baseobjspace::getfulltypename(
+                            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        )
+                    };
                     let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                    Ok(pyre_object::w_str_new_managed(&format!(
-                        "<object at {}>",
-                        crate::display::repr_gc_addr(obj)
-                    )))
+                    let addr = crate::display::repr_gc_addr(obj);
+                    Ok(pyre_object::w_str_from_wtf8_managed(
+                        crate::display::wtf8_format!("<", name, format!(" object at {addr}>")),
+                    ))
                 },
                 1,
                 "($self, /)",
