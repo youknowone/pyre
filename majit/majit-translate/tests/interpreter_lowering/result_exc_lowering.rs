@@ -984,6 +984,19 @@ fn payload_less_intermediate_result_does_not_decline_the_callee() {
     assert!(ctors > 0, "getitem_str keeps the IndexError constructor");
 }
 
+/// `mapdict.py` `MapdictDictSupport.getdictvalue` returns what `read` returns,
+/// and an exception of `read` leaves at once. A `Result` of the read held
+/// across another fallible call has no such edge: the callee is declined, and
+/// each instance-dictionary read of a trace stays a residual call.
+#[test]
+fn instance_dictionary_read_lowers_to_raise_links() {
+    lower_function(
+        interp(),
+        "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue_checked",
+    )
+    .expect("lower instance_node_getdictvalue_checked");
+}
+
 #[test]
 fn list_append_underflow_lowers_to_raise_links() {
     let llbc = interp();

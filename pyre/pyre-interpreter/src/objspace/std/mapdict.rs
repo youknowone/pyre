@@ -736,10 +736,12 @@ pub unsafe fn instance_node_getdictvalue_checked(
         let obj = ensure_mapdict_initialized(obj);
         // mapdict.py getdictvalue → read → _direct_read: the read and its lazy
         // migrate-to-boxed tail, off one resolved node.
-        let w_value = node_read_converting(_get_mapdict_map(obj), obj, name, DICT);
-        match memory_error_if_pending() {
+        match node_read_converting(_get_mapdict_map(obj), obj, name, DICT) {
             Err(err) => Err(err),
-            Ok(()) => w_value,
+            Ok(w_value) => match memory_error_if_pending() {
+                Err(err) => Err(err),
+                Ok(()) => Ok(w_value),
+            },
         }
     })
 }
