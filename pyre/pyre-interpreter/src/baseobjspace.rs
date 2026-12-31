@@ -10148,12 +10148,10 @@ pub(crate) fn module_getattribute(
     name: &str,
 ) -> PyResult {
     match pyre_object::with_roots!(obj, w_name => object_getattribute(obj, w_name, name)) {
-        Ok(value) => Ok(value),
-        Err(err) if err.kind == PyErrorKind::AttributeError => unsafe {
-            module_getattr_hook(obj, w_name, name, false)
-        },
-        Err(err) => Err(err),
+        Err(err) if err.kind == PyErrorKind::AttributeError => {}
+        other => return other,
     }
+    unsafe { module_getattr_hook(obj, w_name, name, false) }
 }
 
 /// `Module.descr_getattribute` for a name with no `&str` view.  The `&str`
@@ -10314,38 +10312,43 @@ unsafe fn module_miss_error(obj: PyObjectRef, name: &Wtf8) -> Result<PyError, Py
     }
 }
 
-/// module.py `Module.descr_getattribute` after its AttributeError: the
-/// `__getattr__` in the module's own dict, called with the name alone, else a
-/// new error phrased from `__name__` and `__spec__`.
+/// module.py `Module.descr_getattribute` after its default read raised
+/// AttributeError: the `__getattr__` in the module's own dict, called with the
+/// name alone, else a new error phrased from `__name__` and `__spec__`.
 ///
 /// `suppress` (`module_getattro_impl`) answers `Ok(null)` for the missing hook:
 /// the caller swallows the error, and wording it runs `has_location`.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
 unsafe fn module_getattr_hook(
-    mut obj: PyObjectRef,
-    mut w_name: PyObjectRef,
+    obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     suppress: bool,
 ) -> PyResult {
-    let w_dict = pyre_object::w_module_get_w_dict(obj);
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_name]);
+    let w_name_slot = obj_slot + 1;
+    let w_dict =
+        pyre_object::w_module_get_w_dict(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     if !w_dict.is_null()
-        && let Some(mod_getattr) =
-            pyre_object::with_roots!(obj, w_name => finditem_str(w_dict, "__getattr__"))?
-        && !mod_getattr.is_null()
+        && let Some(w_getattr) = finditem_str(w_dict, "__getattr__")?
+        && !w_getattr.is_null()
     {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let live = pyre_object::gc_roots::pin_roots(&[mod_getattr, w_name]);
-        let w_name = attribute_name_object(pyre_object::gc_roots::shadow_stack_get(live + 1), name);
+        let w_getattr_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_getattr);
+        let w_attr =
+            attribute_name_object(pyre_object::gc_roots::shadow_stack_get(w_name_slot), name);
         return crate::call::call_function_impl_result(
-            pyre_object::gc_roots::shadow_stack_get(live),
-            &[w_name],
+            pyre_object::gc_roots::shadow_stack_get(w_getattr_slot),
+            &[w_attr],
         );
     }
     if suppress {
         return Ok(PY_NULL);
     }
-    Err(unsafe { module_miss_error(obj, Wtf8::new(name)) }?)
+    Err(module_miss_error(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        Wtf8::new(name),
+    )?)
 }
 
 /// Call a `__getattr__` hook for a caller that may hold the attribute name

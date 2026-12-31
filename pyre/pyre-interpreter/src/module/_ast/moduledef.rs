@@ -456,16 +456,18 @@ fn call_type_with_raw_kwargs(
     if !unsafe { pyre_object::is_type(w_type) } {
         return None;
     }
+    // The descriptor exists only once `State` has made the AST types, so it
+    // is tested before `ast_type()` is read.
+    let init_descr = unsafe { crate::baseobjspace::lookup_in_type(w_type, "__init__") }?;
+    if !is_ast_method_descriptor(init_descr, ast_init) {
+        return None;
+    }
     if !unsafe { pyre_object::w_type_issubtype(w_type, ast_type()) } {
         return None;
     }
     if unsafe { crate::objspace::std::mapdict::instance_getclass(w_type) }
         != crate::typedef::w_type()
     {
-        return None;
-    }
-    let init_descr = unsafe { crate::baseobjspace::lookup_in_type(w_type, "__init__") }?;
-    if !is_ast_method_descriptor(init_descr, ast_init) {
         return None;
     }
     let new_descr = unsafe {

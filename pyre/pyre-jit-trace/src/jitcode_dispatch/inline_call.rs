@@ -8278,7 +8278,17 @@ fn walker_builtin_funcrun_obj_candidate(
         return false;
     }
     let arity = unsafe { pyre_interpreter::builtin_code_get_fast_natural_arity(builtin_code) };
-    arity == pyre_interpreter::HOPELESS || nargs != arity as usize
+    // `function.py Function.funccall_valuestack` sends a natural-arity call to
+    // `BuiltinCodeN.fastcall_N`, which calls `fastfunc_N`. No address publishes
+    // the `fastfunc_N` of a `#[pyre_function]` yet, so without a gateway jitcode
+    // the call enters the activation, whose `_run` calls the same `fastfunc_N`.
+    // Remove this arm once those addresses are published.
+    arity == pyre_interpreter::HOPELESS
+        || nargs != arity as usize
+        || crate::state::bytecode_for_address(unsafe {
+            pyre_interpreter::builtin_code_get(builtin_code) as usize
+        })
+        .is_none()
 }
 
 /// `BuiltinCode2.fastcall_2`. A code without a jitcode for its fastfunc

@@ -3522,40 +3522,22 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "hasattr",
-        || make_module_builtin_function_with_arity("hasattr", __majit_wrap_builtin_hasattr, 2),
+        || crate::interp2app!("hasattr", operation::hasattr),
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "getattr",
-        || {
-            // operation.py `getattr(space, w_obj, w_name, w_default)` — three
-            // positional-only slots; `w_default` omitted is `PY_NULL`.
-            crate::gateway::function_set_null_positional_defaults(
-                crate::gateway::make_module_builtin_function_with_arity_and_sig(
-                    "getattr",
-                    __majit_wrap_builtin_getattr,
-                    3,
-                    crate::gateway::Signature::new(
-                        vec!["object", "name", "default"],
-                        None,
-                        None,
-                        0,
-                        3,
-                    ),
-                ),
-                1,
-            )
-        },
+        || crate::interp2app!("getattr", operation::getattr),
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "setattr",
-        || make_module_builtin_function_with_arity("setattr", __majit_wrap_builtin_setattr, 3),
+        || crate::interp2app!("setattr", operation::setattr),
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "delattr",
-        || make_module_builtin_function_with_arity("delattr", builtin_delattr, 2),
+        || crate::interp2app!("delattr", operation::delattr),
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
@@ -5908,20 +5890,10 @@ pub fn is_builtin_len_function(callable: PyObjectRef) -> bool {
 }
 
 /// True iff `callable` is the builtin `getattr` function object — a
-/// builtin-code function whose code wraps [`__majit_wrap_builtin_getattr`].  The JIT
+/// builtin-code function whose code wraps [`operation::getattr`].  The JIT
 /// walker uses this to recognize a plain `getattr(type, name)` residual.
 pub fn is_builtin_getattr_function(callable: PyObjectRef) -> bool {
-    is_builtin_code_function(callable, __majit_wrap_builtin_getattr)
-}
-
-/// True iff `callable` is the builtin `hasattr` function object.
-///
-/// The walker uses this to recognize the `hasattr(obj, name)` residual whose
-/// answer an instance-shape guard already settles: [`builtin_hasattr`] reports
-/// False only for the `AttributeError` its lookup raises, so an attribute the
-/// shape carries makes the call a constant True.
-pub fn is_builtin_hasattr_function(callable: PyObjectRef) -> bool {
-    is_builtin_code_function(callable, __majit_wrap_builtin_hasattr)
+    is_builtin_code_function(callable, operation::getattr)
 }
 
 /// True iff `callable` is the builtin `locals` function object.
@@ -15310,196 +15282,86 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     )))
 }
 
-/// The attribute-name check mirroring `operation.py checkattrname`
-/// (accept `str` and any `str` subclass via `isinstance_w`), raising
-/// `"attribute name must be string, not '<type>'"`. getattr/hasattr/
-/// setattr/delattr all route through it, matching `operation.py` (and the
-/// unified 3.12+ message).
-fn checkattrname(w_name: PyObjectRef) -> Result<(), crate::PyError> {
-    if !unsafe { crate::baseobjspace::isinstance_str_w(w_name) } {
-        let name_type = crate::error::type_name_of(w_name);
-        return Err(crate::PyError::type_error(format!(
-            "attribute name must be string, not '{name_type}'",
-        )));
-    }
-    Ok(())
-}
+/// The attribute functions of `pypy/module/__builtin__/operation.py`.
+pub mod operation {
+    use pyre_object::PyObjectRef;
 
-/// `operation.py hasattr(obj, name)` → bool: `checkattrname`, then
-/// (unlike Py2) only an `AttributeError` yields `False`; any other error
-/// propagates.
-#[majit_macros::dont_look_inside]
-fn builtin_hasattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "hasattr() takes exactly two arguments ({} given)",
-            args.len()
-        )));
-    }
-    let obj = args[0];
-    checkattrname(args[1])?;
-    match crate::baseobjspace::lookup_attr(obj, args[1]) {
-        Ok(_) => Ok(w_bool_from(true)),
-        Err(e) if e.kind == crate::PyErrorKind::AttributeError => Ok(w_bool_from(false)),
-        Err(e) => Err(e),
-    }
-}
-
-/// Gateway for [`builtin_hasattr`]: a `str` name goes straight to the
-/// lookup, and the argument errors stay in the residual body.
-pub fn __majit_wrap_builtin_hasattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() == 2 {
-        let obj = args[0];
-        let w_name = args[1];
-        if !w_name.is_null() && unsafe { pyre_object::is_str(w_name) } {
-            let w_value = crate::baseobjspace::lookup_attr_or_null(obj, w_name)?;
-            return Ok(w_bool_from(!w_value.is_null()));
+    /// `operation.py checkattrname`: a `str` or an instance of a subclass.
+    fn checkattrname(w_name: PyObjectRef) -> Result<(), crate::PyError> {
+        if !unsafe { crate::baseobjspace::isinstance_str_w(w_name) } {
+            return Err(majit_macros::split_valuefmt!(
+                crate::argument::type_error_oefmt_single_t(),
+                "attribute name must be string, not '%T'",
+                w_name as pyre_object::gc_hook::GCREF,
+            ));
         }
+        Ok(())
     }
-    builtin_hasattr(args)
-}
 
-crate::builtin_wrapper_descriptor!(
-    __majit_wrap_builtin_hasattr_target,
-    __majit_wrap_builtin_hasattr
-);
+    /// `operation.py delattr`.
+    #[crate::pyre_function]
+    pub fn delattr(
+        obj: PyObjectRef,
+        name: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
+        checkattrname(name)?;
+        crate::baseobjspace::delattr(obj, name)?;
+        Ok(pyre_object::w_none())
+    }
 
-/// `getattr(obj, name[, default])` → value — direct call
-#[majit_macros::dont_look_inside]
-fn builtin_getattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // Bound scope from `parse_obj`: `object`, `name`, `default` (`PY_NULL`
-    // omitted). Positional-only.
-    let given = args.iter().take(3).filter(|w| !w.is_null()).count() + args.len().saturating_sub(3);
-    if args.len() < 2 || args[0].is_null() || args[1].is_null() {
-        return Err(crate::PyError::type_error(format!(
-            "getattr expected at least 2 arguments, got {given}"
-        )));
-    }
-    if args.len() > 3 {
-        return Err(crate::PyError::type_error(format!(
-            "getattr expected at most 3 arguments, got {given}"
-        )));
-    }
-    let obj = args[0];
-    checkattrname(args[1])?;
-    // operation.py:58-64: the default replaces the error ONLY when a default
-    // was supplied AND the error is an AttributeError; other errors (and the
-    // no-default case) propagate.  With a default the error never surfaces,
-    // so that arm runs suppressed (`_PyObject_LookupAttr`).
-    if args.len() > 2 && !args[2].is_null() {
-        // `args` is a native slice the gateway copied out of its own root
-        // slots: the pin keeps the default alive, but nothing rewrites this
-        // copy, and `lookup_attr` runs Python (`__getattr__`,
-        // `__getattribute__`, a property getter).  A list or dict default
-        // moves, so returning `args[2]` after the lookup hands back a pre-move
-        // address.  Scope the slot to the three-argument form: `pin_root` and
-        // `RootScope::get` are `dont_look_inside`, and the two-argument shape
-        // is the one the tracer folds.
-        let default_root = pyre_object::gc_roots::push_roots();
-        let base = default_root.pin_roots(&[obj, args[1], args[2]]);
-        return match crate::baseobjspace::lookup_attr(
-            default_root.get(base),
-            default_root.get(base + 1),
-        ) {
-            Ok(val) => Ok(val),
-            Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
-                Ok(default_root.get(base + 2))
-            }
-            Err(e) => Err(e),
-        };
-    }
-    crate::baseobjspace::getattr(obj, args[1])
-}
-
-/// Gateway for [`builtin_getattr`]: a `str` name goes straight to
-/// `space.getattr`, or to the suppressed lookup when a default was given.
-/// The argument errors stay in the residual body.
-pub fn __majit_wrap_builtin_getattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let n = args.len();
-    if n == 2 || n == 3 {
-        let mut obj = args[0];
-        let mut w_name = args[1];
-        if !obj.is_null() && !w_name.is_null() && unsafe { pyre_object::is_str(w_name) } {
-            let mut w_default = if n == 3 { args[2] } else { PY_NULL };
-            if w_default.is_null() {
-                return crate::baseobjspace::getattr(obj, w_name);
-            }
-            let w_value = pyre_object::with_roots!(obj, w_name, w_default => {
-                crate::baseobjspace::lookup_attr_or_null(obj, w_name)
-            })?;
-            return Ok(if w_value.is_null() {
-                w_default
-            } else {
-                w_value
-            });
+    /// `operation.py getattr`.
+    #[crate::pyre_function]
+    pub fn getattr(
+        object: PyObjectRef,
+        name: PyObjectRef,
+        #[default(pyre_object::PY_NULL)] default: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
+        checkattrname(name)?;
+        if default.is_null() {
+            return crate::baseobjspace::getattr(object, name);
         }
+        // The lookup runs Python and can move the default.
+        let mut default = default;
+        let w_value = pyre_object::with_roots!(default => {
+            crate::baseobjspace::lookup_attr_or_null(object, name)
+        })?;
+        Ok(if w_value.is_null() { default } else { w_value })
     }
-    builtin_getattr(args)
-}
 
-crate::builtin_wrapper_descriptor!(
-    __majit_wrap_builtin_getattr_target,
-    __majit_wrap_builtin_getattr
-);
-
-/// `pypy/module/__builtin__/operation.py setattr`:
-///
-/// ```python
-/// def setattr(space, w_object, w_name, w_val):
-///     w_name = checkattrname(space, w_name)
-///     space.setattr(w_object, w_name, w_val)
-///     return space.w_None
-/// ```
-///
-/// The space-level `setattr` may raise (AttributeError on read-only
-/// descriptors, TypeError on wrong-type values, etc.) and PyPy
-/// propagates those errors — they are NOT swallowed here.
-#[majit_macros::dont_look_inside]
-fn builtin_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 3 {
-        return Err(crate::PyError::type_error(format!(
-            "setattr() takes exactly three arguments ({} given)",
-            args.len()
-        )));
+    /// `operation.py hasattr`: only an `AttributeError` answers `False`.
+    #[crate::pyre_function]
+    pub fn hasattr(
+        obj: PyObjectRef,
+        name: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
+        checkattrname(name)?;
+        let w_value = crate::baseobjspace::lookup_attr_or_null(obj, name)?;
+        Ok(pyre_object::w_bool_from(!w_value.is_null()))
     }
-    let obj = args[0];
-    checkattrname(args[1])?;
-    crate::baseobjspace::setattr(obj, args[1], args[2])?;
-    Ok(w_none())
-}
 
-/// Gateway for [`builtin_setattr`]: a `str` name goes straight to
-/// `space.setattr`, and the argument errors stay in the residual body.
-pub fn __majit_wrap_builtin_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() == 3 {
-        let obj = args[0];
-        let w_name = args[1];
-        let w_val = args[2];
-        if !w_name.is_null() && unsafe { pyre_object::is_str(w_name) } {
-            crate::baseobjspace::setattr(obj, w_name, w_val)?;
-            return Ok(w_none());
-        }
+    /// `operation.py setattr`.
+    #[crate::pyre_function]
+    pub fn setattr(
+        obj: PyObjectRef,
+        name: PyObjectRef,
+        value: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
+        checkattrname(name)?;
+        crate::baseobjspace::setattr(obj, name, value)?;
+        Ok(pyre_object::w_none())
     }
-    builtin_setattr(args)
-}
 
-crate::builtin_wrapper_descriptor!(
-    __majit_wrap_builtin_setattr_target,
-    __majit_wrap_builtin_setattr
-);
-
-/// `delattr(obj, name)` — PyPy: baseobjspace.py delattr
-fn builtin_delattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "delattr() takes exactly 2 arguments ({} given)",
-            args.len()
-        )));
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__builtins__operation.rs"
+        ));
     }
-    let obj = args[0];
-    checkattrname(args[1])?;
-    crate::baseobjspace::delattr(obj, args[1])?;
-    Ok(w_none())
 }
 
 pub(crate) fn builtin_tuple(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -16221,7 +16083,7 @@ fn builtin_next(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() > 1 && !args[1].is_null() {
         // The iterator body runs Python between the gateway's pin and this
         // return, and `args` is a native copy nothing rewrites when a list or
-        // dict default is moved -- see `builtin_getattr`.  Keep the
+        // dict default is moved -- see `operation::getattr`.  Keep the
         // one-argument form free of the slot.
         let default_root = pyre_object::gc_roots::push_roots();
         let base = default_root.pin_roots(&[args[0], args[1]]);
@@ -30980,7 +30842,6 @@ mod tests {
         assert!(is_builtin_vars_function(lookup("vars")));
         assert!(is_builtin_dir_function(lookup("dir")));
         assert!(is_builtin_getattr_function(lookup("getattr")));
-        assert!(is_builtin_hasattr_function(lookup("hasattr")));
         assert!(is_builtin_issubclass_function(lookup("issubclass")));
     }
 

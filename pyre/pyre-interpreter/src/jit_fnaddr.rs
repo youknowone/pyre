@@ -14830,13 +14830,15 @@ mod tests {
         );
     }
 
-    /// The driver tracer enters `getattr_impl`, `funccall_valuestack` and the
-    /// code name getters only while each cold call in them has an address.
+    /// The driver tracer enters `getattr_impl`, `object_setattr`,
+    /// `object_delattr`, `funccall_valuestack` and the code name getters only
+    /// while each cold call in them has an address.
     #[test]
     fn cold_callees_of_entered_bodies_are_published() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         for path in [
             "pyre_interpreter::baseobjspace::getattr_miss_error",
+            "pyre_interpreter::baseobjspace::raiseattrerror",
             "pyre_interpreter::module::sys::vm::exc_info_direct",
             "pyre_interpreter::pycode::newtext_code_name",
             "pyre_interpreter::pycode::newtext_code_qualname",
