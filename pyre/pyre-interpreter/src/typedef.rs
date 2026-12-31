@@ -35168,6 +35168,9 @@ fn set_copy_real(w_set: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
         } else {
             pyre_object::w_set_new()
         };
+        if result.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
         let result_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(result);
         pyre_object::w_set_copy_storage_from(
@@ -35196,8 +35199,12 @@ fn set_newobj(
     let _roots = pyre_object::gc_roots::push_roots();
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_iterable);
+    let w_new = pyre_object::w_set_new();
+    if w_new.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     let set_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_set_new());
+    let _ = pyre_object::gc_roots::pin_root(w_new);
     set_init_from_iterable(
         pyre_object::gc_roots::shadow_stack_get(set_slot),
         pyre_object::gc_roots::shadow_stack_get(iterable_slot),
@@ -35211,8 +35218,12 @@ fn set_newobj_intersection(
     let _roots = pyre_object::gc_roots::push_roots();
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_iterable);
+    let w_new = pyre_object::w_set_new();
+    if w_new.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     let set_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_set_new());
+    let _ = pyre_object::gc_roots::pin_root(w_new);
     set_init_from_iterable_impl(
         pyre_object::gc_roots::shadow_stack_get(set_slot),
         pyre_object::gc_roots::shadow_stack_get(iterable_slot),
@@ -35450,6 +35461,9 @@ fn set_newobj_for(
         } else {
             pyre_object::w_set_new()
         };
+    if w_new.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     let new_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_new);
     set_init_from_iterable(

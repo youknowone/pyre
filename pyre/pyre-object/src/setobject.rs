@@ -327,21 +327,13 @@ pub trait SetStrategy {
     /// `w_set` must point at a valid `W_SetObject`. Caller holds `w_set_lock`.
     unsafe fn popitem(&self, w_set: PyObjectRef) -> Option<PyObjectRef>;
 
-    /// `SetStrategy.get_storage_copy`, assigned onto `dst` the way
-    /// `copy_real` / `EmptySetStrategy.update` install the erased copy.
-    ///
-    /// # Safety
-    /// `src` and `dst` must point at valid `W_SetObject`s. Caller holds
-    /// `w_set_lock_pair`.
-    unsafe fn get_storage_copy(&self, src: PyObjectRef, dst: PyObjectRef);
-
-    /// Clone `w_set`'s erased storage before allocating the destination set
-    /// (`setobject.py AbstractUnwrappedSetStrategy.copy_real`).
+    /// `SetStrategy.get_storage_copy` — clone `w_set`'s erased storage.
     ///
     /// # Safety
     /// `w_set` must point at a valid `W_SetObject`. Caller holds
     /// `w_set_lock_pair`.
-    unsafe fn copy_storage(&self, w_set: PyObjectRef) -> Result<(GCREF, usize), SetUpdateError>;
+    unsafe fn get_storage_copy(&self, w_set: PyObjectRef)
+    -> Result<(GCREF, usize), SetUpdateError>;
 
     /// `SetStrategy.getkeys`.
     ///
@@ -1844,43 +1836,12 @@ where
     Some(unsafe { strategy.wrap(key) })
 }
 
-/// `get_storage_copy` — `erase(d.copy())`.
+/// `AbstractUnwrappedSetStrategy.get_storage_copy` — `erase(d.copy())`.
 ///
 /// `RDict::clone_rooted` reaches `_ll_malloc_entries` / `alloc_entries`, a
-/// collection point. `src` and `dst` are nursery set objects; pin both
-/// before the clone and write through the reloaded `dst`.
-unsafe fn unwrapped_copy_storage<S>(strategy: &S, src: PyObjectRef, dst: PyObjectRef)
-where
-    S: AbstractUnwrappedSetStrategy,
-    (S::Key, ()): crate::rordereddict::GcEntriesType,
-{
-    let _roots = crate::gc_roots::push_roots();
-    let dst_slot = crate::gc_roots::pin_roots(&[dst, src]);
-    let src_slot = dst_slot + 1;
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    let copied = unsafe { (*strategy.storage_ptr(&*(src as *const W_SetObject))).clone_rooted() };
-    // `RDict::clone_rooted` is `ll_dict_copy` and has no error channel; a failed
-    // entries/index allocation leaves an empty table and the pending flag.
-    // Drop that table unboxed so the destination keeps its prior storage.
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return;
-    }
-    let len = copied.len();
-    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-    {
-        let d = unsafe { &mut *(dst as *mut W_SetObject) };
-        d.sstorage =
-            crate::gc_storage::gc_alloc_storage_box(copied, strategy.storage_gc_type_id()) as GCREF;
-        d.strategy = strategy.strategy_ref();
-        d.set_len_relaxed(len);
-        d.hash = -1;
-    }
-    set_write_barrier(dst);
-}
-
-/// Clone an unwrapped strategy's storage box without allocating the target set
-/// (`setobject.py AbstractUnwrappedSetStrategy.copy_real`).
-unsafe fn unwrapped_copy_storage_box<S>(
+/// collection point; pin `w_set` before cloning without allocating the target
+/// set first (`setobject.py AbstractUnwrappedSetStrategy.copy_real`).
+unsafe fn unwrapped_get_storage_copy<S>(
     strategy: &S,
     w_set: PyObjectRef,
 ) -> Result<(GCREF, usize), SetUpdateError>
@@ -2969,7 +2930,11 @@ unsafe fn copy_set_with_base_type(
     let _roots = crate::gc_roots::push_roots();
     let base = crate::gc_roots::pin_roots(&[w_base, w_src]);
     let src = crate::gc_roots::shadow_stack_get(base + 1);
-    let (storage, len) = unsafe { (*(src as *const W_SetObject)).strategy.copy_storage(src)? };
+    let (storage, len) = unsafe {
+        (*(src as *const W_SetObject))
+            .strategy
+            .get_storage_copy(src)?
+    };
     let src_strategy =
         unsafe { (*(crate::gc_roots::shadow_stack_get(base + 1) as *const W_SetObject)).strategy };
     unsafe {
@@ -3596,15 +3561,11 @@ macro_rules! impl_unwrapped_set_strategy {
                 unwrapped_popitem(self, w_set)
             }
 
-            unsafe fn get_storage_copy(&self, src: PyObjectRef, dst: PyObjectRef) {
-                unwrapped_copy_storage(self, src, dst);
-            }
-
-            unsafe fn copy_storage(
+            unsafe fn get_storage_copy(
                 &self,
                 w_set: PyObjectRef,
             ) -> Result<(GCREF, usize), SetUpdateError> {
-                unwrapped_copy_storage_box(self, w_set)
+                unwrapped_get_storage_copy(self, w_set)
             }
 
             unsafe fn getkeys(&self, w_set: PyObjectRef) -> Vec<PyObjectRef> {
@@ -4938,9 +4899,16 @@ pub unsafe fn w_set_copy_storage_from(dst: PyObjectRef, src: PyObjectRef) {
     // `w_other.get_storage_copy()` installed by `copy_real` /
     // `EmptySetStrategy.update`.
     let src = crate::gc_roots::shadow_stack_get(src_slot);
+    let Ok((storage, len)) = (*(src as *const W_SetObject))
+        .strategy
+        .get_storage_copy(src)
+    else {
+        return;
+    };
+    let src_strategy =
+        (*(crate::gc_roots::shadow_stack_get(src_slot) as *const W_SetObject)).strategy;
     let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-    let src_set = &*(src as *const W_SetObject);
-    src_set.strategy.get_storage_copy(src, dst);
+    install_set_storage(dst, storage, src_strategy, len);
 }
 
 /// `AbstractUnwrappedSetStrategy._difference_update_wrapped`: walk `src`
@@ -5962,11 +5930,10 @@ impl SetStrategy for EmptySetStrategy {
     }
 
     /// `EmptySetStrategy.get_storage_copy` is the null word (`erase(None)`).
-    unsafe fn get_storage_copy(&self, _src: PyObjectRef, dst: PyObjectRef) {
-        switch_to_empty_strategy(dst);
-    }
-
-    unsafe fn copy_storage(&self, _w_set: PyObjectRef) -> Result<(GCREF, usize), SetUpdateError> {
+    unsafe fn get_storage_copy(
+        &self,
+        _w_set: PyObjectRef,
+    ) -> Result<(GCREF, usize), SetUpdateError> {
         Ok((std::ptr::null_mut(), 0))
     }
 
@@ -6100,13 +6067,17 @@ impl SetStrategy for EmptySetStrategy {
         w_set: PyObjectRef,
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError> {
-        if (*(w_other as *const W_SetObject)).strategy.kind != SetStrategyKind::Empty {
-            (*(w_other as *const W_SetObject))
+        let _roots = crate::gc_roots::push_roots();
+        let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+        let other = crate::gc_roots::shadow_stack_get(base + 1);
+        if (*(other as *const W_SetObject)).strategy.kind != SetStrategyKind::Empty {
+            let (storage, len) = (*(other as *const W_SetObject))
                 .strategy
-                .get_storage_copy(w_other, w_set);
-            if crate::gc_hook::gc_alloc_failed_pending() {
-                return Err(SetUpdateError::Memory);
-            }
+                .get_storage_copy(other)?;
+            let other_strategy =
+                (*(crate::gc_roots::shadow_stack_get(base + 1) as *const W_SetObject)).strategy;
+            let set = crate::gc_roots::shadow_stack_get(base);
+            install_set_storage(set, storage, other_strategy, len);
         }
         Ok(())
     }
@@ -6262,45 +6233,18 @@ impl SetStrategy for ObjectSetStrategy {
         Some(key.0)
     }
 
-    unsafe fn get_storage_copy(&self, src: PyObjectRef, dst: PyObjectRef) {
-        let _roots = crate::gc_roots::push_roots();
-        let dst_slot = crate::gc_roots::pin_roots(&[dst, src]);
-        let src_slot = dst_slot + 1;
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let copied = (*object_set_storage_ptr(&*(src as *const W_SetObject))).clone_rooted();
-        // `RDict::clone_rooted` is `ll_dict_copy` and has no error channel; a failed
-        // entries/index allocation leaves an empty table and the pending flag.
-        // Drop that table unboxed so the destination keeps its prior storage.
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return;
-        }
-        // `gc_alloc_storage_box` is a stable allocation and never collects.
-        // `RDict::clone_rooted` above already did: write into the forwarded `dst`.
-        let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-        {
-            let d = &mut *(dst as *mut W_SetObject);
-            // Box first, then the kind, so the word is never Object over null.
-            d.sstorage =
-                crate::gc_storage::gc_alloc_storage_box(copied, set_items_gc_type_id()) as GCREF;
-            d.strategy = object_set_strategy_ref();
-            d.set_len_relaxed((*object_set_storage_ptr(d)).len());
-            d.hash = -1;
-        }
-        // `sstorage` assignment on the set, then the copied keys on the new
-        // table. The clone filled a host `RDict` before the box existed, so
-        // the element barrier did not run for those stores.
-        set_write_barrier(dst);
-        let d = &*(dst as *const W_SetObject);
-        if !(*object_set_storage_ptr(d)).is_empty() {
-            set_items_write_barrier(object_set_storage_ptr(d));
-        }
-    }
-
-    unsafe fn copy_storage(&self, w_set: PyObjectRef) -> Result<(GCREF, usize), SetUpdateError> {
+    /// `ObjectSetStrategy.get_storage_copy` — clone the backing table and run
+    /// the element write barrier on the new storage box before returning it.
+    unsafe fn get_storage_copy(
+        &self,
+        w_set: PyObjectRef,
+    ) -> Result<(GCREF, usize), SetUpdateError> {
         let _roots = crate::gc_roots::push_roots();
         let set_slot = crate::gc_roots::pin_roots(&[w_set]);
         let src = crate::gc_roots::shadow_stack_get(set_slot);
         let copied = (*object_set_storage_ptr(&*(src as *const W_SetObject))).clone_rooted();
+        // `RDict::clone_rooted` is `ll_dict_copy` and has no error channel; a failed
+        // entries/index allocation leaves an empty table and the pending flag.
         if crate::gc_hook::gc_alloc_failed_pending() {
             return Err(SetUpdateError::Memory);
         }
@@ -6310,6 +6254,8 @@ impl SetStrategy for ObjectSetStrategy {
         if crate::gc_hook::gc_alloc_failed_pending() && storage.is_null() {
             return Err(SetUpdateError::Memory);
         }
+        // The clone filled a host `RDict` before the box existed, so the
+        // element barrier did not run for those stores.
         if len > 0 {
             set_items_write_barrier(storage as *mut SetItemsStorage);
         }
@@ -6705,6 +6651,7 @@ const SET_LOOKUP_MEMORY: isize = -3;
 /// `rordereddict.py ll_dict_lookup`. Returns `None` without claiming an index
 /// slot if equality breaks the callback-free ladder so the caller falls back
 /// to `scan_set_key_reentrant`.
+#[majit_macros::unroll_safe]
 unsafe fn callback_free_lookup_store(
     d: *mut SetItemsStorage,
     key: crate::dictmultiobject::ObjectKey,
@@ -6753,17 +6700,14 @@ unsafe fn callback_free_lookup_store(
     }
 }
 
-unsafe fn set_result_lookup_store_orig(
+#[majit_macros::unroll_safe]
+unsafe fn set_result_lookup_probe_orig(
     items: *mut SetItemsStorage,
     key: PyObjectRef,
     hash: i64,
 ) -> isize {
     let _roots = crate::gc_roots::push_roots();
     let key_slot = crate::gc_roots::pin_roots(&[key]);
-    if (*items).index_len() == 0 && !crate::rordereddict::ll_dict_create_initial_index(&mut *items)
-    {
-        return SET_LOOKUP_MEMORY;
-    }
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
     if let Some(result) =
         callback_free_set_op(|| callback_free_lookup_store(items, key, hash as u64))
@@ -6785,6 +6729,41 @@ unsafe fn set_result_lookup_store_orig(
 #[inline(never)]
 #[majit_macros::dont_look_inside]
 #[majit_macros::oopspec("ordereddict.lookup(d, key, hash, flag)")]
+unsafe fn set_result_lookup_probe_trampoline(
+    d: *mut SetItemsStorage,
+    key: PyObjectRef,
+    hash: i64,
+    flag: i64,
+) -> isize {
+    debug_assert_eq!(flag, crate::rordereddict::FLAG_STORE);
+    set_result_lookup_probe_orig(d, key, hash)
+}
+
+#[majit_macros::unroll_safe]
+unsafe fn set_result_lookup_store_orig(
+    items: *mut SetItemsStorage,
+    key: PyObjectRef,
+    hash: i64,
+) -> isize {
+    let _roots = crate::gc_roots::push_roots();
+    let key_slot = crate::gc_roots::pin_roots(&[key]);
+    if (*items).index_len() == 0 && !crate::rordereddict::ll_dict_create_initial_index(&mut *items)
+    {
+        return SET_LOOKUP_MEMORY;
+    }
+    let key = crate::gc_roots::shadow_stack_get(key_slot);
+    if !majit_rlib::jit::we_are_jitted()
+        || (majit_rlib::jit::isvirtual(unsafe { &*items }) && majit_rlib::jit::isconstant(&key))
+    {
+        set_result_lookup_probe_orig(items, key, hash)
+    } else {
+        set_result_lookup_probe_trampoline(items, key, hash, crate::rordereddict::FLAG_STORE)
+    }
+}
+
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+#[majit_macros::oopspec("ordereddict.lookup(d, key, hash, flag)")]
 unsafe fn set_result_lookup_store_trampoline(
     d: *mut SetItemsStorage,
     key: PyObjectRef,
@@ -6795,12 +6774,13 @@ unsafe fn set_result_lookup_store_trampoline(
     set_result_lookup_store_orig(d, key, hash)
 }
 
-/// `rordereddict.py ll_dict_lookup` (`FLAG_STORE`) boundary for a
-/// caller-pinned detached `ObjectSetStrategy` result storage box.
+/// `rordereddict.py ll_call_lookup_function` (`FLAG_STORE`) boundary for a
+/// caller-pinned detached `ObjectSetStrategy` result storage box: outer
+/// `look_inside_iff(isvirtual(d))` around initial-index creation, inner
+/// `look_inside_iff(isvirtual(d) and isconstant(key))` around the probe
+/// (matching `rordereddict.rs` `ll_dict_lookup_store` / `ll_dict_lookup_store_orig`).
 unsafe fn set_result_lookup_store(d: *mut SetItemsStorage, key: PyObjectRef, hash: i64) -> isize {
-    if !majit_rlib::jit::we_are_jitted()
-        || (majit_rlib::jit::isvirtual(unsafe { &*d }) && majit_rlib::jit::isconstant(&key))
-    {
+    if !majit_rlib::jit::we_are_jitted() || majit_rlib::jit::isvirtual(unsafe { &*d }) {
         set_result_lookup_store_orig(d, key, hash)
     } else {
         set_result_lookup_store_trampoline(d, key, hash, crate::rordereddict::FLAG_STORE)
