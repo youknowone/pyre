@@ -14017,10 +14017,9 @@ pub unsafe fn type_attr_value_fast_path(
     if lookup_in_type_where_wtf8(metatype, name).is_some_and(|descr| is_data_descr(descr)) {
         return None;
     }
-    // `try_walker_specialize_load_type_attr` and
-    // `try_walker_specialize_builtin_type_getattr` bake this value as a
-    // constant under the version pin.  A `MutableCell` must not take that
-    // path: the pin survives an in-place write.
+    // `try_walker_specialize_load_type_attr` bakes this value as a constant
+    // under the version pin.  A `MutableCell` must not take that path: the
+    // pin survives an in-place write.
     if type_attr_stored_is_cell(w_type, name) {
         return None;
     }
