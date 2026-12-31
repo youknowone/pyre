@@ -1,3 +1,13 @@
+# CPython-suite gap: test_set does not exercise every pair of PyPy's internal
+# set strategies (Empty, Int, Bytes, Ascii, Identity, Object) across ^,
+# symmetric_difference, ^=, and symmetric_difference_update, nor verify
+# stored-digest reuse and reentrant __hash__/__eq__ clears during
+# strategy-dispatched symmetric differences.
+# parity-tests reason: SetStrategy.symmetric_difference and
+# SetStrategy.symmetric_difference_update dispatch on strategy pairs
+# (unwrapped same-strategy and wrapped cross-strategy); observable results,
+# zero-rehash same-strategy behavior, and reentrant callback safety must match
+# CPython and PyPy.
 """Parity checks for SetStrategy.symmetric_difference / symmetric_difference_update."""
 
 
