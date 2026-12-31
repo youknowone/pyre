@@ -35093,13 +35093,22 @@ fn set_op_and(
     }
     set_intersect(args[0], args[1])
 }
+/// `setobject.py W_BaseSetObject.difference` — dispatches on the set strategy.
+pub fn set_difference(
+    w_set: pyre_object::PyObjectRef,
+    w_other: pyre_object::PyObjectRef,
+) -> Result<pyre_object::PyObjectRef, crate::PyError> {
+    unsafe { pyre_object::w_set_difference(w_set, w_other) }
+        .map_err(crate::baseobjspace::map_set_update_error)
+}
+
 fn set_op_sub(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
     if set_op_requires_set(args) {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_method_difference(args)
+    set_difference(args[0], args[1])
 }
 fn set_op_rsub(
     args: &[pyre_object::PyObjectRef],
@@ -35107,7 +35116,7 @@ fn set_op_rsub(
     if set_op_requires_set(args) {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_method_difference(&[args[1], args[0]])
+    set_difference(args[1], args[0])
 }
 fn set_op_xor(
     args: &[pyre_object::PyObjectRef],
