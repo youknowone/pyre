@@ -13390,6 +13390,24 @@ fn method_hash(version_tag: u64, name: &Wtf8) -> usize {
     (h as usize) & (METHOD_CACHE_SIZE - 1)
 }
 
+/// The last 1 to 7 bytes of a name as one zero-padded little-endian word.
+///
+/// Two overlapping loads, so that neither the digest nor the comparison of a
+/// cache probe calls `memcpy` or loops over single bytes.
+#[inline]
+fn name_tail_word(rest: &[u8]) -> u64 {
+    let n = rest.len();
+    if n >= 4 {
+        let lo = u32::from_le_bytes(rest[..4].try_into().unwrap()) as u64;
+        let hi = u32::from_le_bytes(rest[n - 4..].try_into().unwrap()) as u64;
+        lo | hi << (8 * (n - 4))
+    } else {
+        rest[0] as u64
+            | (rest[n / 2] as u64) << (8 * (n / 2))
+            | (rest[n - 1] as u64) << (8 * (n - 1))
+    }
+}
+
 /// The `compute_hash(name)` half of [`method_hash`].
 ///
 /// RPython reads a string's hash off the string object, where it is computed
@@ -13413,9 +13431,7 @@ fn name_content_hash(name: &Wtf8) -> u64 {
         hash = hash.wrapping_mul(PRIME);
     }
     if !rest.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rest.len()].copy_from_slice(rest);
-        hash ^= u64::from_le_bytes(tail);
+        hash ^= name_tail_word(rest);
         hash = hash.wrapping_mul(PRIME);
     }
     hash
@@ -13452,13 +13468,7 @@ pub(crate) fn cache_name_eq(cached: &Wtf8, name: &Wtf8) -> bool {
         }
         i += 8;
     }
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    i == a.len() || name_tail_word(&a[i..]) == name_tail_word(&b[i..])
 }
 
 /// typeobject.py `_pure_version_tag` — the `@elidable_promote`
