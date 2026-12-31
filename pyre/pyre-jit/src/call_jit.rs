@@ -8308,7 +8308,7 @@ pub extern "C" fn bh_load_global_fn(
     if !w_globals.is_null() {
         match pyre_interpreter::baseobjspace::finditem_str_named(
             w_globals,
-            varname,
+            rustpython_wtf8::Wtf8::new(varname),
             code_roots.get(code_slot),
             idx,
         ) {
@@ -8332,7 +8332,7 @@ pub extern "C" fn bh_load_global_fn(
             if !w_dict.is_null() {
                 match pyre_interpreter::baseobjspace::finditem_str_named(
                     w_dict,
-                    varname,
+                    rustpython_wtf8::Wtf8::new(varname),
                     code_roots.get(code_slot),
                     idx,
                 ) {

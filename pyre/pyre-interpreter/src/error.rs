@@ -2251,7 +2251,7 @@ impl PyError {
         msg: impl Into<Wtf8Buf>,
         w_obj: PyObjectRef,
         w_name: PyObjectRef,
-        name: &str,
+        name: &Wtf8,
     ) -> Self {
         let mut err = Self::new(PyErrorKind::AttributeError, msg);
         // `w_obj` lives only in this Rust argument. `w_str_new_managed`
@@ -2266,7 +2266,7 @@ impl PyError {
         }
         let err_slot = err.pin(&_roots);
         let w_name = if w_name.is_null() {
-            pyre_object::w_str_new_managed(name)
+            pyre_object::w_str_from_wtf8_managed_borrowed(name)
         } else {
             w_name
         };
@@ -8561,8 +8561,12 @@ mod tests {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let obj = pyre_object::w_list_new(vec![]);
-        let mut err =
-            PyError::attribute_error_with_context("missing", obj, pyre_object::PY_NULL, "absent");
+        let mut err = PyError::attribute_error_with_context(
+            "missing",
+            obj,
+            pyre_object::PY_NULL,
+            rustpython_wtf8::Wtf8::new("absent"),
+        );
         assert!(!err.w_obj_context.is_null());
         assert!(!err.w_name_context.is_null());
         let exc = err.to_exc_object();

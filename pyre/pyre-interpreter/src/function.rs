@@ -4226,12 +4226,9 @@ pub unsafe fn descr_method_getattribute(
     // function.py _Method.descr_method_getattribute — method attributes win,
     // except `__doc__`; an AttributeError falls back to the wrapped function.
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    if name.as_str() != Ok("__doc__") {
-        match pyre_object::with_roots!(function, w_name => match name.as_str() {
-            Ok(name) => crate::baseobjspace::object_getattribute(obj, w_name, name),
-            Err(_) => unsafe {
-                crate::baseobjspace::object_getattribute_surrogate(obj, w_name, name)
-            },
+    if name != "__doc__" {
+        match pyre_object::with_roots!(function, w_name => {
+            crate::baseobjspace::object_getattribute(obj, w_name, name)
         }) {
             Ok(value) => return Ok(value),
             Err(err) if err.kind == crate::PyErrorKind::AttributeError => {}

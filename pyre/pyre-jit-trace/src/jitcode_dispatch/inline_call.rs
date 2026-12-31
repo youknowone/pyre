@@ -12864,18 +12864,6 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     {
         return Ok(None);
     }
-    // `getattr_surrogate`, the arm a name with a lone surrogate takes, is
-    // `dont_look_inside`. The attribute reads consulted after this descent
-    // key on the WTF-8 name and record the lookup.
-    if !is_call_kw
-        && pyre_interpreter::builtins::is_builtin_getattr_function(callable_operand)
-        && let Some(&ConcreteValue::Ref(w_name)) = arg_concretes.get(3)
-        && !w_name.is_null()
-        && unsafe { pyre_object::is_exact_type(w_name, &pyre_object::pyobject::STR_TYPE) }
-        && !unsafe { pyre_object::unicodeobject::w_str_is_utf8(w_name) }
-    {
-        return Ok(None);
-    }
     // `try_walker_trace_exception_new` turns `Exc(args)` into a virtual
     // instance the raise fold can chain, which an instance built by a descent
     // of `type.__call__` is not.  A keyword call is not that CallFn
@@ -28158,13 +28146,13 @@ fn binop_reflected_runs_first(
         return false;
     };
     let Some((lsrc, _)) =
-        (unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_l, forward) })
+        (unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_l, Wtf8::new(forward)) })
     else {
         return false;
     };
-    let Some((rsrc, _)) =
-        (unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_r, reflected) })
-    else {
+    let Some((rsrc, _)) = (unsafe {
+        pyre_interpreter::baseobjspace::lookup_where_pair(w_typ_r, Wtf8::new(reflected))
+    }) else {
         return false;
     };
     if lsrc.is_null() || rsrc.is_null() || std::ptr::eq(lsrc, rsrc) {

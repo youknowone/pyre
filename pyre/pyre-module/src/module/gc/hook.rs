@@ -683,7 +683,11 @@ fn collect_step_stats_getattribute(
             "'GcCollectStepStats' object has no attribute '{name}'"
         )));
     }
-    pyre_interpreter::baseobjspace::object_getattribute(w_obj, w_name, name)
+    pyre_interpreter::baseobjspace::object_getattribute(
+        w_obj,
+        w_name,
+        rustpython_wtf8::Wtf8::new(name),
+    )
 }
 
 fn collect_step_stats_setattr(
@@ -879,7 +883,11 @@ fn stats_getattribute(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpre
             "stats object has no attribute '{name}'"
         )));
     }
-    pyre_interpreter::baseobjspace::object_getattribute(w_obj, w_name, name)
+    pyre_interpreter::baseobjspace::object_getattribute(
+        w_obj,
+        w_name,
+        rustpython_wtf8::Wtf8::new(name),
+    )
 }
 
 #[pyre_macros::gc_roots]

@@ -357,6 +357,35 @@ def cold_miss_after_a_compiled_loop():
     assert store(["x"] * 2000 + ["y"] * 3) == no_slot
     assert remove(["x"] * 2000 + ["y"] * 3) == no_slot
 
+    # A lone surrogate is a name like any other.
+    lone = "a\udc80"
+    setattr(plain, lone, 2)
+    setattr(hooked, lone, 3)
+    warm = [plain] * 2000
+    assert read(warm, lone) == 2
+    no_lone = ("module 'missing' has no attribute 'a\udc80'", lone)
+    assert read(warm + [missing] * 3, lone) == no_lone
+    delattr(hooked, lone)
+    assert read(warm + [hooked] * 3, lone) == "hook:" + lone
+    no_slot = (
+        "'Slots' object has no attribute 'a\udc80' and no __dict__ for setting new attributes",
+        lone,
+    )
+    assert store(["x"] * 2000 + [lone] * 3) == no_slot
+    assert remove(["x"] * 2000 + [lone] * 3) == no_slot
+
+    class Default:
+        __getattribute__ = object.__getattribute__
+
+    default = Default()
+    default.x = 4
+    setattr(default, lone, 5)
+    empty = Default()
+    for name, value in (("x", 4), (lone, 5)):
+        assert read([default] * 2000, name) == value
+        absent = (f"'Default' object has no attribute '{name}'", name)
+        assert read([default] * 2000 + [empty] * 3, name) == absent
+
 
 data_loop()
 nondatadescr_loop()

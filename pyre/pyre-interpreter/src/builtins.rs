@@ -6109,9 +6109,12 @@ pub(crate) unsafe fn abs_uses_builtin(obj: PyObjectRef) -> bool {
             return true;
         }
     }
-    let Some((src, _)) =
-        (unsafe { crate::baseobjspace::lookup_where_with_method_cache(w_class, "__abs__") })
-    else {
+    let Some((src, _)) = (unsafe {
+        crate::baseobjspace::lookup_where_with_method_cache(
+            w_class,
+            rustpython_wtf8::Wtf8::new("__abs__"),
+        )
+    }) else {
         return true;
     };
     [
@@ -6144,7 +6147,10 @@ fn builtin_abs_obj(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
             return Err(abs_bad_operand(obj));
         };
         // typeobject.py `lookup` = `lookup_where_with_method_cache`.
-        match crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__abs__") {
+        match crate::baseobjspace::lookup_where_with_method_cache(
+            tp.as_ptr(),
+            rustpython_wtf8::Wtf8::new("__abs__"),
+        ) {
             Some((src, method))
                 if [
                     &pyre_object::INT_TYPE,
@@ -11785,7 +11791,7 @@ fn exception_getset_absent(w_obj: PyObjectRef, name: &str) -> crate::PyError {
         ),
         w_obj,
         PY_NULL,
-        name,
+        rustpython_wtf8::Wtf8::new(name),
     )
 }
 
@@ -11809,7 +11815,7 @@ fn exception_getset_finish(
 fn exception_getset_store(args: &[PyObjectRef], name: &'static str) -> crate::PyResult {
     let mut w_obj = args[1];
     let result = pyre_object::with_roots!(w_obj =>
-        crate::baseobjspace::exception_attr_set(w_obj, name, args[2])
+        crate::baseobjspace::exception_attr_set(w_obj, Wtf8::new(name), args[2])
     );
     exception_getset_finish(w_obj, name, result)
 }
@@ -15191,9 +15197,12 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     }
     // descroperation.py float — type-MRO __float__ then __index__
     if let Some(tp) = crate::typedef::r#type(obj) {
-        if let Some((_, method)) =
-            unsafe { crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__float__") }
-        {
+        if let Some((_, method)) = unsafe {
+            crate::baseobjspace::lookup_where_with_method_cache(
+                tp.as_ptr(),
+                rustpython_wtf8::Wtf8::new("__float__"),
+            )
+        } {
             let mut result = unsafe {
                 pyre_object::with_roots!(obj => {
                     crate::baseobjspace::get_and_call_function(method, obj, tp.as_ptr(), &[])
@@ -15227,9 +15236,12 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
                 "{value_type}.__float__ returned non-float (type {result_type})",
             )));
         }
-        if let Some((_, method)) =
-            unsafe { crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__index__") }
-        {
+        if let Some((_, method)) = unsafe {
+            crate::baseobjspace::lookup_where_with_method_cache(
+                tp.as_ptr(),
+                rustpython_wtf8::Wtf8::new("__index__"),
+            )
+        } {
             let r = unsafe {
                 crate::baseobjspace::get_and_call_function(method, obj, tp.as_ptr(), &[])?
             };
@@ -22173,8 +22185,12 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     // `__dir__`; a `__dir__` found on the type here is a user override (or a
     // builtin such as traceback) and drives dir() directly.
     if let Some(w_type) = crate::typedef::r#type(obj)
-        && let Some((owner, dir_meth)) =
-            unsafe { crate::baseobjspace::lookup_where_pair(w_type.as_ptr(), "__dir__") }
+        && let Some((owner, dir_meth)) = unsafe {
+            crate::baseobjspace::lookup_where_pair(
+                w_type.as_ptr(),
+                rustpython_wtf8::Wtf8::new("__dir__"),
+            )
+        }
     {
         // The default object.__dir__ is implemented by the manual generic
         // paths below.  Keep descending when it is merely inherited so
@@ -26155,7 +26171,7 @@ pub(crate) fn fileio_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             // so `fd < 0` does not look closed.
             let _ = crate::baseobjspace::setdictvalue(
                 pyre_object::gc_roots::shadow_stack_get(opened_base),
-                "__file_closed__",
+                rustpython_wtf8::Wtf8::new("__file_closed__"),
                 w_bool_from(false),
             );
         }
@@ -26174,15 +26190,15 @@ pub(crate) fn fileio_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
         let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(binary_mode));
         if !crate::baseobjspace::setdictvalue(
             pyre_object::gc_roots::shadow_stack_get(opened_base),
-            "__file_public_mode__",
+            rustpython_wtf8::Wtf8::new("__file_public_mode__"),
             pyre_object::gc_roots::shadow_stack_get(public_mode_slot),
         )? || !crate::baseobjspace::setdictvalue(
             pyre_object::gc_roots::shadow_stack_get(opened_base),
-            "__file_closefd__",
+            rustpython_wtf8::Wtf8::new("__file_closefd__"),
             w_bool_from(closefd),
         )? || !crate::baseobjspace::setdictvalue(
             pyre_object::gc_roots::shadow_stack_get(opened_base),
-            "__file_closed__",
+            rustpython_wtf8::Wtf8::new("__file_closed__"),
             w_bool_from(false),
         )? {
             return Err(crate::PyError::runtime_error(
@@ -26280,7 +26296,7 @@ fn file_set_closed(mut self_obj: PyObjectRef, closed: bool) -> Result<(), crate:
                 fileio.set_fd(-1);
             }
             let _ = pyre_object::with_roots!(self_obj => {
-                crate::baseobjspace::setdictvalue(self_obj, "__file_closed__", w_bool_from(true))
+                crate::baseobjspace::setdictvalue(self_obj, rustpython_wtf8::Wtf8::new("__file_closed__"), w_bool_from(true))
             });
         }
         return Ok(());
@@ -26290,7 +26306,7 @@ fn file_set_closed(mut self_obj: PyObjectRef, closed: bool) -> Result<(), crate:
     )
     .is_ok()
         && pyre_object::with_roots!(self_obj =>
-            crate::baseobjspace::setdictvalue(self_obj, "__file_closed__", w_bool_from(closed))
+            crate::baseobjspace::setdictvalue(self_obj, rustpython_wtf8::Wtf8::new("__file_closed__"), w_bool_from(closed))
         )?
     {
         return Ok(());
@@ -29616,9 +29632,12 @@ unsafe fn round_uses_builtin(obj: PyObjectRef) -> bool {
             return true;
         }
     }
-    let Some((src, _)) =
-        (unsafe { crate::baseobjspace::lookup_where_with_method_cache(w_class, "__round__") })
-    else {
+    let Some((src, _)) = (unsafe {
+        crate::baseobjspace::lookup_where_with_method_cache(
+            w_class,
+            rustpython_wtf8::Wtf8::new("__round__"),
+        )
+    }) else {
         return true;
     };
     [&pyre_object::INT_TYPE, &pyre_object::FLOAT_TYPE]
@@ -29773,8 +29792,12 @@ fn round_receiver(args: &[PyObjectRef], slot: bool) -> Result<PyObjectRef, crate
     // argument.  The slot skips this: it is the lookup's own target.
     if let Some(tp) = crate::typedef::r#type(obj)
         && !slot
-        && let Some((_, method)) =
-            unsafe { crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__round__") }
+        && let Some((_, method)) = unsafe {
+            crate::baseobjspace::lookup_where_with_method_cache(
+                tp.as_ptr(),
+                rustpython_wtf8::Wtf8::new("__round__"),
+            )
+        }
     {
         let result = unsafe {
             match ndigits {

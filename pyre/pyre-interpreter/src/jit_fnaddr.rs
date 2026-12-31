@@ -242,7 +242,7 @@ extern "C" fn handle_alloc_error_word_jit_abi(layout: i64) {
 /// word), not a fat `&Wtf8`. Unique look-inside of `space.getattr`
 /// (`pyopcode.py LOAD_ATTR` `space.getattr`) executes this live; the fat
 /// pointer would read a second word the residual slot never wrote and
-/// send identifier names down `getattr_surrogate`.
+/// send identifier names down a second residual that rebuilds a fat `&Wtf8`.
 unsafe fn wtf8_key_is_utf8_str(
     name: *const pyre_object::unicodeobject::UnicodeValueStorage,
 ) -> bool {
@@ -902,7 +902,9 @@ pub(crate) extern "C" fn wtf8_surrogate_key_str_object_word(key: i64) -> i64 {
 #[inline(never)]
 pub(crate) extern "C" fn getdictvalue_via_dict_word(obj: i64, name: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::getdictvalue_via_dict_word");
-    let name = unsafe { str_from_rstr_word(name) };
+    let name = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(name))
+    };
     match crate::baseobjspace::getdictvalue_via_dict(obj as usize as pyre_object::PyObjectRef, name)
     {
         Ok(Some(v)) => v as usize as i64,
@@ -931,7 +933,9 @@ pub(crate) extern "C" fn finditem_str_named_word(
     nameindex: i64,
 ) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::finditem_str_named_word");
-    let key = unsafe { str_from_rstr_word(key) };
+    let key = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(key))
+    };
     match crate::baseobjspace::finditem_str_named(
         obj as usize as pyre_object::PyObjectRef,
         key,
@@ -14838,6 +14842,7 @@ mod tests {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         for path in [
             "pyre_interpreter::baseobjspace::getattr_miss_error",
+            "pyre_interpreter::baseobjspace::object_getattribute_miss_error",
             "pyre_interpreter::baseobjspace::raiseattrerror",
             "pyre_interpreter::module::sys::vm::exc_info_direct",
             "pyre_interpreter::pycode::newtext_code_name",

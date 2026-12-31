@@ -339,7 +339,7 @@ fn ga_getattribute(args: &[PyObjectRef]) -> crate::PyResult {
         let origin = unsafe { w_generic_alias_get_origin(self_) };
         crate::baseobjspace::getattr(origin, name_obj)
     } else {
-        crate::baseobjspace::object_getattribute(self_, name_obj, name)
+        crate::baseobjspace::object_getattribute(self_, name_obj, rustpython_wtf8::Wtf8::new(name))
     }
 }
 

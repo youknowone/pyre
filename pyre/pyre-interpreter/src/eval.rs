@@ -3479,7 +3479,7 @@ impl NamespaceOpcodeHandler for PyFrame {
             if let Some(value) = pyre_object::with_roots!(w_locals =>
                 crate::baseobjspace::finditem_str_named(
                     w_locals,
-                    name,
+                    Wtf8::new(name),
                     self.getcode_w(),
                     nameindex,
                 )
@@ -3688,7 +3688,7 @@ impl NamespaceOpcodeHandler for PyFrame {
             && let Some(value) = pyre_object::with_roots!(w_globals =>
                 crate::baseobjspace::finditem_str_named(
                     w_globals,
-                    varname,
+                    Wtf8::new(varname),
                     unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w(),
                     nameindex,
                 )
@@ -3709,7 +3709,7 @@ impl NamespaceOpcodeHandler for PyFrame {
                 && let Some(value) = pyre_object::with_roots!(w_dict =>
                     crate::baseobjspace::finditem_str_named(
                         w_dict,
-                        varname,
+                        Wtf8::new(varname),
                         unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w(),
                         nameindex,
                     )

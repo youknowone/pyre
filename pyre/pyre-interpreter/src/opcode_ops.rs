@@ -1607,7 +1607,11 @@ pub extern "C" fn jit_baseobjspace_object_setattr(
     name: PyObjectRef,
     value: PyObjectRef,
 ) -> PyObjectRef {
-    let name = unsafe { str_from_rstr_word(name) };
+    let name = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(
+            name as i64,
+        ))
+    };
     match crate::baseobjspace::object_setattr(obj, w_name, name, value) {
         Ok(value) => value,
         Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
