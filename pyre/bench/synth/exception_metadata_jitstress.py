@@ -1,4 +1,4 @@
-# pyre-check: max-pypy-ratio=13.2
+# pyre-check: max-pypy-ratio=10
 # pyre-check: jitstats-band=guard_failures=8
 # At check.py's 4MiB nursery pin cranelift reads 2225 and dynasm 2222 (each
 # stable); other nursery sizes read 2216-2219 on both. The spread is where a
@@ -12,7 +12,8 @@
 # reads it. That `LOAD_FAST_CHECK` null arm raises `UnboundLocalError`
 # (`pyopcode.py` `LOAD_FAST` / `_load_fast_failed`) and the tracer
 # follows the `raise` into the `except NameError` handler. Output
-# matches pypy, including `name_cleared`. The ceiling stays 15.
+# matches pypy, including `name_cleared`. Dynasm measured 2.9–3.1x PyPy on macOS arm64
+# after bound Method allocation became visible to the optimizer.
 # JIT-stress twin of exception_metadata_hot: `pypyjit.set_param` lowers the
 # trace/function thresholds to 1 so recording fires on the earliest iterations
 # of every section rather than only after the ~1600-iteration warmup. That

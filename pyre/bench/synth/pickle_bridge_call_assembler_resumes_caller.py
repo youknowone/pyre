@@ -1,3 +1,7 @@
+# pyre-check: trace-shape=entry-bridge:wrapped:present=CallAssemblerR
+# Virtualizing bound Methods reduced guard failures by 48 on all three
+# backends. Pin the assembler call in wrapped directly as well as the
+# 17 loops and 47 bridges, so losing the recursive call cannot pass silently.
 # pyre-check: max-pypy-ratio=17
 # Cranelift CI reads 8.2x (dynasm 5.9-7.6x, a local macOS dynasm 5.7-6.2x)
 # with traces unchanged from the 10.7-11.7x readings after #2600. The ceiling

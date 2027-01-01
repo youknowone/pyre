@@ -77295,21 +77295,22 @@ fn slice_hash_has_no_residual_rotate_left() {
     );
 }
 
-/// `w_method_new` pins three roots with `for slot in save_point..save_point
-/// + 3`. RPython represents that loop through `builtin_range` and
+/// `gcarray_ref_items` walks the reference array over `0..len`.
+/// RPython represents that loop through `builtin_range` and
 /// `RangeIteratorRepr`; the Rust `core::ops::range::Range<usize>` shell
 /// must therefore be consumed by `front::range_iter`, not enter the
 /// annotator as one shared foreign ClassDef whose `start` field can merge
 /// with unrelated Range instantiations.
 #[test]
-fn method_root_scan_uses_rpython_range_iterator() {
+fn gcarray_ref_items_uses_rpython_range_iterator() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "pyre_object::function::w_method_new")
-        .expect("lower w_method_new");
+    let graph =
+        crate::test_support::lower_function(llbc, "pyre_object::gc_roots::gcarray_ref_items")
+            .expect("lower gcarray_ref_items");
     let operations: Vec<_> = graph
         .blocks
         .iter()
@@ -77340,7 +77341,7 @@ fn method_root_scan_uses_rpython_range_iterator() {
                 ..
             } if segments == &[crate::runtime_names::shims::RANGE.to_string()]
         )),
-        "w_method_new must route its root scan through RPython builtin_range"
+        "gcarray_ref_items must route its array scan through RPython builtin_range"
     );
     assert!(
         operations.iter().any(|op| matches!(
@@ -77350,7 +77351,32 @@ fn method_root_scan_uses_rpython_range_iterator() {
                 ..
             } if segments == &["__iter_next".to_string()]
         )),
-        "w_method_new must lower the range loop through the native next op"
+        "gcarray_ref_items must lower the range loop through the native next op"
+    );
+}
+
+/// `function._Method.__init__` has no loop. A root scan here makes
+/// `JitPolicy.look_inside_graph` reject the constructor before the
+/// optimizer can virtualize the bound method.
+#[test]
+fn method_constructor_has_no_root_scan() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
+
+    let llbc = crate::test_support::load_ullbc(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    ));
+    let graph = crate::test_support::lower_function(llbc, "pyre_object::function::w_method_new")
+        .expect("lower w_method_new");
+    assert!(
+        DefaultJitPolicy::new().look_inside_graph(&graph),
+        "{}",
+        graph.dump()
+    );
+    assert!(
+        !graph_calls_leaf(&graph, "try_gc_alloc_nursery_raw"),
+        "{}",
+        graph.dump()
     );
 }
 
