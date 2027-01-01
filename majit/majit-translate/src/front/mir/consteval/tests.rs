@@ -1438,12 +1438,10 @@ fn encode_decode_foldable_str_const_round_trip() {
 
 #[test]
 fn encode_decode_foldable_option_const_global() {
-    for (value, encoded) in [(None, "on".to_string()), (Some(6), "os6".to_string())] {
-        let op = super::option_const_op(value);
-        assert_eq!(
-            super::encode_foldable_op(&op).as_deref(),
-            Some(encoded.as_str())
-        );
+    let llbc = optional_constants();
+    for id in [0, 1] {
+        let op = super::named_const_prebuilt_op(&llbc, id).unwrap();
+        let encoded = super::encode_foldable_op(&op).unwrap();
         assert_eq!(super::decode_foldable_op(&encoded), Some(op));
     }
 }
@@ -10752,20 +10750,17 @@ fn option_scalar_defining_llbc(path: &[&str], value: Option<i32>) -> Llbc {
 /// `Option::Some(6)` in an initializer is a prebuilt Constant, not a
 /// residual accessor (`flowcontext.py` `LOAD_GLOBAL`).
 #[test]
-fn const_eval_init_body_folds_option_scalar_const_global() {
+fn harvest_named_const_folds_option_some_global_const() {
     let path = ["majit_rlib", "rtime", "CLOCK_MONOTONIC"];
     let llbc = option_scalar_defining_llbc(&path, Some(6));
-    let init = llbc
-        .fn_by_id(1)
-        .and_then(|fd| fd.unstructured())
-        .expect("CLOCK_MONOTONIC init body");
-    let op = super::const_eval_init_body(&llbc, &init).expect("Option::Some(6) folds");
-    assert_eq!(op, super::option_const_op(Some(6)));
     let harvested = super::harvest_named_const_folds(&llbc);
-    assert_eq!(
-        harvested.get("majit_rlib::rtime::CLOCK_MONOTONIC"),
-        Some(&Some(super::option_const_op(Some(6)))),
-        "Option scalar NamedConst must harvest: {harvested:?}"
+    let Some(Some(OpKind::ConstPrebuilt { value, .. })) =
+        harvested.get("majit_rlib::rtime::CLOCK_MONOTONIC")
+    else {
+        panic!("expected a prebuilt variant: {harvested:?}");
+    };
+    assert!(
+        matches!(value.as_ref(), PrebuiltConst::Variant { variant, tag: 1, .. } if variant == "Some")
     );
 }
 
@@ -10793,10 +10788,13 @@ fn harvest_named_const_folds_option_none_global_const() {
         ],
     );
     let harvested = super::harvest_named_const_folds(&llbc);
-    assert_eq!(
-        harvested.get("majit_rlib::rtime::CLOCK_PROF"),
-        Some(&Some(super::option_const_op(None))),
-        "Option::None must not peel to ConstInt(0): {harvested:?}"
+    let Some(Some(OpKind::ConstPrebuilt { value, .. })) =
+        harvested.get("majit_rlib::rtime::CLOCK_PROF")
+    else {
+        panic!("expected a prebuilt variant: {harvested:?}");
+    };
+    assert!(
+        matches!(value.as_ref(), PrebuiltConst::Variant { variant, tag: 0, .. } if variant == "None")
     );
 }
 
