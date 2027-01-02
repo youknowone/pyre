@@ -3730,6 +3730,11 @@ fn rewrite_path_segs(segs: &[String], owner_crate: &str) -> Result<String, Gener
         return Err(GenericSkip::Unspellable);
     }
     let mut segs = segs.to_vec();
+    // Charon reports the defining module. Rust exposes its range types
+    // through the public re-exports in core::ops.
+    if segs.len() == 4 && segs[..3] == ["core", "ops", "range"] {
+        segs.remove(2);
+    }
     collapse_private_alloc_layout_module(&mut segs);
     collapse_private_ffi_c_str_module(&mut segs);
     collapse_private_collections_hash_module(&mut segs);
@@ -5116,6 +5121,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spell_rtyped_copy_ty_uses_public_range_paths() {
+        assert_eq!(
+            spell_rtyped_copy_ty("core::ops::range::Range<usize>", "pyre_object", None).unwrap(),
+            "core::ops::Range<usize>"
+        );
+        assert_eq!(
+            spell_rtyped_copy_ty(
+                "core::option::Option<core::ops::range::RangeFrom<usize>>",
+                "pyre_object",
+                Some(0),
+            )
+            .unwrap(),
+            "core::ops::RangeFrom<usize>"
+        );
+        assert_eq!(
+            spell_instance_arg("other::ops::range::Range<usize>", "pyre_object").unwrap(),
+            "other::ops::range::Range<usize>"
+        );
     }
 
     #[test]

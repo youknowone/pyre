@@ -2515,12 +2515,13 @@ fn native_vec_header_and_by_value_vec_lower_distinctly() {
     );
 }
 
-/// Both parent names use parts[..level]. The slice must start from the
-/// list returned by split_module_name, which carries the item type and length.
+/// builtin_enumerate and both parts[..level] slices need the list header
+/// returned by split_module_name, including its item type and length.
 #[test]
 fn module_part_slices_keep_the_list_header() {
     let graph = lower_function(load_llbc(INTERPRETER_LLBC), "absolute_import").unwrap();
     let mut slices = 0;
+    let mut enumerations = 0;
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         let OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
@@ -2530,8 +2531,10 @@ fn module_part_slices_keep_the_list_header() {
         else {
             continue;
         };
-        if segments.last().map(String::as_str) != Some("__getslice_rangeto") {
-            continue;
+        match segments.last().map(String::as_str) {
+            Some("__getslice_rangeto") => slices += 1,
+            Some("__majit_enumerate") => enumerations += 1,
+            _ => continue,
         }
         let LinkArg::Value(receiver) = &args[0] else {
             panic!("expected the module parts list")
@@ -2541,11 +2544,11 @@ fn module_part_slices_keep_the_list_header() {
         for (producer, _) in roots {
             assert!(
                 matches!(&producer, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. } if segments.last().map(String::as_str) == Some("split_module_name")),
-                "unexpected slice receiver: {producer:?}"
+                "unexpected module parts receiver: {producer:?}"
             );
         }
-        slices += 1;
     }
+    assert_eq!(enumerations, 1);
     assert_eq!(slices, 2);
 }
 
@@ -2576,6 +2579,7 @@ fn join_module_name_receives_the_prefix_list() {
         for (producer, _) in roots {
             let OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
+                args,
                 ..
             } = &producer
             else {
@@ -2583,7 +2587,10 @@ fn join_module_name_receives_the_prefix_list() {
             };
             match segments.last().map(String::as_str) {
                 Some("ll_vec_newemptylist_r") => whole += 1,
-                Some("__getslice_rangeto") => sliced += 1,
+                Some("__getslice_rangeto") => {
+                    assert!(matches!(args.as_slice(), [LinkArg::Value(_), _]));
+                    sliced += 1;
+                }
                 _ => panic!("unexpected prefix producer: {segments:?}"),
             }
         }

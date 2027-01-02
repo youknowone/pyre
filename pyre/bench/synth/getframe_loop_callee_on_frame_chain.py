@@ -1,5 +1,5 @@
-# pyre-check: max-pypy-ratio=16
-# macOS reads 4.0-8.1x on dynasm; the ceiling is twice the slowest.
+# pyre-check: max-pypy-ratio=12
+# macOS dynasm now reads 3.5-3.6x. Keep the earlier 8.1x within the ceiling.
 # Regression oracle: a callee that carries its own loop is entered from an
 # inlined call, and its loop runs as a call into its own compiled code.  The
 # frames between the code a force runs in and the loop that was traced are
