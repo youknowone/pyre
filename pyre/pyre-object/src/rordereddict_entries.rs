@@ -291,14 +291,6 @@ entries_gc_type_id!(
     i64
 );
 entries_gc_type_id!(
-    UNICODE_KEY_I64_ENTRIES_GC_TYPE_ID,
-    UNICODE_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
-    set_unicode_key_i64_entries_gc_type_id,
-    unicode_key_i64_entries_gc_type_id,
-    crate::dictmultiobject::UnicodeKey,
-    i64
-);
-entries_gc_type_id!(
     BYTES_KEY_I64_ENTRIES_GC_TYPE_ID,
     BYTES_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
     set_bytes_key_i64_entries_gc_type_id,

@@ -49,7 +49,7 @@ pub use crate::rordereddict_entries::{
     set_i64_pyobject_entries_gc_type_id, set_identity_key_i64_entries_gc_type_id,
     set_identity_key_pyobject_entries_gc_type_id, set_object_key_pyobject_entries_gc_type_id,
     set_object_key_unit_entries_gc_type_id, set_str_key_pyobject_entries_gc_type_id,
-    set_unicode_key_i64_entries_gc_type_id, set_unicode_key_pyobject_entries_gc_type_id,
+    set_unicode_key_pyobject_entries_gc_type_id,
 };
 
 /// An index slot naming no entry, and one whose entry has been deleted.

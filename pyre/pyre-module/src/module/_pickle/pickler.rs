@@ -120,9 +120,9 @@ unsafe fn memo_table<'a>(slot: usize) -> &'a mut pyre_object::dictmultiobject::I
 /// `interp_pickle.py W_Pickler.str_memo`.
 unsafe fn str_memo_table<'a>(
     slot: usize,
-) -> &'a mut pyre_object::dictmultiobject::UnicodeMemoStorage {
+) -> &'a mut pyre_object::dictmultiobject::BytesMemoStorage {
     unsafe {
-        &mut *(cur_pickler(slot).str_memo as *mut pyre_object::dictmultiobject::UnicodeMemoStorage)
+        &mut *(cur_pickler(slot).str_memo as *mut pyre_object::dictmultiobject::BytesMemoStorage)
     }
 }
 
@@ -132,6 +132,18 @@ unsafe fn bytes_memo_table<'a>(
 ) -> &'a mut pyre_object::dictmultiobject::BytesMemoStorage {
     unsafe {
         &mut *(cur_pickler(slot).bytes_memo as *mut pyre_object::dictmultiobject::BytesMemoStorage)
+    }
+}
+
+/// `str_memo` or `bytes_memo`: the `value_memo` argument of `_batch_appends_raw_str`.
+unsafe fn value_memo_table<'a>(
+    slot: usize,
+    is_str: bool,
+) -> &'a mut pyre_object::dictmultiobject::BytesMemoStorage {
+    if is_str {
+        unsafe { str_memo_table(slot) }
+    } else {
+        unsafe { bytes_memo_table(slot) }
     }
 }
 
@@ -147,7 +159,7 @@ fn pin_or_memory_error(storage: pyre_object::gc_hook::GCREF) -> Result<usize, Py
 /// pickler (`interp_pickle.py W_Pickler.clear_memo` / `__init__`).
 fn install_new_memo(slot: usize) -> Result<(), PyError> {
     let memo_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_identity_memo())?;
-    let str_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_unicode_memo())?;
+    let str_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_bytes_memo())?;
     let bytes_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_bytes_memo())?;
     let current = cur_pickler(slot);
     current.memo = pyre_object::gc_roots::shadow_stack_get(memo_slot);
@@ -168,7 +180,7 @@ fn allocate_pickler(w_subtype: PyObjectRef) -> Result<PyObjectRef, PyError> {
         Some(roots.pin_roots(&[w_subtype]))
     };
     let memo_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_identity_memo())?;
-    let str_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_unicode_memo())?;
+    let str_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_bytes_memo())?;
     let bytes_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_bytes_memo())?;
     let w_subtype = match subtype_slot {
         Some(slot) => roots.get(slot),
@@ -316,7 +328,9 @@ fn dispatch_table(pickler_slot: usize) -> PyObjectRef {
 fn value_memo_get(pickler_slot: usize, w_obj: PyObjectRef) -> Option<i64> {
     unsafe {
         if pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) {
-            str_memo_table(pickler_slot).getitem(&pyre_object::dictmultiobject::UnicodeKey(w_obj))
+            str_memo_table(pickler_slot).getitem(&pyre_object::dictmultiobject::BytesKey(
+                pyre_object::unicodeobject::w_str_storage(w_obj) as *mut _,
+            ))
         } else if pyre_object::is_exact_type(w_obj, &pyre_object::bytesobject::BYTES_TYPE) {
             bytes_memo_table(pickler_slot).getitem(&pyre_object::dictmultiobject::BytesKey(
                 pyre_object::bytesobject::w_bytes_block(w_obj) as *mut _,
@@ -971,7 +985,7 @@ impl W_Pickler {
         let _ = pyre_object::gc_roots::pin_root(w_dict);
         let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let memo_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_identity_memo())?;
-        let str_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_unicode_memo())?;
+        let str_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_bytes_memo())?;
         let bytes_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_bytes_memo())?;
         let mut from = 0usize;
         loop {
@@ -1020,16 +1034,16 @@ impl W_Pickler {
             );
             let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) } {
+                let block = unsafe {
+                    pyre_object::unicodeobject::w_str_storage(
+                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                    )
+                } as *mut _;
                 unsafe {
                     &mut *(pyre_object::gc_roots::shadow_stack_get(str_slot)
-                        as *mut pyre_object::dictmultiobject::UnicodeMemoStorage)
+                        as *mut pyre_object::dictmultiobject::BytesMemoStorage)
                 }
-                .insert(
-                    pyre_object::dictmultiobject::UnicodeKey(
-                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    ),
-                    idx,
-                );
+                .insert(pyre_object::dictmultiobject::BytesKey(block), idx);
             } else if unsafe {
                 pyre_object::is_exact_type(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
@@ -1069,6 +1083,31 @@ impl W_Pickler {
     #[deleter("memo")]
     fn del_memo(&self) -> Result<(), PyError> {
         Err(PyError::type_error("attribute deletion is not supported"))
+    }
+}
+
+/// Store `{id(obj): (idx, obj)}` into the memo-copy result dict.
+fn store_memo_item(res_slot: usize, obj_slot: usize, idx: i64) -> Result<(), PyError> {
+    let key = pyre_interpreter::baseobjspace::id(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    let _ = pyre_object::gc_roots::pin_root(key);
+    let key_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let mut fields = pyre_object::gc_roots::RootedItems::new();
+    fields.push(pyre_object::w_int_new(idx));
+    fields.push(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    let tup = pyre_object::tupleobject::w_tuple_new(fields.take());
+    let _ = pyre_object::gc_roots::pin_root(tup);
+    let tup_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    unsafe {
+        pyre_object::dictmultiobject::w_dict_store(
+            pyre_object::gc_roots::shadow_stack_get(res_slot),
+            pyre_object::gc_roots::shadow_stack_get(key_slot),
+            pyre_object::gc_roots::shadow_stack_get(tup_slot),
+        );
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        Err(pyre_interpreter::runtime_ops::fetch_memory_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -1118,26 +1157,68 @@ mod memo_proxy {
                 let _it = pyre_object::gc_roots::push_roots();
                 let _ = pyre_object::gc_roots::pin_root(obj);
                 let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                let key = pyre_interpreter::baseobjspace::id(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                );
-                let _ = pyre_object::gc_roots::pin_root(key);
-                let key_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                let mut fields = pyre_object::gc_roots::RootedItems::new();
-                fields.push(pyre_object::w_int_new(idx));
-                fields.push(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-                let tup = pyre_object::tupleobject::w_tuple_new(fields.take());
-                let _ = pyre_object::gc_roots::pin_root(tup);
-                let tup_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                unsafe {
-                    pyre_object::dictmultiobject::w_dict_store(
-                        pyre_object::gc_roots::shadow_stack_get(res_slot),
-                        pyre_object::gc_roots::shadow_stack_get(key_slot),
-                        pyre_object::gc_roots::shadow_stack_get(tup_slot),
-                    );
+                store_memo_item(res_slot, obj_slot, idx)?;
+            }
+            if unsafe { memo_table(pickler_slot).len() } as i64
+                != cur_pickler(pickler_slot).memo_size
+            {
+                // [3.15-spec] the copy lists every memoized object <->
+                // `interp_pickle.py W_Pickler.memo` lists `self.memo` only;
+                // evidence: v3.15.0 `_pickle.c
+                // _pickle_PicklerMemoProxy_copy_impl`.
+                let mut used = Vec::new();
+                let mut memo_from = 0usize;
+                loop {
+                    let idx = {
+                        let table = unsafe { memo_table(pickler_slot) };
+                        let Some(i) = table.next_valid_slot(memo_from) else {
+                            break;
+                        };
+                        memo_from = i + 1;
+                        let Some((_, value)) = table.get_slot(i) else {
+                            break;
+                        };
+                        *value
+                    };
+                    used.push(idx);
                 }
-                if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+                used.sort_unstable();
+                for is_str in [true, false] {
+                    let mut from = 0usize;
+                    loop {
+                        let (s, idx) = {
+                            let table = unsafe { value_memo_table(pickler_slot, is_str) };
+                            let Some(i) = table.next_valid_slot(from) else {
+                                break;
+                            };
+                            from = i + 1;
+                            let Some((key, value)) = table.get_slot(i) else {
+                                break;
+                            };
+                            (key.0, *value)
+                        };
+                        if used.binary_search(&idx).is_ok() {
+                            continue;
+                        }
+                        let _it = pyre_object::gc_roots::push_roots();
+                        let _ = pyre_object::gc_roots::pin_root(s as PyObjectRef);
+                        let str_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                        let obj = if is_str {
+                            pyre_object::unicodeobject::w_str_from_storage(
+                                pyre_object::gc_roots::shadow_stack_get(str_slot) as *mut _,
+                            ) as PyObjectRef
+                        } else {
+                            pyre_object::bytesobject::w_bytes_from_block(
+                                pyre_object::gc_roots::shadow_stack_get(str_slot) as *const _,
+                            )
+                        };
+                        if obj.is_null() {
+                            return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+                        }
+                        let _ = pyre_object::gc_roots::pin_root(obj);
+                        let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+                        store_memo_item(res_slot, obj_slot, idx)?;
+                    }
                 }
             }
             Ok(pyre_object::gc_roots::shadow_stack_get(res_slot))
@@ -1920,31 +2001,19 @@ fn save_str(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result
     // A large payload streams via `file.write` (arbitrary Python); pin `w_obj`
     // so the trailing `memoize` reads it at its post-write address.
     let _roots = pyre_object::gc_roots::push_roots();
-    let w_obj = pyre_object::gc_roots::pin_root(w_obj);
+    let _ = pyre_object::gc_roots::pin_root(w_obj);
     let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     if bin(pickler_slot) {
         // The binary opcodes carry the string's `surrogatepass` UTF-8, which is
         // exactly the backing WTF-8, so the raw buffer is written as-is and a
         // lone surrogate round-trips instead of demanding a `&str` view.
-        let data = unsafe { pyre_object::unicodeobject::w_str_get_wtf8(w_obj) }.as_bytes();
-        let n = data.len();
-        if n <= 0xff && cur_pickler(pickler_slot).proto >= 4 {
-            buf.push(op::SHORT_BINUNICODE);
-            buf.push(n as u8);
-            buf.extend_from_slice(data);
-        } else if n > 0xffff_ffff && cur_pickler(pickler_slot).proto >= 4 {
-            let mut header = vec![op::BINUNICODE8];
-            header.extend_from_slice(&(n as u64).to_le_bytes());
-            buf.write_large_bytes(&header, data)?;
-        } else if n >= FRAME_SIZE_TARGET {
-            let mut header = vec![op::BINUNICODE];
-            header.extend_from_slice(&(n as u32).to_le_bytes());
-            buf.write_large_bytes(&header, data)?;
-        } else {
-            buf.push(op::BINUNICODE);
-            buf.extend_from_slice(&(n as u32).to_le_bytes());
-            buf.extend_from_slice(data);
+        let data = unsafe {
+            pyre_object::unicodeobject::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(
+                slot,
+            ))
         }
+        .as_bytes();
+        save_raw_str(pickler_slot, buf, data)?;
     } else {
         // proto 0: UNICODE + raw-unicode-escape. The codec leaves
         // backslash / NUL / newline / CR / EOF-on-DOS literal, so escape
@@ -2080,9 +2149,8 @@ fn save_tuple(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
     Ok(())
 }
 
-/// `interp_pickle.py save_list`. The PyPy ascii/bytes-list fast paths are
-/// gated on `pypy_extensions` (off here) so the generic path is used,
-/// matching CPython's wire format.
+/// `interp_pickle.py save_list`. The PyPy ascii/bytes-list `pypy_extensions`
+/// opcodes are left out; `_batch_appends_raw_str` is used.
 fn save_list(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     // The list itself is a GC-walked Python `list`; pin it and append by
@@ -2532,6 +2600,30 @@ fn save_acquired_picklebuffer(
     Ok(())
 }
 
+/// `interp_pickle.py save_str` binary branch — emit raw UTF-8 with the
+/// size-appropriate BINUNICODE opcode (no memoization).
+fn save_raw_str(pickler_slot: usize, buf: &mut Framer, data: &[u8]) -> Result<(), PyError> {
+    let n = data.len();
+    if n <= 0xff && cur_pickler(pickler_slot).proto >= 4 {
+        buf.push(op::SHORT_BINUNICODE);
+        buf.push(n as u8);
+        buf.extend_from_slice(data);
+    } else if n > 0xffff_ffff && cur_pickler(pickler_slot).proto >= 4 {
+        let mut header = vec![op::BINUNICODE8];
+        header.extend_from_slice(&(n as u64).to_le_bytes());
+        buf.write_large_bytes(&header, data)?;
+    } else if n >= FRAME_SIZE_TARGET {
+        let mut header = vec![op::BINUNICODE];
+        header.extend_from_slice(&(n as u32).to_le_bytes());
+        buf.write_large_bytes(&header, data)?;
+    } else {
+        buf.push(op::BINUNICODE);
+        buf.extend_from_slice(&(n as u32).to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+    Ok(())
+}
+
 /// `interp_pickle.py save_raw_bytes` — emit raw bytes with the size-appropriate
 /// BINBYTES opcode (no memoization). `data` is owned storage, so the streaming
 /// `file.write` in `write_large_bytes` cannot dangle it; the caller pins any
@@ -2616,8 +2708,107 @@ fn pinned_iter_next(iter_slot: usize, item_slot: usize) -> Result<bool, PyError>
     if stop { Ok(false) } else { Err(err) }
 }
 
-/// `PyList_GetItemRef` for the pinned exact list at `slot`.
-fn batch_list_exact_getitem(slot: usize, i: usize, item_slot: usize) -> Result<(), PyError> {
+/// One item of `interp_pickle.py _batch_appends_raw_str`: the STR stored at
+/// `index` of an Ascii or Bytes list, written without a wrapper. False when the
+/// item has to go through `save`.
+fn save_raw_list_item(
+    pickler_slot: usize,
+    buf: &mut Framer,
+    slot: usize,
+    index: usize,
+) -> Result<bool, PyError> {
+    // [3.15-spec] `persistent_id` sees every item <-> `_batch_appends_raw_str`
+    // skips it; evidence: v3.15.0 `_pickle.c save`.
+    if !(bin(pickler_slot) && !fast(pickler_slot) && cur_pickler(pickler_slot).pers_func.is_null())
+    {
+        return Ok(false);
+    }
+    let proto = cur_pickler(pickler_slot).proto;
+    let (s, is_str) = unsafe {
+        let _guard =
+            pyre_object::listobject::w_list_lock(pyre_object::gc_roots::shadow_stack_get(slot));
+        let list = pyre_object::gc_roots::shadow_stack_get(slot);
+        let l = &*(list as *const pyre_object::listobject::W_ListObject);
+        let is_str = match pyre_object::listobject::w_list_strategy(list) {
+            pyre_object::listobject::ListStrategy::Ascii => true,
+            pyre_object::listobject::ListStrategy::Bytes if proto >= 3 => false,
+            _ => return Ok(false),
+        };
+        if index >= pyre_object::listobject::w_list_len(list) {
+            return Ok(false);
+        }
+        let s = if is_str {
+            pyre_object::listobject::ll_list_ascii_getitem_fast(l, index)
+                as *mut pyre_object::bytesobject::BytesBlock
+        } else {
+            pyre_object::listobject::ll_list_bytes_getitem_fast(l, index)
+                as *mut pyre_object::bytesobject::BytesBlock
+        };
+        (s, is_str)
+    };
+    if unsafe { pyre_object::bytesobject::bytes_block_chars(s) }.len() >= FRAME_SIZE_TARGET {
+        return Ok(false);
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(s as PyObjectRef);
+    let str_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    // The writer runs Python and may change the list: the item is already held.
+    if buf.frame_is_full() {
+        buf.commit_frame(false)?;
+    }
+    let found = unsafe {
+        let key = pyre_object::dictmultiobject::BytesKey(pyre_object::gc_roots::shadow_stack_get(
+            str_slot,
+        ) as *mut _);
+        value_memo_table(pickler_slot, is_str).getitem(&key)
+    };
+    if let Some(idx) = found {
+        write_get(pickler_slot, buf, idx)?;
+    } else {
+        let data = unsafe {
+            pyre_object::bytesobject::bytes_block_chars(pyre_object::gc_roots::shadow_stack_get(
+                str_slot,
+            ) as *const _)
+        };
+        if is_str {
+            save_raw_str(pickler_slot, buf, data)?;
+        } else {
+            save_raw_bytes(pickler_slot, buf, data)?;
+        }
+        let idx = next_memo_index(pickler_slot);
+        unsafe {
+            let key = pyre_object::dictmultiobject::BytesKey(
+                pyre_object::gc_roots::shadow_stack_get(str_slot) as *mut _,
+            );
+            value_memo_table(pickler_slot, is_str).insert(key, idx);
+        }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+        }
+        write_put(pickler_slot, buf, idx);
+    }
+    Ok(true)
+}
+
+/// Save item `i` of the pinned exact list, with its note on an error.
+fn save_list_item(
+    pickler_slot: usize,
+    buf: &mut Framer,
+    slot: usize,
+    item_slot: usize,
+    i: usize,
+) -> Result<(), PyError> {
+    match save_raw_list_item(pickler_slot, buf, slot, i) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(err) => {
+            return Err(add_pickle_object_note(
+                err,
+                pyre_object::gc_roots::shadow_stack_get(slot),
+                rustpython_wtf8::Wtf8::new(format!("item {i}").as_str()),
+            ));
+        }
+    }
     match unsafe {
         pyre_object::listobject::w_list_getitem(
             pyre_object::gc_roots::shadow_stack_get(slot),
@@ -2626,7 +2817,6 @@ fn batch_list_exact_getitem(slot: usize, i: usize, item_slot: usize) -> Result<(
     } {
         Some(item) => {
             pyre_object::gc_roots::shadow_stack_set(item_slot, item);
-            Ok(())
         }
         None => {
             let err = if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -2637,22 +2827,13 @@ fn batch_list_exact_getitem(slot: usize, i: usize, item_slot: usize) -> Result<(
                     "list index out of range",
                 )
             };
-            Err(add_pickle_object_note(
+            return Err(add_pickle_object_note(
                 err,
                 pyre_object::gc_roots::shadow_stack_get(slot),
                 rustpython_wtf8::Wtf8::new(format!("item {i}").as_str()),
-            ))
+            ));
         }
     }
-}
-
-fn batch_list_exact_save(
-    pickler_slot: usize,
-    buf: &mut Framer,
-    slot: usize,
-    item_slot: usize,
-    i: usize,
-) -> Result<(), PyError> {
     if let Err(err) = save(
         pickler_slot,
         buf,
@@ -2677,8 +2858,7 @@ fn batch_list_exact(pickler_slot: usize, buf: &mut Framer, slot: usize) -> Resul
     let mut total = 0usize;
     loop {
         if list_size - total == 1 {
-            batch_list_exact_getitem(slot, total, item_slot)?;
-            batch_list_exact_save(pickler_slot, buf, slot, item_slot, total)?;
+            save_list_item(pickler_slot, buf, slot, item_slot, total)?;
             buf.push(op::APPEND);
             return Ok(());
         }
@@ -2689,8 +2869,7 @@ fn batch_list_exact(pickler_slot: usize, buf: &mut Framer, slot: usize) -> Resul
                 pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(slot))
             }
         {
-            batch_list_exact_getitem(slot, total, item_slot)?;
-            batch_list_exact_save(pickler_slot, buf, slot, item_slot, total)?;
+            save_list_item(pickler_slot, buf, slot, item_slot, total)?;
             total += 1;
             this_batch += 1;
             if this_batch == BATCHSIZE {
@@ -2994,6 +3173,32 @@ fn write_get(pickler_slot: usize, buf: &mut Framer, idx: i64) -> Result<(), PyEr
     Ok(())
 }
 
+/// Next memo index (`interp_pickle.py W_Pickler.memoize` `self.memo_size`).
+fn next_memo_index(pickler_slot: usize) -> i64 {
+    let pickler = cur_pickler(pickler_slot);
+    let idx = pickler.memo_size;
+    pickler.memo_size += 1;
+    idx
+}
+
+/// Write MEMOIZE / BINPUT / LONG_BINPUT / PUT for `idx`.
+fn write_put(pickler_slot: usize, buf: &mut Framer, idx: i64) {
+    if cur_pickler(pickler_slot).proto >= 4 {
+        buf.push(op::MEMOIZE);
+    } else if bin(pickler_slot) {
+        if idx < 256 {
+            buf.push(op::BINPUT);
+            buf.push(idx as u8);
+        } else {
+            buf.push(op::LONG_BINPUT);
+            buf.extend_from_slice(&(idx as u32).to_le_bytes());
+        }
+    } else {
+        buf.push(op::PUT);
+        buf.extend_from_slice(format!("{idx}\n").as_bytes());
+    }
+}
+
 /// `interp_pickle.py W_Pickler.memoize` — record the object's identity and
 /// write the put opcode. A no-op in `fast` mode (no PUT/GET, no recursion
 /// guard).
@@ -3004,12 +3209,7 @@ fn memoize(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let idx = {
-        let pickler = cur_pickler(pickler_slot);
-        let idx = pickler.memo_size;
-        pickler.memo_size += 1;
-        idx
-    };
+    let idx = next_memo_index(pickler_slot);
     unsafe {
         memo_table(pickler_slot).insert(
             pyre_object::identitydict::IdentityKey(pyre_object::gc_roots::shadow_stack_get(
@@ -3018,13 +3218,17 @@ fn memoize(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<
             idx,
         );
     }
-    let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) } {
+    if unsafe {
+        pyre_object::is_exact_type(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            &pyre_object::STR_TYPE,
+        )
+    } {
         unsafe {
             str_memo_table(pickler_slot).insert(
-                pyre_object::dictmultiobject::UnicodeKey(pyre_object::gc_roots::shadow_stack_get(
-                    obj_slot,
-                )),
+                pyre_object::dictmultiobject::BytesKey(pyre_object::unicodeobject::w_str_storage(
+                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                ) as *mut _),
                 idx,
             );
         }
@@ -3047,20 +3251,7 @@ fn memoize(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
     }
-    if cur_pickler(pickler_slot).proto >= 4 {
-        buf.push(op::MEMOIZE);
-    } else if bin(pickler_slot) {
-        if idx < 256 {
-            buf.push(op::BINPUT);
-            buf.push(idx as u8);
-        } else {
-            buf.push(op::LONG_BINPUT);
-            buf.extend_from_slice(&(idx as u32).to_le_bytes());
-        }
-    } else {
-        buf.push(op::PUT);
-        buf.extend_from_slice(format!("{idx}\n").as_bytes());
-    }
+    write_put(pickler_slot, buf, idx);
     Ok(())
 }
 
