@@ -5046,7 +5046,6 @@ impl Optimizer {
                     return Ok(());
                 }
                 OptimizationResult::Remove => {
-                    ctx.pending_mark_last_guard = None;
                     ctx.pending_guard_class_postprocess = None;
                     // optimizer.py `last_emitted_operation = REMOVED`
                     // — broadcast the removal so subsequent passes
@@ -5176,29 +5175,21 @@ impl Optimizer {
     fn restore_emit_shelter(
         ctx: &mut OptContext,
         saved_in_final_emission: bool,
-        saved_pending_mark: &mut Option<Operand>,
         saved_pending_class: &mut Option<super::PendingGuardClassPostprocess>,
     ) {
         ctx.in_final_emission = saved_in_final_emission;
-        if ctx.pending_mark_last_guard.is_none() {
-            ctx.pending_mark_last_guard = saved_pending_mark.take();
-        }
         if ctx.pending_guard_class_postprocess.is_none() {
             ctx.pending_guard_class_postprocess = saved_pending_class.take();
         }
     }
 
-    /// rewrite.py `postprocess_GUARD_NONNULL` / `postprocess_GUARD_CLASS`,
+    /// rewrite.py `postprocess_GUARD_CLASS`,
     /// run once the guard (or the op that inherited the deferred callback)
     /// is in `new_operations`.
     fn apply_deferred_guard_postprocess(
         ctx: &mut OptContext,
-        pending_mark: Option<Operand>,
         pending_class: Option<super::PendingGuardClassPostprocess>,
     ) {
-        if let Some(b) = pending_mark {
-            ctx.mark_last_guard(&b);
-        }
         if let Some(pp) = pending_class {
             // rewrite.py postprocess_GUARD_CLASS:
             //   update_last_guard = not old_guard or isinstance(descr, ResumeAtPositionDescr)
@@ -5250,17 +5241,11 @@ impl Optimizer {
         // `signal_invalid_loop`.
         let saved_in_final_emission = ctx.in_final_emission;
         ctx.in_final_emission = true;
-        let mut saved_pending_mark = ctx.pending_mark_last_guard.take();
         let mut saved_pending_class = ctx.pending_guard_class_postprocess.take();
 
         // A deferred `InvalidLoop` from the pass walk aborts before emission.
         if let Some(e) = ctx.take_invalid_loop() {
-            Self::restore_emit_shelter(
-                ctx,
-                saved_in_final_emission,
-                &mut saved_pending_mark,
-                &mut saved_pending_class,
-            );
+            Self::restore_emit_shelter(ctx, saved_in_final_emission, &mut saved_pending_class);
             return Err(e);
         }
 
@@ -5275,12 +5260,7 @@ impl Optimizer {
         // force_box may force a virtual whose materialization defers an
         // `InvalidLoop`; abort before the emit / `expect` sites below.
         if let Some(e) = ctx.take_invalid_loop() {
-            Self::restore_emit_shelter(
-                ctx,
-                saved_in_final_emission,
-                &mut saved_pending_mark,
-                &mut saved_pending_class,
-            );
+            Self::restore_emit_shelter(ctx, saved_in_final_emission, &mut saved_pending_class);
             return Err(e);
         }
 
@@ -5312,12 +5292,7 @@ impl Optimizer {
                 // Guard replacement returns before the postprocess
                 // consume. Put the sheltered callbacks back; do not run
                 // them here.
-                Self::restore_emit_shelter(
-                    ctx,
-                    saved_in_final_emission,
-                    &mut saved_pending_mark,
-                    &mut saved_pending_class,
-                );
+                Self::restore_emit_shelter(ctx, saved_in_final_emission, &mut saved_pending_class);
                 return Ok(());
             }
 
@@ -5332,12 +5307,7 @@ impl Optimizer {
             // emit_guard_operation may defer an `InvalidLoop` (e.g. a pending
             // SETARRAYITEM index that is not a non-negative constant).
             if let Some(e) = ctx.take_invalid_loop() {
-                Self::restore_emit_shelter(
-                    ctx,
-                    saved_in_final_emission,
-                    &mut saved_pending_mark,
-                    &mut saved_pending_class,
-                );
+                Self::restore_emit_shelter(ctx, saved_in_final_emission, &mut saved_pending_class);
                 return Err(e);
             }
         } else {
@@ -5444,14 +5414,9 @@ impl Optimizer {
         // The values sheltered at entry are this emit's callbacks. Anything
         // assigned on `ctx` during the body (a nested non-direct walk) is
         // applied after them.
-        Self::apply_deferred_guard_postprocess(
-            ctx,
-            saved_pending_mark.take(),
-            saved_pending_class.take(),
-        );
-        let pending_mark = ctx.pending_mark_last_guard.take();
+        Self::apply_deferred_guard_postprocess(ctx, saved_pending_class.take());
         let pending_class = ctx.pending_guard_class_postprocess.take();
-        Self::apply_deferred_guard_postprocess(ctx, pending_mark, pending_class);
+        Self::apply_deferred_guard_postprocess(ctx, pending_class);
         ctx.in_final_emission = saved_in_final_emission;
         // A post-emit `make_constant_box` / postprocess may have deferred an
         // `InvalidLoop`; surface it so the driver abandons the trace.
