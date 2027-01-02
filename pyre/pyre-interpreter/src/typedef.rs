@@ -35643,7 +35643,7 @@ fn set_descr_eq(
     if args.len() < 2 || !unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_method_eq(args)
+    Ok(pyre_object::w_bool_from(set_equals(args[0], args[1])?))
 }
 
 fn set_descr_ne(
@@ -35720,23 +35720,6 @@ fn set_descr_gt(
     Ok(pyre_object::w_bool_from(set_is_subset_of(
         args[1], args[0],
     )?))
-}
-
-fn set_method_eq(
-    args: &[pyre_object::PyObjectRef],
-) -> Result<pyre_object::PyObjectRef, crate::PyError> {
-    if args.len() < 2 {
-        return Ok(pyre_object::w_bool_from(false));
-    }
-    unsafe {
-        if !pyre_object::is_set_or_frozenset(args[1]) {
-            return Ok(pyre_object::w_bool_from(false));
-        }
-        if pyre_object::w_set_len(args[0]) != pyre_object::w_set_len(args[1]) {
-            return Ok(pyre_object::w_bool_from(false));
-        }
-    }
-    Ok(pyre_object::w_bool_from(set_equals(args[0], args[1])?))
 }
 
 /// Whether the two sets contain equal elements. Both must be sets.
