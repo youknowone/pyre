@@ -851,16 +851,30 @@ pub fn duplicate_return(body: &mut Unstructured) {
 /// The variant name of a raw enum value: `"Return"` -> `Return`,
 /// `{ "Call": ... }` -> `Call`. Whitespace between tokens is allowed.
 pub fn raw_variant_name(raw: &str) -> Option<&str> {
-    let raw = raw.trim_start();
-    if let Some(rest) = raw.strip_prefix('"') {
-        let end = rest.find('"')?;
-        Some(&rest[..end])
-    } else if let Some(rest) = raw.strip_prefix('{') {
-        let rest = rest.trim_start().strip_prefix('"')?;
-        let end = rest.find('"')?;
-        Some(&rest[..end])
-    } else {
-        None
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    match bytes.get(i).copied() {
+        Some(b'"') => {
+            let start = i + 1;
+            let end = memchr::memchr(b'"', &bytes[start..])?;
+            Some(&raw[start..start + end])
+        }
+        Some(b'{') => {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i).copied() != Some(b'"') {
+                return None;
+            }
+            let start = i + 1;
+            let end = memchr::memchr(b'"', &bytes[start..])?;
+            Some(&raw[start..start + end])
+        }
+        _ => None,
     }
 }
 
@@ -6297,7 +6311,20 @@ fn decode_term_kind(kind: &RawValue, llbc: &crate::Llbc) -> Result<TermKind, Str
     } else {
         serde_json::from_str(raw).map_err(|e| format!("{e}; raw kind: {raw}"))?
     };
-    match &mut term {
+    finalize_term_kind(&mut term, llbc);
+    Ok(term)
+}
+
+/// Decode a non-`Switch` [`TermKind`] from an already-parsed JSON value,
+/// applying the same `take_instance_arguments` step as [`decode_term_kind`].
+pub fn decode_call_term_value(kind: &Value, llbc: &crate::Llbc) -> Result<TermKind, String> {
+    let mut term = TermKind::deserialize(kind).map_err(|e| format!("{e}; kind: {kind}"))?;
+    finalize_term_kind(&mut term, llbc);
+    Ok(term)
+}
+
+fn finalize_term_kind(term: &mut TermKind, llbc: &crate::Llbc) {
+    match term {
         TermKind::Call {
             call:
                 CallPayload {
@@ -6309,7 +6336,6 @@ fn decode_term_kind(kind: &RawValue, llbc: &crate::Llbc) -> Result<TermKind, Str
         TermKind::Drop { fn_ptr, .. } => fn_ptr.take_instance_arguments(llbc),
         _ => {}
     }
-    Ok(term)
 }
 
 /// `Switch { data: {scrutinee, branches, fallback}, branches }` decodes

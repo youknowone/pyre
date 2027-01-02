@@ -4357,37 +4357,94 @@ fn collect_foreign_generic_adt_nodes_compute(
             }
         }
     }
+    let mut subst_memo = crate::front::clause_spec::SubstMemo::default();
+    let mut callee_cache: rustc_hash::FxHashMap<
+        u64,
+        Option<(
+            majit_charon_reader::ullbc::UnstructuredLocalsAndTerms,
+            Vec<bool>,
+        )>,
+    > = Default::default();
     while let Some((id, types, const_generics, trait_refs)) = queue.pop() {
         let Some(callee) = llbc.fn_by_id(id) else {
             continue;
         };
-        let sig = crate::front::clause_spec::substituted_signature(
+        let sig = crate::front::clause_spec::substituted_signature_with_memo(
             &callee.signature,
             llbc,
             &types,
             &const_generics,
+            &mut subst_memo,
         );
         for ty in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
             push_foreign_generic_adt_node(ty, llbc, &mut found, &mut visited_dedup);
         }
-        if let Some((u, forward_blocks)) = crate::front::clause_spec::substituted_locals_and_terms(
-            callee,
-            llbc,
-            &trait_refs,
-            &types,
-            &const_generics,
-        ) {
+        let cached = callee_cache.entry(id).or_insert_with(|| {
+            let u = callee.unstructured_locals_and_terms()?;
+            let forward_blocks = if u.body.is_empty() {
+                Vec::new()
+            } else {
+                forward_reachable_mask_terms(llbc, &u.body)
+            };
+            Some((u, forward_blocks))
+        });
+        if let Some((u, forward_blocks)) = cached.as_ref() {
             for local in &u.locals.locals {
-                push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
+                let ty = crate::front::clause_spec::subst_tyref_with_clauses_memo(
+                    &local.ty,
+                    llbc,
+                    &trait_refs,
+                    &types,
+                    &const_generics,
+                    &mut subst_memo,
+                );
+                push_foreign_generic_adt_node(&ty, llbc, &mut found, &mut visited_dedup);
             }
             if !u.body.is_empty() {
-                intern_enqueue_generic_calls_terms(
-                    llbc,
-                    &u.body,
-                    &forward_blocks,
-                    &mut queue,
-                    &mut seen,
-                );
+                for (bb_idx, bb) in u.body.iter().enumerate() {
+                    if !forward_blocks.get(bb_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if majit_charon_reader::ullbc::raw_variant_name(bb.terminator.kind.get())
+                        != Some("Call")
+                    {
+                        continue;
+                    }
+                    let owned;
+                    let term = if let Some(kind) =
+                        crate::front::clause_spec::substituted_call_kind_with_memo(
+                            bb.terminator.kind.get(),
+                            llbc,
+                            &trait_refs,
+                            &types,
+                            &const_generics,
+                            &mut subst_memo,
+                        ) {
+                        let Ok(decoded) =
+                            majit_charon_reader::ullbc::decode_call_term_value(&kind, llbc)
+                        else {
+                            continue;
+                        };
+                        owned = decoded;
+                        &owned
+                    } else {
+                        let Ok(borrowed) = bb.term_ref(llbc) else {
+                            continue;
+                        };
+                        borrowed
+                    };
+                    if let TermKind::Call {
+                        call:
+                            CallPayload {
+                                func: CallFunc::Regular(reg),
+                                ..
+                            },
+                        ..
+                    } = term
+                    {
+                        intern_enqueue_regular_call(llbc, reg, &mut queue, &mut seen);
+                    }
+                }
             }
         }
     }

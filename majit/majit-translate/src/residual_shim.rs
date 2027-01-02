@@ -130,9 +130,230 @@ pub struct ShimReturn {
     pub is_exc: bool,
 }
 
+struct CatalogTypeCache {
+    residual_error_adts: rustc_hash::FxHashSet<u64>,
+    empty_set: HashSet<majit_ir::descr::StructId>,
+    shim_ty: Vec<Option<Option<String>>>,
+    nullable_str_enum: Vec<Option<Option<crate::front::mir::NullableStrEnum>>>,
+    packs_instance_bits: Vec<u8>,
+    borrows_a_word: Vec<u8>,
+    ret_lacks_word: Vec<u8>,
+    ret_shim: Vec<Option<Option<ShimReturn>>>,
+}
+
+impl CatalogTypeCache {
+    const CACHE_LIMIT: u64 = 4_194_304;
+
+    fn new(llbc: &Llbc) -> Self {
+        let mut residual_error_adts = rustc_hash::FxHashSet::default();
+        for row in llbc.trait_impls_raw() {
+            if let Some(adt_id) = residual_error_impl_self_adt(row, llbc) {
+                residual_error_adts.insert(adt_id);
+            }
+        }
+        Self {
+            residual_error_adts,
+            empty_set: HashSet::new(),
+            shim_ty: Vec::new(),
+            nullable_str_enum: Vec::new(),
+            packs_instance_bits: Vec::new(),
+            borrows_a_word: Vec::new(),
+            ret_lacks_word: Vec::new(),
+            ret_shim: Vec::new(),
+        }
+    }
+
+    fn dedup_idx(ty: &TyRef) -> Option<usize> {
+        match ty {
+            TyRef::Dedup { id } if *id < Self::CACHE_LIMIT => Some(*id as usize),
+            _ => None,
+        }
+    }
+
+    fn shim_ty(&mut self, ty: &TyRef, llbc: &Llbc) -> Option<String> {
+        let Some(idx) = Self::dedup_idx(ty) else {
+            return shim_ty_to_rust(ty, llbc);
+        };
+        if let Some(Some(cached)) = self.shim_ty.get(idx) {
+            return cached.clone();
+        }
+        let val = shim_ty_to_rust(ty, llbc);
+        if idx >= self.shim_ty.len() {
+            self.shim_ty.resize(idx + 1, None);
+        }
+        self.shim_ty[idx] = Some(val.clone());
+        val
+    }
+
+    fn nullable_str_enum(
+        &mut self,
+        ty: &TyRef,
+        llbc: &Llbc,
+    ) -> Option<crate::front::mir::NullableStrEnum> {
+        let Some(idx) = Self::dedup_idx(ty) else {
+            return crate::front::mir::tyref_nullable_str_enum(ty, llbc);
+        };
+        if let Some(Some(cached)) = self.nullable_str_enum.get(idx) {
+            return cached.clone();
+        }
+        let val = crate::front::mir::tyref_nullable_str_enum(ty, llbc);
+        if idx >= self.nullable_str_enum.len() {
+            self.nullable_str_enum.resize(idx + 1, None);
+        }
+        self.nullable_str_enum[idx] = Some(val.clone());
+        val
+    }
+
+    fn packs_instance_bits(&mut self, ty: &TyRef, llbc: &Llbc) -> bool {
+        let Some(idx) = Self::dedup_idx(ty) else {
+            return tyref_packs_instance_bits(ty, llbc);
+        };
+        if let Some(&state) = self.packs_instance_bits.get(idx)
+            && state != 0
+        {
+            return state == 2;
+        }
+        let val = tyref_packs_instance_bits(ty, llbc);
+        if idx >= self.packs_instance_bits.len() {
+            self.packs_instance_bits.resize(idx + 1, 0);
+        }
+        self.packs_instance_bits[idx] = if val { 2 } else { 1 };
+        val
+    }
+
+    fn borrows_a_word(&mut self, ty: &TyRef, llbc: &Llbc) -> bool {
+        let Some(idx) = Self::dedup_idx(ty) else {
+            return self.compute_borrows_a_word(ty, llbc);
+        };
+        if let Some(&state) = self.borrows_a_word.get(idx)
+            && state != 0
+        {
+            return state == 2;
+        }
+        let val = self.compute_borrows_a_word(ty, llbc);
+        if idx >= self.borrows_a_word.len() {
+            self.borrows_a_word.resize(idx + 1, 0);
+        }
+        self.borrows_a_word[idx] = if val { 2 } else { 1 };
+        val
+    }
+
+    fn compute_borrows_a_word(&mut self, ty: &TyRef, llbc: &Llbc) -> bool {
+        crate::front::mir::tyref_borrow_is_its_word(ty, llbc)
+            || matches!(
+                crate::ty_shape_of(ty, llbc, &self.empty_set),
+                crate::pipeline::TyShape::BorrowedScalarAdt { .. }
+            ) && !self
+                .shim_ty(ty, llbc)
+                .is_some_and(|rust| error_handle_ref_ty(&rust).is_some())
+    }
+
+    fn result_lacks_instance_word(&mut self, ty: &TyRef, llbc: &Llbc) -> bool {
+        let Some(idx) = Self::dedup_idx(ty) else {
+            return self.compute_result_lacks_instance_word(ty, llbc);
+        };
+        if let Some(&state) = self.ret_lacks_word.get(idx)
+            && state != 0
+        {
+            return state == 2;
+        }
+        let val = self.compute_result_lacks_instance_word(ty, llbc);
+        if idx >= self.ret_lacks_word.len() {
+            self.ret_lacks_word.resize(idx + 1, 0);
+        }
+        self.ret_lacks_word[idx] = if val { 2 } else { 1 };
+        val
+    }
+
+    fn compute_result_lacks_instance_word(&mut self, ty: &TyRef, llbc: &Llbc) -> bool {
+        if self.packs_instance_bits(ty, llbc) {
+            return true;
+        }
+        if let Some(rust_ty) = self.shim_ty(ty, llbc)
+            && (managed_word_expr(&rust_ty, "").is_some()
+                || option_pointer_none_null(&rust_ty).is_some())
+        {
+            return false;
+        }
+        let Some(body) = tyref_body(ty, llbc).and_then(|body| peel_tyexpr(body, llbc)) else {
+            return false;
+        };
+        let Some(adt) = body.get("Adt").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        if adt.get("builtin").and_then(serde_json::Value::as_str) == Some("Tuple") {
+            return adt
+                .get("generics")
+                .and_then(|generics| generics.get("types"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|elems| !elems.is_empty());
+        }
+        let Some(td) = adt
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| llbc.type_by_id(id))
+        else {
+            return false;
+        };
+        if let TypeDeclKind::Alias(aliased) = &td.kind {
+            return alias_tyref(aliased)
+                .is_some_and(|ty| self.result_lacks_instance_word(&ty, llbc));
+        }
+        // An empty target names this artefact's host.
+        if !matches!(
+            td.size_align_for_target(llbc, ""),
+            Ok(Some((Some(size), _))) if size <= 8
+        ) {
+            return true;
+        }
+        // A one-word std owner (`Box`, `Rc`) is the pointer it owns, and the
+        // caller's drop of that pointer releases it.
+        let std_owner = matches!(
+            td.item_meta.name_path_str().split("::").next(),
+            Some("alloc" | "core" | "std")
+        );
+        !std_owner && crate::front::mir::tyref_needs_drop_glue(ty, llbc)
+    }
+
+    fn shim_return_ty(&mut self, ty: &TyRef, llbc: &Llbc) -> Option<ShimReturn> {
+        let Some(idx) = Self::dedup_idx(ty) else {
+            return self.compute_shim_return_ty(ty, llbc);
+        };
+        if let Some(Some(cached)) = self.ret_shim.get(idx) {
+            return cached.clone();
+        }
+        let val = self.compute_shim_return_ty(ty, llbc);
+        if idx >= self.ret_shim.len() {
+            self.ret_shim.resize(idx + 1, None);
+        }
+        self.ret_shim[idx] = Some(val.clone());
+        val
+    }
+
+    fn compute_shim_return_ty(&mut self, ty: &TyRef, llbc: &Llbc) -> Option<ShimReturn> {
+        if let Some((ok, err)) = tyref_result_args(ty, llbc) {
+            let rust_type = self.shim_ty(&ok, llbc)?;
+            let err_adt =
+                tyref_body(&err, llbc).and_then(|body| tyexpr_nominal_adt_id(body, llbc))?;
+            if !self.residual_error_adts.contains(&err_adt) {
+                return None;
+            }
+            return Some(ShimReturn {
+                rust_type,
+                is_exc: true,
+            });
+        }
+        Some(ShimReturn {
+            rust_type: self.shim_ty(ty, llbc)?,
+            is_exc: false,
+        })
+    }
+}
+
 /// Harvest every local FunDecl that could become a residual shim.
 pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
     let crate_name = llbc.crate_name().to_string();
+    let mut cache = CatalogTypeCache::new(llbc);
     let mut entries = Vec::new();
     for fd in llbc.iter_fun_decls() {
         if !fd.item_meta.is_local {
@@ -141,8 +362,7 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
         if fd.is_global_initializer().is_some() {
             continue;
         }
-        let path = fd.item_meta.name_path();
-        if path.is_empty() {
+        if fd.item_meta.name_path_str().is_empty() {
             continue;
         }
         if crate::front::mir::frame_anchor::fun_decl_erased_anchor_abi(fd, llbc)
@@ -150,6 +370,7 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
         {
             continue;
         }
+        let path = fd.item_meta.name_path();
         let lookup_path = crate::front::mir::registered_path_for_fun_decl(llbc, fd).canonical_key();
         let (callable_path, impl_callable) = callable_rust_path(fd, llbc);
         let arg_rust_types = fd
@@ -157,7 +378,7 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             .inputs
             .iter()
             .map(|ty| {
-                let rust = shim_ty_to_rust(ty, llbc)?;
+                let rust = cache.shim_ty(ty, llbc)?;
                 rust_ty_catalog_ok(&rust).then_some(rust)
             })
             .collect::<Option<Vec<_>>>();
@@ -165,28 +386,29 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             .signature
             .inputs
             .iter()
-            .map(|ty| crate::front::mir::tyref_nullable_str_enum(ty, llbc))
+            .map(|ty| cache.nullable_str_enum(ty, llbc))
             .collect();
-        let ret_rust_type = shim_return_ty(&fd.signature.output, llbc)
+        let ret_rust_type = cache
+            .shim_return_ty(&fd.signature.output, llbc)
             .filter(|ret| rust_ty_catalog_ok(&ret.rust_type) || ret.rust_type == "()");
         let args_pack_instance_bits = fd
             .signature
             .inputs
             .iter()
-            .map(|ty| tyref_packs_instance_bits(ty, llbc))
+            .map(|ty| cache.packs_instance_bits(ty, llbc))
             .collect();
         let borrows_a_word = fd
             .signature
             .inputs
             .iter()
-            .any(|ty| tyref_borrows_a_word(ty, llbc));
+            .any(|ty| cache.borrows_a_word(ty, llbc));
         // `l.ll_items()` is `l.items` (`rlist.py`): the callee's graph returns
         // the array it was passed, its Rust body the address of `items[0]`.
         let ret_lacks_instance_word =
             crate::front::mir::items_block_accessor_returns_its_block(&path)
                 || match tyref_result_args(&fd.signature.output, llbc) {
-                    Some((ok, _)) => result_lacks_instance_word(&ok, llbc),
-                    None => result_lacks_instance_word(&fd.signature.output, llbc),
+                    Some((ok, _)) => cache.result_lacks_instance_word(&ok, llbc),
+                    None => cache.result_lacks_instance_word(&fd.signature.output, llbc),
                 };
         entries.push(LlbcFnCatalogEntry {
             path,
@@ -227,6 +449,7 @@ fn provided_method_trait_type_argc(fd: &FunDecl) -> usize {
 /// integer (`rint.py` `IntegerRepr`), or the object pointer a one-field key
 /// wraps (`&StrKey`), where the Rust body would read the object header as the
 /// key. A `&PyError` is rebuilt by [`error_handle_ref_ty`].
+#[cfg(test)]
 fn tyref_borrows_a_word(ty: &TyRef, llbc: &Llbc) -> bool {
     crate::front::mir::tyref_borrow_is_its_word(ty, llbc)
         || matches!(
@@ -245,9 +468,13 @@ fn decl_is_method(fd: &FunDecl) -> bool {
     if fd.item_meta.has_impl_path_elem() {
         return true;
     }
+    if fd.signature.inputs.is_empty() || fd.body.is_none() {
+        return false;
+    }
     matches!(fd.first_arg_local_name().as_deref(), Some("self"))
 }
 
+#[cfg(test)]
 fn shim_return_ty(ty: &TyRef, llbc: &Llbc) -> Option<ShimReturn> {
     if let Some((ok, err)) = tyref_result_args(ty, llbc) {
         let rust_type = shim_ty_to_rust(&ok, llbc)?;
@@ -276,6 +503,7 @@ fn shim_return_ty(ty: &TyRef, llbc: &Llbc) -> Option<ShimReturn> {
 /// [`residual_result_i64`]: majit_ir::helper_fnaddr::residual_result_i64
 /// [`residual_result_f64`]: majit_ir::helper_fnaddr::residual_result_f64
 /// [`residual_result_void`]: majit_ir::helper_fnaddr::residual_result_void
+#[cfg(test)]
 fn tyref_implements_residual_error(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(body) = tyref_body(ty, llbc) else {
         return false;
@@ -294,7 +522,7 @@ fn residual_error_impl_self_adt(row: &serde_json::Value, llbc: &Llbc) -> Option<
     let decl = llbc.trait_by_id(trait_id)?;
     // Identity of the trait `residual_result_*` is generic over, the same
     // way `has_explicit_drop_impl` identifies `core::ops::drop::Drop`.
-    if decl.item_meta.name_path() != "majit_ir::helper_fnaddr::ResidualError" {
+    if decl.item_meta.name_path_str() != "majit_ir::helper_fnaddr::ResidualError" {
         return None;
     }
     let self_ty = impl_trait
@@ -391,6 +619,7 @@ fn tyref_packs_instance_bits(ty: &TyRef, llbc: &Llbc) -> bool {
 /// traces the references in it nor frees it. A one-word value that owns a
 /// resource (a lock guard, a GC root handle) fits the word, but nothing on
 /// the translated side runs its destructor.
+#[cfg(test)]
 fn result_lacks_instance_word(ty: &TyRef, llbc: &Llbc) -> bool {
     if tyref_packs_instance_bits(ty, llbc) {
         return true;
@@ -4586,6 +4815,92 @@ mod tests {
             shim_ty(&ty, llbc, 0, true),
             None,
             "Option<usize> must decline instead of returning bare core::option::Option"
+        );
+    }
+
+    #[test]
+    fn catalog_type_cache_matches_uncached_queries_and_zero_arg_decl_is_not_method() {
+        let span = serde_json::json!({"data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}}, "generated_from_span": null});
+        let empty_generics =
+            serde_json::json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let err_adt =
+            serde_json::json!({"Adt": {"id": 0, "builtin": null, "generics": empty_generics}});
+        let res_ty = serde_json::json!({
+            "Adt": {
+                "id": 1,
+                "builtin": null,
+                "generics": {
+                    "regions": [],
+                    "types": [{"Scalar": {"Signed": "I64"}}, err_adt],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        });
+        let doc = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": {"name": [{"Ident": ["c", 0]}, {"Ident": ["MyErr", 0]}], "span": span, "source_text": null, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}, "is_local": true},
+                        "generics": {"regions": [], "types": [], "const_generics": [], "trait_clauses": [], "regions_outlive": [], "types_outlive": [], "trait_type_constraints": []},
+                        "kind": {"Struct": []}
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": {"name": [{"Ident": ["core", 0]}, {"Ident": ["result", 0]}, {"Ident": ["Result", 0]}], "span": span, "source_text": null, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}, "is_local": false},
+                        "generics": {"regions": [], "types": [], "const_generics": [], "trait_clauses": [], "regions_outlive": [], "types_outlive": [], "trait_type_constraints": []},
+                        "kind": {"Enum": []}
+                    }
+                ],
+                "trait_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": {"name": [{"Ident": ["majit_ir", 0]}, {"Ident": ["helper_fnaddr", 0]}, {"Ident": ["ResidualError", 0]}], "span": span, "source_text": null, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}, "is_local": false},
+                        "generics": {"regions": [], "types": [], "const_generics": [], "trait_clauses": [], "regions_outlive": [], "types_outlive": [], "trait_type_constraints": []},
+                        "parent_clauses": [], "consts": [], "types": [], "methods": []
+                    }
+                ],
+                "trait_impls": [
+                    {
+                        "def_id": 0,
+                        "impl_trait": {"id": 0, "generics": {"regions": [], "types": [err_adt], "const_generics": [], "trait_refs": []}},
+                        "generics": {"regions": [], "types": [], "const_generics": [], "trait_clauses": [], "regions_outlive": [], "types_outlive": [], "trait_type_constraints": []},
+                        "parent_trait_refs": [], "type_constraints": [], "consts": [], "types": [], "methods": []
+                    }
+                ],
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": {"name": [{"Ident": ["c", 0]}, {"Ident": ["zero_arg", 0]}], "span": span, "source_text": null, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}, "is_local": true},
+                        "signature": {"is_unsafe": false, "inputs": [], "output": res_ty},
+                        "body": null
+                    }
+                ]
+            }
+        });
+        let llbc =
+            Llbc::from_slice_lenient(&serde_json::to_vec(&doc).expect("json")).expect("llbc");
+        let fd = llbc.fn_by_id(0).expect("fd 0");
+        assert!(!decl_is_method(fd));
+        let mut cache = CatalogTypeCache::new(&llbc);
+        assert!(cache.residual_error_adts.contains(&0));
+        let cached = cache.shim_return_ty(&fd.signature.output, &llbc);
+        let uncached = shim_return_ty(&fd.signature.output, &llbc);
+        assert_eq!(
+            cached.as_ref().map(|r| (r.rust_type.as_str(), r.is_exc)),
+            uncached.as_ref().map(|r| (r.rust_type.as_str(), r.is_exc))
+        );
+        assert_eq!(
+            cache.borrows_a_word(&fd.signature.output, &llbc),
+            tyref_borrows_a_word(&fd.signature.output, &llbc)
+        );
+        assert_eq!(
+            cache.result_lacks_instance_word(&fd.signature.output, &llbc),
+            result_lacks_instance_word(&fd.signature.output, &llbc)
         );
     }
 }
