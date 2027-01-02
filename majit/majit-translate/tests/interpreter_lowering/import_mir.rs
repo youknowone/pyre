@@ -1283,7 +1283,7 @@ fn dunder_import_inner_erases_pin_roots() {
         interpreter.register_stack_returns_index_fns(ret_idx);
         interpreter.register_stack_observes_fns(observes);
         interpreter.register_stack_depth_neutral_fns(neutrals);
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = common::object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         majit_translate::front::mir::mark_foreign_scope_owners(
             interpreter,

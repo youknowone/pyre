@@ -11,28 +11,27 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, own_context, with_llbc_link_state,
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, object_root_stack_touching_paths,
+    shared_context, with_llbc_link_state,
 };
-use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
+use majit_charon_reader::{FunDecl, Llbc, Unstructured};
 use majit_translate::front::llbc_hints::fun_decl_for_name;
 use majit_translate::front::mir::{
     LowerContext, PublishedStructBody, RootStackState, apply_published_structs,
     erased_root_bracket_guards, fn_returns_owned_scope, harvest_published_structs,
-    harvest_root_stack_touching_paths, harvest_scope_owning_identities, lower_fun_decl,
-    mark_foreign_scope_owners, scope_owner_identity,
+    harvest_scope_owning_identities, lower_fun_decl, mark_foreign_scope_owners,
+    scope_owner_identity,
 };
 use majit_translate::model::OpKind;
+use std::sync::Arc;
 
-/// Bodies that open a bracket, sampled: every `erased_root_bracket_guards`
-/// call starts a fresh root-stack analysis, so the whole population costs
-/// minutes.
 const SAMPLE: usize = 200;
 
 fn callee_name_paths<'a>(
     llbc: &'a Llbc,
-    body: &'a majit_charon_reader::ullbc::Unstructured,
-) -> impl Iterator<Item = String> + 'a {
+    body: &'a Unstructured,
+) -> impl Iterator<Item = &'a str> + 'a {
     body.body().iter().filter_map(move |bb| {
         let Ok(TermKind::Call { call, .. }) = bb.term(llbc) else {
             return None;
@@ -43,7 +42,7 @@ fn callee_name_paths<'a>(
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
         };
-        llbc.fn_by_id(*id).map(|f| f.item_meta.name_path())
+        llbc.fn_by_id(*id).map(|f| f.item_meta.name_path_str())
     })
 }
 
@@ -51,31 +50,18 @@ fn path_is_gc_roots_leaf(path: &str, leaf: &str) -> bool {
     path.rsplit("::").next() == Some(leaf) && path.split("::").any(|s| s == "gc_roots")
 }
 
-/// Bodies holding at least one erased bracket, over the first [`SAMPLE`]
-/// bodies that open one. Interpreter-local helpers have their own graphs;
-/// publishing `pyre-object` still answers the remaining body-less
-/// `pyre_object` callees (`call_codec` / `iobase_close`).
-fn erased_bodies(llbc: &'static Llbc) -> (usize, usize) {
-    let context = own_context(llbc);
-    let (mut opening, mut erased) = (0, 0);
-    let root_stack_state = RootStackState::new(llbc);
-    for fd in llbc.iter_local_fns() {
-        let Some(body) = fd.unstructured() else {
-            continue;
-        };
-        let paths: Vec<String> = callee_name_paths(llbc, &body).collect();
-        if !paths.iter().any(|p| path_is_gc_roots_leaf(p, "push_roots")) {
-            continue;
-        }
-        if opening == SAMPLE {
-            break;
-        }
-        opening += 1;
-        if !erased_root_bracket_guards(&context, fd, &body, &root_stack_state).is_empty() {
-            erased += 1;
-        }
-    }
-    (opening, erased)
+/// Both passes analyze the first [`SAMPLE`] bodies that call `push_roots`.
+/// Publishing effects leaves these call targets unchanged.
+fn opening_bodies(llbc: &Llbc) -> Vec<(&FunDecl, Arc<Unstructured>)> {
+    llbc.iter_local_fns()
+        .filter_map(|fd| {
+            let body = fd.unstructured_transient()?;
+            let opens = callee_name_paths(llbc, &body)
+                .any(|path| path_is_gc_roots_leaf(path, "push_roots"));
+            opens.then_some((fd, body))
+        })
+        .take(SAMPLE)
+        .collect()
 }
 
 /// Interpreter bodies whose foreign `pyre_object` callees become known
@@ -88,19 +74,17 @@ const NEWLY_ERASING_WITNESSES: &[&str] = &[
 ];
 
 fn named_body_erases(llbc: &'static Llbc, suffix: &str) -> Option<bool> {
-    let context = own_context(llbc);
+    let context = shared_context(llbc);
     let root_stack_state = RootStackState::new(llbc);
     for fd in llbc.iter_local_fns() {
         let path = fd.item_meta.name_path_str();
         if !path.contains(suffix) {
             continue;
         }
-        let Some(body) = fd.unstructured() else {
+        let Some(body) = fd.unstructured_transient() else {
             continue;
         };
-        return Some(
-            !erased_root_bracket_guards(&context, fd, &body, &root_stack_state).is_empty(),
-        );
+        return Some(!erased_root_bracket_guards(context, fd, &body, &root_stack_state).is_empty());
     }
     None
 }
@@ -108,7 +92,7 @@ fn named_body_erases(llbc: &'static Llbc, suffix: &str) -> Option<bool> {
 #[test]
 fn published_dependency_effects_let_an_importing_crate_erase_its_brackets() {
     let object = load_llbc(OBJECT_LLBC);
-    let touching = harvest_root_stack_touching_paths(object);
+    let touching = object_root_stack_touching_paths();
     assert!(
         touching
             .iter()
@@ -125,13 +109,26 @@ fn published_dependency_effects_let_an_importing_crate_erase_its_brackets() {
 
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let (opening, before) = erased_bodies(interpreter);
+        let context = shared_context(interpreter);
+        let sample = opening_bodies(interpreter);
+        let opening = sample.len();
+        let erased_count = || {
+            // GraphAnalyzer._analyzed_calls belongs to one set of published effects.
+            let state = RootStackState::new(interpreter);
+            sample
+                .iter()
+                .filter(|(fd, body)| {
+                    !erased_root_bracket_guards(context, fd, body, &state).is_empty()
+                })
+                .count()
+        };
+        let before = erased_count();
         let before_witnesses: Vec<(&str, bool)> = NEWLY_ERASING_WITNESSES
             .iter()
             .filter_map(|name| named_body_erases(interpreter, name).map(|erased| (*name, erased)))
             .collect();
-        interpreter.set_root_stack_effects(vec![crate_name], touching);
-        let (_, after) = erased_bodies(interpreter);
+        interpreter.set_root_stack_effects(vec![crate_name], touching.to_vec());
+        let after = erased_count();
         eprintln!("bodies opening a bracket: {opening}; erased before {before}, after {after}");
         let newly: Vec<&str> = before_witnesses
             .iter()

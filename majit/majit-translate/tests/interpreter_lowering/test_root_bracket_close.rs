@@ -361,9 +361,8 @@ fn published_wrapper_on_jit_artefact_keeps_scalar_word_field() {
     if !artifacts_present(&[OBJECT_LLBC, JIT_LLBC]) {
         return;
     }
-    let object = Llbc::load(OBJECT_LLBC).expect("load object llbc");
     let mut jit = Llbc::load(JIT_LLBC).expect("load jit llbc");
-    let rows = harvest_published_structs(&object);
+    let rows = harvest_published_structs(object_llbc());
     let harvested = rows
         .iter()
         .filter(|row| row.path.ends_with("RootScope"))
