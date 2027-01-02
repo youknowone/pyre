@@ -24,8 +24,11 @@ impl Drop for RunningGuard {
             let pickler = &mut *(current as *mut W_Pickler);
             pickler.running = false;
             // `_pickle.c dump` clears both on every exit. A null store needs no barrier.
+            // An error between `fast_save_enter` and `fast_save_leave` leaves its
+            // container in the table.
             pickler.pers_func = pyre_object::PY_NULL;
             pickler.w_reducer_override = pyre_object::PY_NULL;
+            pickler.fast_memo = pyre_object::PY_NULL;
         };
     }
 }
@@ -1244,7 +1247,7 @@ const FAST_NESTING_LIMIT: i64 = 50;
 /// container would recurse until the stack overflows. Past `FAST_NESTING_LIMIT`
 /// nested containers, track the active container by identity and raise
 /// `ValueError` on a repeat. Only the container saves (`save_list` / `save_dict`
-/// / `save_set`) call this, so a reducer that re-enters the same custom object
+/// / `save_frozenset`) call this, so a reducer that re-enters the same custom object
 /// keeps the normal recursion behaviour (a `RecursionError`) rather than being
 /// misreported as a fast-mode container cycle. `obj_slot` is the container's
 /// pinned shadow-stack slot. Returns true when the container was entered in
@@ -1286,7 +1289,12 @@ fn fast_save_enter(pickler_slot: usize, obj_slot: usize) -> Result<bool, PyError
     unsafe {
         (&mut *(cur_pickler(pickler_slot).fast_memo
             as *mut pyre_object::dictmultiobject::IdentityMemoStorage))
-            .insert(key, 0);
+            .insert(
+                pyre_object::identitydict::IdentityKey(pyre_object::gc_roots::shadow_stack_get(
+                    obj_slot,
+                )),
+                0,
+            );
     }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
@@ -1297,14 +1305,13 @@ fn fast_save_enter(pickler_slot: usize, obj_slot: usize) -> Result<bool, PyError
 /// `_pickle.c fast_save_leave` — drop the active container from the path on the
 /// way out. Must run for both an `Ok` and an `Err` member-save result so
 /// `fast_nesting` and `fast_memo` stay balanced.
-fn fast_save_leave(pickler_slot: usize, tracked: bool, obj_slot: usize) {
+fn fast_save_leave(pickler_slot: usize, tracked: bool) {
     if tracked {
+        // Containers leave in reverse order of entry, so the last live pair is this one (`ll_dict_popitem`); no probe key has to survive a collection.
         unsafe {
             (&mut *(cur_pickler(pickler_slot).fast_memo
                 as *mut pyre_object::dictmultiobject::IdentityMemoStorage))
-                .remove(&pyre_object::identitydict::IdentityKey(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                ));
+                .pop();
         }
     }
     if fast(pickler_slot) {
@@ -2095,8 +2102,19 @@ fn save_list(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
         buf,
         pyre_object::gc_roots::shadow_stack_get(slot),
     )?;
-    let result = batch_appends(pickler_slot, buf, slot, Some(slot));
-    fast_save_leave(pickler_slot, tracked, slot);
+    let result = if unsafe {
+        pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(slot))
+    } == 0
+    {
+        Ok(())
+    } else if cur_pickler(pickler_slot).proto > 0
+        && unsafe { pyre_object::is_exact_list(pyre_object::gc_roots::shadow_stack_get(slot)) }
+    {
+        batch_list_exact(pickler_slot, buf, slot)
+    } else {
+        batch_appends(pickler_slot, buf, slot, Some(slot))
+    };
+    fast_save_leave(pickler_slot, tracked);
     result
 }
 
@@ -2128,7 +2146,7 @@ fn save_dict(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
     let _ = pyre_object::gc_roots::pin_root(w_items);
     let items_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let result = batch_setitems(pickler_slot, buf, items_slot, Some(dict_slot));
-    fast_save_leave(pickler_slot, tracked, dict_slot);
+    fast_save_leave(pickler_slot, tracked);
     result
 }
 
@@ -2170,74 +2188,90 @@ fn save_set(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result
         );
     }
     buf.push(op::EMPTY_SET);
-    // Pin the set so `memoize` records its current address, then snapshot its
-    // members into a pinned Python `list` re-read per save (a recursive save
-    // can relocate them).
+    // Pin the set so `memoize` records its current address, then walk the live
+    // table in ADDITEMS batches.
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let set_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let tracked = fast_save_enter(pickler_slot, set_slot)?;
     memoize(
         pickler_slot,
         buf,
         pyre_object::gc_roots::shadow_stack_get(set_slot),
     )?;
+    save_set_items(pickler_slot, buf, set_slot)
+}
 
-    let items = unsafe {
-        pyre_object::setobject::w_set_items(pyre_object::gc_roots::shadow_stack_get(set_slot))
-    };
-    let items_slot = pin_published_items(items);
-    let result = save_set_items(pickler_slot, buf, items_slot, set_slot);
-    fast_save_leave(pickler_slot, tracked, set_slot);
-    result
+/// `_PySet_NextEntryRef`: store the member at or after `*pos` in `item_slot`
+/// and move `*pos` past it. False at the end of the table.
+fn pinned_set_next(set_slot: usize, pos: &mut usize, item_slot: usize) -> bool {
+    while let Some(slot) = (unsafe {
+        pyre_object::setobject::w_set_next_slot(
+            pyre_object::gc_roots::shadow_stack_get(set_slot),
+            *pos,
+        )
+    }) {
+        *pos = slot + 1;
+        let key = unsafe {
+            pyre_object::setobject::w_set_key_at(
+                pyre_object::gc_roots::shadow_stack_get(set_slot),
+                slot,
+            )
+        };
+        if !key.is_null() {
+            pyre_object::gc_roots::shadow_stack_set(item_slot, key);
+            return true;
+        }
+        // Another thread removed the member after `w_set_next_slot` found it.
+    }
+    false
 }
 
 /// Emit the ADDITEMS batches for the members of a proto >= 4 set already opened
-/// with EMPTY_SET. `items_slot` pins the member snapshot, re-read per save.
-fn save_set_items(
-    pickler_slot: usize,
-    buf: &mut Framer,
-    items_slot: usize,
-    obj_slot: usize,
-) -> Result<(), PyError> {
-    let length = pinned_len(items_slot);
-    if length == 0 {
+/// with EMPTY_SET.
+fn save_set_items(pickler_slot: usize, buf: &mut Framer, obj_slot: usize) -> Result<(), PyError> {
+    let set_size = unsafe {
+        pyre_object::setobject::w_set_len(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+    };
+    if set_size == 0 {
         return Ok(());
     }
-    buf.push(op::MARK);
-    if let Err(err) = save(pickler_slot, buf, pinned_get(items_slot, 0)) {
-        return Err(add_pickle_object_note(
-            err,
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            rustpython_wtf8::Wtf8::new("element"),
-        ));
-    }
-    let mut i = 1;
-    while i + 1 < length {
-        if i % BATCHSIZE == 0 {
-            buf.push(op::ADDITEMS);
-            buf.push(op::MARK);
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    loop {
+        buf.push(op::MARK);
+        let mut i = 0usize;
+        while pinned_set_next(obj_slot, &mut pos, item_slot) {
+            if let Err(err) = save(
+                pickler_slot,
+                buf,
+                pyre_object::gc_roots::shadow_stack_get(item_slot),
+            ) {
+                return Err(add_pickle_object_note(
+                    err,
+                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                    rustpython_wtf8::Wtf8::new("element"),
+                ));
+            }
+            total += 1;
+            i += 1;
+            if i == BATCHSIZE {
+                break;
+            }
         }
-        if let Err(err) = save(pickler_slot, buf, pinned_get(items_slot, i)) {
-            return Err(add_pickle_object_note(
-                err,
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                rustpython_wtf8::Wtf8::new("element"),
-            ));
+        buf.push(op::ADDITEMS);
+        // [3.15-spec] the size is compared once per batch <-> the set iterator raises at the next item; evidence: v3.15.0 `_pickle.c save_set`.
+        if unsafe {
+            pyre_object::setobject::w_set_len(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+        } != set_size
+        {
+            return Err(PyError::runtime_error("set changed size during iteration"));
         }
-        i += 1;
+        if total >= set_size || i < BATCHSIZE {
+            return Ok(());
+        }
     }
-    if length > 1
-        && let Err(err) = save(pickler_slot, buf, pinned_get(items_slot, length - 1))
-    {
-        return Err(add_pickle_object_note(
-            err,
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            rustpython_wtf8::Wtf8::new("element"),
-        ));
-    }
-    buf.push(op::ADDITEMS);
-    Ok(())
 }
 
 /// `interp_pickle.py save_frozenset`. Protocol < 4 reduces to
@@ -2248,11 +2282,23 @@ fn save_frozenset(
     buf: &mut Framer,
     w_obj: PyObjectRef,
 ) -> Result<(), PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let _ = pyre_object::gc_roots::pin_root(w_obj);
+    let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let tracked = fast_save_enter(pickler_slot, slot)?;
+    let result = save_frozenset_impl(pickler_slot, buf, slot);
+    fast_save_leave(pickler_slot, tracked);
+    result
+}
+
+fn save_frozenset_impl(
+    pickler_slot: usize,
+    buf: &mut Framer,
+    obj_slot: usize,
+) -> Result<(), PyError> {
     if cur_pickler(pickler_slot).proto < 4 {
         // save_reduce(frozenset, (list(obj),)).
         let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
         let items = unsafe {
             pyre_object::setobject::w_set_items(pyre_object::gc_roots::shadow_stack_get(obj_slot))
         };
@@ -2279,39 +2325,36 @@ fn save_frozenset(
             Some(pyre_object::gc_roots::shadow_stack_get(base)),
         );
     }
-    // Pin the frozenset and snapshot its members into a pinned Python `list`
-    // re-read per save (a recursive save can relocate them); the frozenset
-    // itself is re-read for the memo check after the saves.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let _ = pyre_object::gc_roots::pin_root(w_obj);
-    let fs_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let items = unsafe {
-        pyre_object::setobject::w_set_items(pyre_object::gc_roots::shadow_stack_get(fs_slot))
-    };
-    let slot = pin_published_items(items);
     buf.push(op::MARK);
-    let n = pinned_len(slot);
-    for i in 0..n {
-        if let Err(err) = save(pickler_slot, buf, pinned_get(slot, i)) {
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let mut pos = 0usize;
+    while pinned_set_next(obj_slot, &mut pos, item_slot) {
+        if let Err(err) = save(
+            pickler_slot,
+            buf,
+            pyre_object::gc_roots::shadow_stack_get(item_slot),
+        ) {
             return Err(add_pickle_object_note(
                 err,
-                pyre_object::gc_roots::shadow_stack_get(fs_slot),
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 rustpython_wtf8::Wtf8::new("element"),
             ));
         }
     }
     if let Some(idx) = memo_get(
         pickler_slot,
-        pyre_object::gc_roots::shadow_stack_get(fs_slot),
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
     ) {
-        buf.push(op::POP);
+        // [3.15-spec] POP_MARK drops every saved member and the MARK <-> `interp_pickle.py save_frozenset` writes one POP; evidence: v3.15.0 `_pickle.c save_frozenset_impl`.
+        buf.push(op::POP_MARK);
         write_get(pickler_slot, buf, idx)?;
     } else {
         buf.push(op::FROZENSET);
         memoize(
             pickler_slot,
             buf,
-            pyre_object::gc_roots::shadow_stack_get(fs_slot),
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
         )?;
     }
     Ok(())
@@ -2414,10 +2457,38 @@ fn save_picklebuffer(
             "PickleBuffer can not be pickled after release",
         ));
     }
-    let _roots = pyre_object::gc_roots::push_roots();
+    let roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[w_obj, wrapped]);
     let obj_slot = base;
     let wrapped_slot = base + 1;
+    let picklebuffer = || {
+        pyre_interpreter::module::__pypy__::W_PickleBuffer::from_obj(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        )
+        .expect("save_picklebuffer: not a PickleBuffer")
+    };
+    picklebuffer().begin_save();
+    match save_acquired_picklebuffer(pickler_slot, buf, obj_slot, wrapped_slot) {
+        Ok(()) => {
+            picklebuffer().end_save();
+            Ok(())
+        }
+        Err(mut error) => {
+            let slot = error.pin(&roots);
+            picklebuffer().end_save();
+            error.reload(&roots, slot);
+            Err(error)
+        }
+    }
+}
+
+/// The part of `save_picklebuffer` that runs while the export is held.
+fn save_acquired_picklebuffer(
+    pickler_slot: usize,
+    buf: &mut Framer,
+    obj_slot: usize,
+    wrapped_slot: usize,
+) -> Result<(), PyError> {
     if !pyre_interpreter::module::__pypy__::interp_buffer::is_contiguous(
         pyre_object::gc_roots::shadow_stack_get(wrapped_slot),
     )? {
@@ -2425,7 +2496,7 @@ fn save_picklebuffer(
             "PickleBuffer can not be pickled when pointing to a non-contiguous buffer",
         ));
     }
-    let (data, readonly) = pyre_interpreter::module::__pypy__::interp_buffer::buffer_view(
+    let readonly = pyre_interpreter::module::__pypy__::interp_buffer::buffer_readonly(
         pyre_object::gc_roots::shadow_stack_get(wrapped_slot),
     )?;
     let mut in_band = true;
@@ -2437,6 +2508,9 @@ fn save_picklebuffer(
         in_band = pyre_interpreter::baseobjspace::is_true(w_ret)?;
     }
     if in_band {
+        let data = pyre_interpreter::module::__pypy__::interp_buffer::buffer_contents(
+            pyre_object::gc_roots::shadow_stack_get(wrapped_slot),
+        )?;
         // In-band buffers memoize the wrapper (`_save_bytes_data` /
         // `_save_bytearray_data`), so a repeated reference becomes a GET.
         if readonly {
@@ -2517,24 +2591,6 @@ fn pin_items(items: Vec<PyObjectRef>) -> usize {
     pyre_object::gc_roots::shadow_stack_len() - 1
 }
 
-/// Publish an already-live member slice, then [`pin_items`].  The list
-/// constructor is a safepoint, so handing `pin_items` an unpublished
-/// `Vec` would freeze forwarding stubs into the snapshot.
-fn pin_published_items(items: Vec<PyObjectRef>) -> usize {
-    let base = pyre_object::gc_roots::publish_roots(&items);
-    pyre_object::gc_roots::normalize_roots(base, items.len());
-    let reloaded: Vec<_> = (0..items.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
-        .collect();
-    pin_items(reloaded)
-}
-
-/// Length of the pinned list at `slot`.
-fn pinned_len(slot: usize) -> usize {
-    let list = pyre_object::gc_roots::shadow_stack_get(slot);
-    unsafe { pyre_object::listobject::w_list_len(list) }
-}
-
 /// Element `i` of the pinned list at `slot`, re-read so a relocation of the
 /// element (or the list) since the last access is observed.
 fn pinned_get(slot: usize, i: usize) -> PyObjectRef {
@@ -2560,59 +2616,107 @@ fn pinned_iter_next(iter_slot: usize, item_slot: usize) -> Result<bool, PyError>
     if stop { Ok(false) } else { Err(err) }
 }
 
-/// Snapshot the iterable pinned at `source_slot` into a GC-walked list.
-///
-/// This is `space.listview(w_list)` from PyPy's protocol-0 `_batch_appends`
-/// path. Building the snapshot before calling `save` is observable when a
-/// persistent-id hook mutates the source collection.
-fn snapshot_pinned_iterable(source_slot: usize) -> Result<usize, PyError> {
-    let snapshot_slot = pin_items(Vec::new());
-    let w_iter =
-        pyre_interpreter::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(source_slot))?;
-    let _ = pyre_object::gc_roots::pin_root(w_iter);
-    let iter_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    loop {
-        let next_item = pyre_interpreter::baseobjspace::next(
-            pyre_object::gc_roots::shadow_stack_get(iter_slot),
-        );
-        let mut stop_err = None;
-        let item = match next_item {
-            Ok(item) => Some(item),
-            Err(e) => {
-                stop_err = Some(e);
-                None
-            }
-        };
-        if let Some(e) = stop_err {
-            let (stop, e) = e.matches_stop_iteration_keep();
-            if stop {
-                break;
-            }
-            return Err(e);
+/// `PyList_GetItemRef` for the pinned exact list at `slot`.
+fn batch_list_exact_getitem(slot: usize, i: usize, item_slot: usize) -> Result<(), PyError> {
+    match unsafe {
+        pyre_object::listobject::w_list_getitem(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            i as i64,
+        )
+    } {
+        Some(item) => {
+            pyre_object::gc_roots::shadow_stack_set(item_slot, item);
+            Ok(())
         }
-        let item = item.unwrap();
-        {
-            let _item_root = pyre_object::gc_roots::push_roots();
-            let _ = pyre_object::gc_roots::pin_root(item);
-            let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            unsafe {
-                pyre_object::listobject::w_list_append(
-                    pyre_object::gc_roots::shadow_stack_get(snapshot_slot),
-                    pyre_object::gc_roots::shadow_stack_get(item_slot),
-                );
-            }
+        None => {
+            let err = if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                pyre_interpreter::runtime_ops::fetch_memory_error()
+            } else {
+                PyError::new(
+                    pyre_interpreter::PyErrorKind::IndexError,
+                    "list index out of range",
+                )
+            };
+            Err(add_pickle_object_note(
+                err,
+                pyre_object::gc_roots::shadow_stack_get(slot),
+                rustpython_wtf8::Wtf8::new(format!("item {i}").as_str()),
+            ))
         }
     }
-    Ok(snapshot_slot)
+}
+
+fn batch_list_exact_save(
+    pickler_slot: usize,
+    buf: &mut Framer,
+    slot: usize,
+    item_slot: usize,
+    i: usize,
+) -> Result<(), PyError> {
+    if let Err(err) = save(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(item_slot),
+    ) {
+        return Err(add_pickle_object_note(
+            err,
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            rustpython_wtf8::Wtf8::new(format!("item {i}").as_str()),
+        ));
+    }
+    Ok(())
+}
+
+/// [3.15-spec] An exact list is read by index and its size is compared after each batch <-> `interp_pickle.py W_Pickler._batch_appends` keeps an iterator; evidence: v3.15.0 `_pickle.c batch_list_exact`.
+fn batch_list_exact(pickler_slot: usize, buf: &mut Framer, slot: usize) -> Result<(), PyError> {
+    let list_size = unsafe {
+        pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(slot))
+    };
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+    let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let mut total = 0usize;
+    loop {
+        if list_size - total == 1 {
+            batch_list_exact_getitem(slot, total, item_slot)?;
+            batch_list_exact_save(pickler_slot, buf, slot, item_slot, total)?;
+            buf.push(op::APPEND);
+            return Ok(());
+        }
+        let mut this_batch = 0usize;
+        buf.push(op::MARK);
+        while total
+            < unsafe {
+                pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(slot))
+            }
+        {
+            batch_list_exact_getitem(slot, total, item_slot)?;
+            batch_list_exact_save(pickler_slot, buf, slot, item_slot, total)?;
+            total += 1;
+            this_batch += 1;
+            if this_batch == BATCHSIZE {
+                break;
+            }
+        }
+        buf.push(op::APPENDS);
+        if unsafe {
+            pyre_object::listobject::w_list_len(pyre_object::gc_roots::shadow_stack_get(slot))
+        } != list_size
+        {
+            return Err(PyError::runtime_error("list changed size during iteration"));
+        }
+        if total >= list_size {
+            return Ok(());
+        }
+    }
 }
 
 /// `interp_pickle.py _batch_appends`.
 ///
-/// Protocol 0 consumes `space.listview(w_list)`, a pre-save snapshot. Binary
-/// protocols keep a live iterator over the original list, so removals can end
-/// iteration and appends can extend it. Do not replace this with a fixed
-/// length plus indexed reads: `persistent_id` may mutate the list while an
-/// item is being saved (CPython gh-92930).
+/// Used for list subclasses, `listitems` of a reduce value, and protocol 0.
+/// Protocol 0 iterates the live list. Binary protocols keep a live iterator
+/// over the original list, so removals can end iteration and appends can
+/// extend it. Do not replace this with a fixed length plus indexed reads: a
+/// `persistent_id` hook may mutate the list while an item is being saved.
 fn batch_appends(
     pickler_slot: usize,
     buf: &mut Framer,
@@ -2621,22 +2725,32 @@ fn batch_appends(
 ) -> Result<(), PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     if cur_pickler(pickler_slot).proto == 0 {
-        // proto 0 — no APPENDS, one APPEND per item. PyPy snapshots through
-        // space.listview before the first recursive save.
+        // proto 0 — no APPENDS, one APPEND per item.
         // [3.15-spec] proto == 0, not `!bin` <-> `interp_pickle.py
         // W_Pickler._batch_appends` uses `self.bin`; evidence: v3.15.0
         // `Modules/_pickle.c batch_list`.
-        let snapshot_slot = snapshot_pinned_iterable(slot)?;
-        let n = pinned_len(snapshot_slot);
-        for i in 0..n {
-            if let Err(err) = save(pickler_slot, buf, pinned_get(snapshot_slot, i)) {
+        // [3.15-spec] protocol 0 iterates the live list <-> `_batch_appends` uses `space.listview`; evidence: v3.15.0 `_pickle.c batch_list`.
+        let w_iter =
+            pyre_interpreter::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
+        let _ = pyre_object::gc_roots::pin_root(w_iter);
+        let iter_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
+        let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let mut index = 0usize;
+        while pinned_iter_next(iter_slot, item_slot)? {
+            if let Err(err) = save(
+                pickler_slot,
+                buf,
+                pyre_object::gc_roots::shadow_stack_get(item_slot),
+            ) {
                 return Err(add_reduce_note(
                     err,
                     obj_slot,
-                    rustpython_wtf8::Wtf8::new(format!("item {i}").as_str()),
+                    rustpython_wtf8::Wtf8::new(format!("item {index}").as_str()),
                 ));
             }
             buf.push(op::APPEND);
+            index += 1;
         }
         return Ok(());
     }

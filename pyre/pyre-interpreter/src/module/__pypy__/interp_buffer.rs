@@ -2,7 +2,7 @@
 //! W_PickleBuffer`. Wraps a bytes-like object so the `_pickle` accelerator
 //! can serialize it either in-band or out-of-band (protocol 5). The
 //! `_pickle` save path recognizes the wrapper via `from_obj` and reads its
-//! contents through `buffer_view`.
+//! contents through `buffer_contents`.
 
 use pyre_object::PyObjectRef;
 
@@ -265,6 +265,10 @@ pub struct W_PickleBuffer {
     /// for a native exporter.  This is the inline owner corresponding to the
     /// buffer protocol's `__release_buffer__(view)` obligation.
     w_release_exporter: PyObjectRef,
+    /// Picklers saving this buffer now. They read it after `buffer_callback`, so the export outlives a `release()` made there.
+    saves: i64,
+    /// `release()` was called while `saves` was not zero.
+    release_pending: bool,
 }
 
 #[crate::pyre_methods(
@@ -302,6 +306,8 @@ impl W_PickleBuffer {
             export_active,
             release_memoryview,
             w_release_exporter: pyre_object::gc_roots::shadow_stack_get(sp + 1),
+            saves: 0,
+            release_pending: false,
             lifeline: pyre_object::PY_NULL,
         });
         // `_finalize_` releases the acquired export. Pyre also routes weakref
@@ -323,7 +329,7 @@ impl W_PickleBuffer {
     /// Fortran-contiguous buffer qualifies: the bytes are still one run, and
     /// what `raw()` promises is the physical order, not the logical one.
     fn raw(&self) -> Result<PyObjectRef, PyError> {
-        let mut w_obj = self.w_obj;
+        let mut w_obj = self.wrapped();
         if unsafe { pyre_object::is_none(w_obj) } {
             return Err(released_error());
         }
@@ -378,6 +384,10 @@ impl W_PickleBuffer {
         if unsafe { pyre_object::is_none(self.w_obj) } {
             return Ok(());
         }
+        if self.saves != 0 {
+            self.release_pending = true;
+            return Ok(());
+        }
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(self.w_obj);
@@ -388,45 +398,24 @@ impl W_PickleBuffer {
             unsafe { crate::builtins::buffer_export_decref(w_obj) };
         }
         self.w_obj = pyre_object::w_none();
+        self.release_pending = false;
         self.w_release_exporter = pyre_object::w_none();
         if self.release_memoryview {
             self.release_memoryview = false;
             let w_exporter = pyre_object::gc_roots::shadow_stack_get(sp + 1);
-            let callback_result = if let Some(w_release) =
+            if let Some(w_release) =
                 unsafe { crate::baseobjspace::lookup(w_exporter, "__release_buffer__") }
             {
-                let w_type = crate::typedef::r#type(w_exporter).map_or(w_exporter, |p| p.as_ptr());
+                // The release slot returns nothing: its errors are unraisable.
                 unsafe {
-                    crate::baseobjspace::get_and_call_function(
+                    crate::builtins::memoryview_call_python_release_unraisable(
+                        pyre_object::gc_roots::shadow_stack_get(sp + 1),
+                        pyre_object::gc_roots::shadow_stack_get(sp),
                         w_release,
-                        w_exporter,
-                        w_type,
-                        &[pyre_object::gc_roots::shadow_stack_get(sp)],
-                    )
-                }
-                .map(|_| ())
-            } else {
-                Ok(())
-            };
-            // The callback is advisory cleanup; the temporary carrier still
-            // has to be released if it raises, matching a try/finally around
-            // the acquired Py_buffer.
-            match callback_result {
-                Ok(()) => {
-                    crate::builtins::memoryview_release(&[
-                        pyre_object::gc_roots::shadow_stack_get(sp),
-                    ])?;
-                }
-                Err(error) => {
-                    let mut error = error;
-                    let error_slot = error.pin(&_roots);
-                    let _ = crate::builtins::memoryview_release(&[
-                        pyre_object::gc_roots::shadow_stack_get(sp),
-                    ]);
-                    error.reload(&_roots, error_slot);
-                    return Err(error);
+                    );
                 }
             }
+            crate::builtins::memoryview_release(&[pyre_object::gc_roots::shadow_stack_get(sp)])?;
         }
         Ok(())
     }
@@ -444,9 +433,27 @@ pub fn picklebuffer_type_object() -> PyObjectRef {
 
 impl W_PickleBuffer {
     /// The wrapped buffer object (`None` after `release()`), read by the
-    /// `_pickle` save path.
+    /// `_pickle` save path. A `release()` while `saves` is not zero reports
+    /// `None` here so `raw()` fails, while the export stays until `end_save`.
     pub fn wrapped(&self) -> PyObjectRef {
-        self.w_obj
+        if self.release_pending {
+            pyre_object::w_none()
+        } else {
+            self.w_obj
+        }
+    }
+
+    /// Hold the export while a pickler saves this buffer: `save_picklebuffer` keeps `w_obj.buf` across `buffer_callback`.
+    pub fn begin_save(&mut self) {
+        self.saves += 1;
+    }
+
+    /// End one `begin_save`, and the export too when `release()` was called meanwhile. Runs app-level code.
+    pub fn end_save(&mut self) {
+        self.saves -= 1;
+        if self.saves == 0 && self.release_pending {
+            self.release_export();
+        }
     }
 }
 
@@ -548,17 +555,37 @@ fn is_memoryview(obj: PyObjectRef) -> bool {
     unsafe { pyre_object::memoryview::is_w_memoryview(obj) }
 }
 
-/// Extract `(contents, readonly)` from a buffer exporter: a `memoryview`
-/// reports both through its own contents and `readonly` flag, and any other
-/// exporter through the view its `buffer_w` returns.
+/// Whether a buffer exporter's view is read-only: a `memoryview` reports
+/// its `readonly` attribute, and any other exporter reports through the
+/// view its `buffer_w` returns.
+pub fn buffer_readonly(obj: PyObjectRef) -> Result<bool, PyError> {
+    if is_memoryview(obj) {
+        let w_ro = crate::baseobjspace::getattr_str(obj, "readonly")?;
+        return crate::baseobjspace::is_true(w_ro);
+    }
+    if let Some(view) = crate::baseobjspace::native_buffer_w(obj, crate::baseobjspace::BUF_FULL_RO)?
+    {
+        let readonly = view.readonly();
+        unsafe { view.releasebuffer() };
+        return Ok(readonly);
+    }
+    Err(PyError::type_error(format!(
+        "a bytes-like object is required, not '{}'",
+        type_name(obj)
+    )))
+}
+
+/// Extract the contents of a buffer exporter: a `memoryview` reports
+/// through its own contents, and any other exporter through the view its
+/// `buffer_w` returns.
 ///
 /// The contents are the bytes in physical order, which is what the buffer a
 /// `PickleBuffer` saves is defined to be.
-pub fn buffer_view(mut obj: PyObjectRef) -> Result<(Vec<u8>, bool), PyError> {
+pub fn buffer_contents(mut obj: PyObjectRef) -> Result<Vec<u8>, PyError> {
     if is_memoryview(obj) {
-        // `_pickle.c:2691` writes `view.buf` for `view.len` bytes — the
-        // physical run.  `memoryview.tobytes()` walks the strides instead, and
-        // the two orders differ for a Fortran-contiguous export, so the raw
+        // `_pickle.c save_picklebuffer` writes `view.buf` for `view.len` bytes —
+        // the physical run.  `memoryview.tobytes()` walks the strides instead,
+        // and the two orders differ for a Fortran-contiguous export, so the raw
         // 1-D reinterpretation is what goes into the stream.  The only caller
         // has already refused a buffer contiguous in neither order.
         let raw = crate::builtins::memoryview_raw_bytes(obj)?;
@@ -569,8 +596,7 @@ pub fn buffer_view(mut obj: PyObjectRef) -> Result<(Vec<u8>, bool), PyError> {
                 .unwrap_or_else(|| PyError::runtime_error("tobytes() failed")));
         }
         let data = unsafe { pyre_object::bytesobject::w_bytes_data(w_data) }.to_vec();
-        let w_ro = crate::baseobjspace::getattr_str(obj, "readonly")?;
-        return Ok((data, crate::baseobjspace::is_true(w_ro)?));
+        return Ok(data);
     }
     if let Some(view) = crate::baseobjspace::native_buffer_w(obj, crate::baseobjspace::BUF_FULL_RO)?
     {
@@ -578,9 +604,8 @@ pub fn buffer_view(mut obj: PyObjectRef) -> Result<(Vec<u8>, bool), PyError> {
             Some(bytes) => bytes.to_vec(),
             None => unsafe { view.gather() },
         };
-        let readonly = view.readonly();
         unsafe { view.releasebuffer() };
-        return Ok((data, readonly));
+        return Ok(data);
     }
     Err(PyError::type_error(format!(
         "a bytes-like object is required, not '{}'",
