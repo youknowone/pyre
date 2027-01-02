@@ -261,7 +261,7 @@ fn remap_value(
     if depth > 32 {
         return Err("remap-depth");
     }
-    if let Some(body) = indirect_body(v, from, space) {
+    if let Some(body) = indirect_body_ref(v, from, space).cloned() {
         *v = body;
         return remap_value(v, from, to, crates, space, depth + 1);
     }
@@ -785,6 +785,7 @@ pub(crate) fn substituted_unstructured(
 /// Terminator-only counterpart to [`substituted_unstructured`]: substitutes
 /// local [`TyRef`]s and forward-reachable `Call` terminators without parsing
 /// or rewriting basic-block statements.
+#[cfg(test)]
 pub(crate) fn substituted_locals_and_terms(
     fd: &FunDecl,
     llbc: &Llbc,
@@ -856,6 +857,45 @@ fn subst_unstructured(
             block.set_terminator_kind(kind);
         }
     }
+}
+
+pub(crate) fn substituted_call_kind_with_memo(
+    raw: &str,
+    llbc: &Llbc,
+    trait_refs: &[Value],
+    types: &[Value],
+    const_generics: &[Value],
+    memo: &mut SubstMemo,
+) -> Option<Value> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return None;
+    }
+    let mut kind: Value = serde_json::from_str(raw).ok()?;
+    let mut changed = false;
+    changed |= subst_vars_memo(
+        &mut kind,
+        llbc,
+        types,
+        const_generics,
+        Space::Ty,
+        None,
+        0,
+        0,
+        Some(memo),
+    );
+    changed |= substitute_clauses_at_memo(
+        &mut kind,
+        llbc,
+        trait_refs,
+        Space::Ty,
+        None,
+        0,
+        0,
+        Some(memo),
+    );
+    changed |= normalize_trait_impl_projections_changed(&mut kind, llbc);
+    changed.then_some(kind)
 }
 
 fn subst_kind_value(
@@ -1887,14 +1927,14 @@ fn mentions_own_clause_at(
     depth: usize,
     binder_depth: u64,
 ) -> bool {
-    if depth > 64 {
+    if depth > 64 || space == Space::Span {
         return false;
     }
     if clause_index(v, llbc, space, binder_depth).is_some() {
         return true;
     }
-    if let Some(body) = indirect_body(v, llbc, space) {
-        return mentions_own_clause_at(&body, llbc, space, None, depth + 1, binder_depth);
+    if let Some(body) = indirect_body_ref(v, llbc, space) {
+        return mentions_own_clause_at(body, llbc, space, None, depth + 1, binder_depth);
     }
     match v {
         Value::Array(items) => items.iter().enumerate().any(|(i, item)| {
@@ -1910,14 +1950,131 @@ fn mentions_own_clause_at(
         Value::Object(map) => {
             let bump = u64::from(is_poly_binder(map));
             map.iter().any(|(k, item)| {
+                let next_space = space.field(k);
+                if next_space == Space::Span {
+                    return false;
+                }
                 let next_binder = if k == "skip_binder" {
                     binder_depth + bump
                 } else {
                     binder_depth
                 };
-                mentions_own_clause_at(item, llbc, space.field(k), Some(k), depth + 1, next_binder)
+                mentions_own_clause_at(item, llbc, next_space, Some(k), depth + 1, next_binder)
             })
         }
+        _ => false,
+    }
+}
+
+/// Pass-local memo of per-dedup-id facts for one immutable [`Llbc`].
+#[derive(Default)]
+pub(crate) struct SubstMemo {
+    has_var: [Vec<u8>; 3],
+    has_clause0: [Vec<u8>; 3],
+    ty_has_trait_proj: Vec<u8>,
+}
+
+impl SubstMemo {
+    const CACHE_LIMIT: u64 = 4_194_304;
+
+    fn space_idx(space: Space) -> Option<usize> {
+        match space {
+            Space::Ty => Some(0),
+            Space::TraitRef => Some(1),
+            Space::Const => Some(2),
+            Space::Span => None,
+        }
+    }
+
+    fn has_depth0_var(&mut self, space: Space, id: u64, llbc: &Llbc) -> bool {
+        let Some(si) = Self::space_idx(space) else {
+            return false;
+        };
+        let Some(body) = space.dedup_body(llbc, id) else {
+            return false;
+        };
+        if id < Self::CACHE_LIMIT {
+            let idx = id as usize;
+            if let Some(&state) = self.has_var[si].get(idx)
+                && state != 0
+            {
+                return state == 2;
+            }
+            let val = contains_depth0_var(body, llbc, space, None, 0);
+            if idx >= self.has_var[si].len() {
+                self.has_var[si].resize(idx + 1, 0);
+            }
+            self.has_var[si][idx] = if val { 2 } else { 1 };
+            return val;
+        }
+        contains_depth0_var(body, llbc, space, None, 0)
+    }
+
+    fn has_clause_at_zero(&mut self, space: Space, id: u64, llbc: &Llbc) -> bool {
+        let Some(si) = Self::space_idx(space) else {
+            return false;
+        };
+        let Some(body) = space.dedup_body(llbc, id) else {
+            return false;
+        };
+        if id < Self::CACHE_LIMIT {
+            let idx = id as usize;
+            if let Some(&state) = self.has_clause0[si].get(idx)
+                && state != 0
+            {
+                return state == 2;
+            }
+            let val = mentions_own_clause_at(body, llbc, space, None, 0, 0);
+            if idx >= self.has_clause0[si].len() {
+                self.has_clause0[si].resize(idx + 1, 0);
+            }
+            self.has_clause0[si][idx] = if val { 2 } else { 1 };
+            return val;
+        }
+        mentions_own_clause_at(body, llbc, space, None, 0, 0)
+    }
+
+    fn ty_has_trait_proj(&mut self, id: u64, llbc: &Llbc) -> bool {
+        let Some(body) = llbc.dedup_body(id) else {
+            return false;
+        };
+        if id < Self::CACHE_LIMIT {
+            let idx = id as usize;
+            if let Some(&state) = self.ty_has_trait_proj.get(idx)
+                && state != 0
+            {
+                return state == 2;
+            }
+            let val = json_has_trait_type_proj(body, llbc);
+            if idx >= self.ty_has_trait_proj.len() {
+                self.ty_has_trait_proj.resize(idx + 1, 0);
+            }
+            self.ty_has_trait_proj[idx] = if val { 2 } else { 1 };
+            return val;
+        }
+        json_has_trait_type_proj(body, llbc)
+    }
+}
+
+fn json_has_trait_type_proj(v: &Value, llbc: &Llbc) -> bool {
+    match v {
+        Value::Object(map) => {
+            if let Some(payload) = crate::front::mir::trait_payload_node(v, llbc)
+                && crate::front::mir::trait_type_projection_args(payload).is_some()
+            {
+                return true;
+            }
+            if crate::front::mir::trait_type_projection_args(v).is_some() {
+                return true;
+            }
+            map.iter().any(|(k, child)| {
+                !matches!(k.as_str(), "span" | "generated_from_span")
+                    && json_has_trait_type_proj(child, llbc)
+            })
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_has_trait_type_proj(item, llbc)),
         _ => false,
     }
 }
@@ -1955,6 +2112,24 @@ pub(crate) fn substituted_signature(
     }
 }
 
+pub(crate) fn substituted_signature_with_memo(
+    sig: &Signature,
+    llbc: &Llbc,
+    types: &[Value],
+    const_generics: &[Value],
+    memo: &mut SubstMemo,
+) -> Signature {
+    Signature {
+        is_unsafe: sig.is_unsafe,
+        inputs: sig
+            .inputs
+            .iter()
+            .map(|ty| subst_tyref_memo(ty, llbc, types, const_generics, memo))
+            .collect(),
+        output: subst_tyref_memo(&sig.output, llbc, types, const_generics, memo),
+    }
+}
+
 pub(crate) fn subst_tyref(
     ty: &TyRef,
     llbc: &Llbc,
@@ -1966,12 +2141,80 @@ pub(crate) fn subst_tyref(
     value_to_tyref(value)
 }
 
+fn subst_tyref_memo(
+    ty: &TyRef,
+    llbc: &Llbc,
+    types: &[Value],
+    const_generics: &[Value],
+    memo: &mut SubstMemo,
+) -> TyRef {
+    if let TyRef::Dedup { id } = ty
+        && !memo.has_depth0_var(Space::Ty, *id, llbc)
+    {
+        return TyRef::Dedup { id: *id };
+    }
+    let mut value = tyref_to_value(ty);
+    subst_vars_memo(
+        &mut value,
+        llbc,
+        types,
+        const_generics,
+        Space::Ty,
+        None,
+        0,
+        0,
+        Some(memo),
+    );
+    value_to_tyref(value)
+}
+
 /// Substitutes the clause references of `ty` with `trait_refs` (the
 /// use-site `generics.trait_refs` of the enclosing ADT), leaving type
 /// variables for the caller.
 pub(crate) fn subst_tyref_clauses(ty: &TyRef, llbc: &Llbc, trait_refs: &[Value]) -> TyRef {
     let mut value = tyref_to_value(ty);
     substitute_clauses(&mut value, llbc, trait_refs);
+    value_to_tyref(value)
+}
+
+pub(crate) fn subst_tyref_with_clauses_memo(
+    ty: &TyRef,
+    llbc: &Llbc,
+    trait_refs: &[Value],
+    types: &[Value],
+    const_generics: &[Value],
+    memo: &mut SubstMemo,
+) -> TyRef {
+    if let TyRef::Dedup { id } = ty
+        && !memo.has_depth0_var(Space::Ty, *id, llbc)
+        && !memo.has_clause_at_zero(Space::Ty, *id, llbc)
+        && !memo.ty_has_trait_proj(*id, llbc)
+    {
+        return TyRef::Dedup { id: *id };
+    }
+    let mut value = tyref_to_value(ty);
+    subst_vars_memo(
+        &mut value,
+        llbc,
+        types,
+        const_generics,
+        Space::Ty,
+        None,
+        0,
+        0,
+        Some(memo),
+    );
+    substitute_clauses_at_memo(
+        &mut value,
+        llbc,
+        trait_refs,
+        Space::Ty,
+        None,
+        0,
+        0,
+        Some(memo),
+    );
+    normalize_trait_impl_projections(&mut value, llbc);
     value_to_tyref(value)
 }
 
@@ -2000,6 +2243,12 @@ fn tyref_to_value(ty: &TyRef) -> Value {
 }
 
 fn value_to_tyref(value: Value) -> TyRef {
+    if let Value::Object(ref map) = value
+        && map.len() == 1
+        && let Some(id) = map.get("Deduplicated").and_then(Value::as_u64)
+    {
+        return TyRef::Dedup { id };
+    }
     serde_json::from_value(value.clone()).unwrap_or(TyRef::Other(value.into()))
 }
 
@@ -2013,23 +2262,48 @@ fn subst_vars(
     depth: usize,
     binder_depth: u64,
 ) {
-    if depth > 64 {
-        return;
+    subst_vars_memo(
+        v,
+        llbc,
+        types,
+        const_generics,
+        space,
+        key,
+        depth,
+        binder_depth,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subst_vars_memo(
+    v: &mut Value,
+    llbc: &Llbc,
+    types: &[Value],
+    const_generics: &[Value],
+    space: Space,
+    key: Option<&str>,
+    depth: usize,
+    binder_depth: u64,
+    mut memo: Option<&mut SubstMemo>,
+) -> bool {
+    if depth > 64 || space == Space::Span {
+        return false;
     }
     if let Some(index) = type_var_index_at(v, binder_depth)
         && let Some(replacement) = types.get(index)
     {
         *v = replacement.clone();
-        return;
+        return true;
     }
     if let Some(index) = const_var_index_at(v, space, key, binder_depth)
         && let Some(replacement) = const_generics.get(index)
     {
         *v = replacement.clone();
-        return;
+        return true;
     }
-    if let Some(mut plain) = indirect_body_with_var(v, llbc, space) {
-        subst_vars(
+    if let Some(mut plain) = indirect_body_with_var_memo(v, llbc, space, memo.as_deref_mut()) {
+        subst_vars_memo(
             &mut plain,
             llbc,
             types,
@@ -2038,15 +2312,17 @@ fn subst_vars(
             None,
             depth + 1,
             binder_depth,
+            memo,
         );
         *v = plain;
-        return;
+        return true;
     }
     match v {
         Value::Array(items) => {
+            let mut changed = false;
             for (i, item) in items.iter_mut().enumerate() {
                 let item_space = space.element(key, i);
-                subst_vars(
+                changed |= subst_vars_memo(
                     item,
                     llbc,
                     types,
@@ -2055,19 +2331,25 @@ fn subst_vars(
                     None,
                     depth + 1,
                     binder_depth,
+                    memo.as_deref_mut(),
                 );
             }
+            changed
         }
         Value::Object(map) => {
             let bump = u64::from(is_poly_binder(map));
+            let mut changed = false;
             for (k, item) in map.iter_mut() {
                 let item_space = space.field(k);
+                if item_space == Space::Span {
+                    continue;
+                }
                 let next_binder = if k == "skip_binder" {
                     binder_depth + bump
                 } else {
                     binder_depth
                 };
-                subst_vars(
+                changed |= subst_vars_memo(
                     item,
                     llbc,
                     types,
@@ -2076,10 +2358,12 @@ fn subst_vars(
                     Some(k),
                     depth + 1,
                     next_binder,
+                    memo.as_deref_mut(),
                 );
             }
+            changed
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -2215,8 +2499,8 @@ fn contains_free_arg_var(
                 }
         });
     }
-    if let Some(body) = indirect_body(v, llbc, space) {
-        return contains_free_arg_var(&body, llbc, space, None, depth + 1, binders);
+    if let Some(body) = indirect_body_ref(v, llbc, space) {
+        return contains_free_arg_var(body, llbc, space, None, depth + 1, binders);
     }
     match v {
         Value::Array(items) => items.iter().enumerate().any(|(i, item)| {
@@ -2252,53 +2536,77 @@ fn contains_depth0_var(
     key: Option<&str>,
     depth: usize,
 ) -> bool {
-    if depth > 64 {
+    if depth > 64 || space == Space::Span {
         return false;
     }
     if is_open_var(v, space, key) {
         return true;
     }
-    if let Some(body) = indirect_body(v, llbc, space) {
-        return contains_depth0_var(&body, llbc, space, None, depth + 1);
+    if let Some(body) = indirect_body_ref(v, llbc, space) {
+        return contains_depth0_var(body, llbc, space, None, depth + 1);
     }
     match v {
         Value::Array(items) => items.iter().enumerate().any(|(i, item)| {
             contains_depth0_var(item, llbc, space.element(key, i), None, depth + 1)
         }),
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, item)| contains_depth0_var(item, llbc, space.field(k), Some(k), depth + 1)),
+        Value::Object(map) => map.iter().any(|(k, item)| {
+            let next_space = space.field(k);
+            next_space != Space::Span
+                && contains_depth0_var(item, llbc, next_space, Some(k), depth + 1)
+        }),
         _ => false,
     }
 }
 
-/// Resolved body of a dedup wrapper when that body contains a type or
-/// const variable. `None` when `v` is not a wrapper or the body has no
-/// such variable.
-fn indirect_body_with_var(v: &Value, llbc: &Llbc, space: Space) -> Option<Value> {
-    let body = indirect_body(v, llbc, space)?;
-    if contains_depth0_var(&body, llbc, space, None, 0) {
-        Some(body)
-    } else {
-        None
-    }
-}
-
-/// The body behind a `Deduplicated` id (read in `space`'s table) or an
-/// inline `Value: [id, body]` hash-cons wrapper.
-fn indirect_body(v: &Value, llbc: &Llbc, space: Space) -> Option<Value> {
+fn indirect_body_with_var_memo(
+    v: &Value,
+    llbc: &Llbc,
+    space: Space,
+    memo: Option<&mut SubstMemo>,
+) -> Option<Value> {
     let obj = v.as_object()?;
     if obj.len() != 1 {
         return None;
     }
     if let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64) {
-        return space.dedup_body(llbc, id).cloned();
+        let has_var = match memo {
+            Some(memo) => memo.has_depth0_var(space, id, llbc),
+            None => {
+                let body = space.dedup_body(llbc, id)?;
+                contains_depth0_var(body, llbc, space, None, 0)
+            }
+        };
+        return has_var
+            .then(|| space.dedup_body(llbc, id).cloned())
+            .flatten();
     }
     let arr = obj.get("Value").and_then(Value::as_array)?;
     if arr.len() != 2 {
         return None;
     }
-    Some(arr[1].clone())
+    let body = &arr[1];
+    if contains_depth0_var(body, llbc, space, None, 0) {
+        Some(body.clone())
+    } else {
+        None
+    }
+}
+
+/// Borrowed body behind a `Deduplicated` id (read in `space`'s table) or an
+/// inline `Value: [id, body]` hash-cons wrapper.
+fn indirect_body_ref<'a>(v: &'a Value, llbc: &'a Llbc, space: Space) -> Option<&'a Value> {
+    let obj = v.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    if let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64) {
+        return space.dedup_body(llbc, id);
+    }
+    let arr = obj.get("Value").and_then(Value::as_array)?;
+    if arr.len() != 2 {
+        return None;
+    }
+    Some(&arr[1])
 }
 
 /// The hash-cons table a `Deduplicated` id indexes. Charon numbers types,
@@ -2393,30 +2701,40 @@ pub(crate) fn substitute_clauses_under(
 /// `description.py FunctionDesc.cachedgraph` keys a graph by concrete
 /// argument types). A projection on a `Clause` / builtin ref stays.
 pub(crate) fn normalize_trait_impl_projections(v: &mut Value, llbc: &Llbc) {
+    normalize_trait_impl_projections_changed(v, llbc);
+}
+
+fn normalize_trait_impl_projections_changed(v: &mut Value, llbc: &Llbc) -> bool {
+    let mut changed = false;
     if v.is_object() {
         for _ in 0..4 {
             let Some(binding) = trait_impl_projection_binding(v, llbc) else {
                 break;
             };
             *v = binding;
+            changed = true;
         }
         if v.get("Deduplicated").is_some() {
-            return;
+            return changed;
         }
     }
     match v {
         Value::Object(map) => {
-            for item in map.values_mut() {
-                normalize_trait_impl_projections(item, llbc);
+            for (k, item) in map.iter_mut() {
+                if matches!(k.as_str(), "span" | "generated_from_span") {
+                    continue;
+                }
+                changed |= normalize_trait_impl_projections_changed(item, llbc);
             }
         }
         Value::Array(items) => {
             for item in items {
-                normalize_trait_impl_projections(item, llbc);
+                changed |= normalize_trait_impl_projections_changed(item, llbc);
             }
         }
         _ => {}
     }
+    changed
 }
 
 fn trait_impl_projection_binding(v: &Value, llbc: &Llbc) -> Option<Value> {
@@ -2461,17 +2779,33 @@ fn substitute_clauses_at(
     depth: usize,
     binder_depth: u64,
 ) {
-    if depth > 64 {
-        return;
+    substitute_clauses_at_memo(v, llbc, trait_refs, space, key, depth, binder_depth, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn substitute_clauses_at_memo(
+    v: &mut Value,
+    llbc: &Llbc,
+    trait_refs: &[Value],
+    space: Space,
+    key: Option<&str>,
+    depth: usize,
+    binder_depth: u64,
+    mut memo: Option<&mut SubstMemo>,
+) -> bool {
+    if depth > 64 || space == Space::Span {
+        return false;
     }
     if let Some(index) = clause_index(v, llbc, space, binder_depth)
         && let Some(replacement) = trait_refs.get(index)
     {
         *v = replacement.clone();
-        return;
+        return true;
     }
-    if let Some(mut plain) = indirect_body_with_clause(v, llbc, space, binder_depth) {
-        substitute_clauses_at(
+    if let Some(mut plain) =
+        indirect_body_with_clause_memo(v, llbc, space, binder_depth, memo.as_deref_mut())
+    {
+        substitute_clauses_at_memo(
             &mut plain,
             llbc,
             trait_refs,
@@ -2479,15 +2813,17 @@ fn substitute_clauses_at(
             None,
             depth + 1,
             binder_depth,
+            memo,
         );
         *v = plain;
-        return;
+        return true;
     }
     match v {
         Value::Array(items) => {
+            let mut changed = false;
             for (i, item) in items.iter_mut().enumerate() {
                 let item_space = space.element(key, i);
-                substitute_clauses_at(
+                changed |= substitute_clauses_at_memo(
                     item,
                     llbc,
                     trait_refs,
@@ -2495,19 +2831,25 @@ fn substitute_clauses_at(
                     None,
                     depth + 1,
                     binder_depth,
+                    memo.as_deref_mut(),
                 );
             }
+            changed
         }
         Value::Object(map) => {
             let bump = u64::from(is_poly_binder(map));
+            let mut changed = false;
             for (k, item) in map.iter_mut() {
                 let item_space = space.field(k);
+                if item_space == Space::Span {
+                    continue;
+                }
                 let next_binder = if k == "skip_binder" {
                     binder_depth + bump
                 } else {
                     binder_depth
                 };
-                substitute_clauses_at(
+                changed |= substitute_clauses_at_memo(
                     item,
                     llbc,
                     trait_refs,
@@ -2515,10 +2857,12 @@ fn substitute_clauses_at(
                     Some(k),
                     depth + 1,
                     next_binder,
+                    memo.as_deref_mut(),
                 );
             }
+            changed
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -2527,15 +2871,36 @@ fn substitute_clauses_at(
 /// where the wrapper does, so a clause under the binders already entered
 /// is counted from there. `None` when `v` is not a wrapper or the body has
 /// no such clause.
-fn indirect_body_with_clause(
+fn indirect_body_with_clause_memo(
     v: &Value,
     llbc: &Llbc,
     space: Space,
     binder_depth: u64,
+    memo: Option<&mut SubstMemo>,
 ) -> Option<Value> {
-    let body = indirect_body(v, llbc, space)?;
-    if mentions_own_clause_at(&body, llbc, space, None, 0, binder_depth) {
-        Some(body)
+    let obj = v.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    if let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64) {
+        let has_clause = match (binder_depth, memo) {
+            (0, Some(memo)) => memo.has_clause_at_zero(space, id, llbc),
+            _ => {
+                let body = space.dedup_body(llbc, id)?;
+                mentions_own_clause_at(body, llbc, space, None, 0, binder_depth)
+            }
+        };
+        return has_clause
+            .then(|| space.dedup_body(llbc, id).cloned())
+            .flatten();
+    }
+    let arr = obj.get("Value").and_then(Value::as_array)?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let body = &arr[1];
+    if mentions_own_clause_at(body, llbc, space, None, 0, binder_depth) {
+        Some(body.clone())
     } else {
         None
     }
@@ -6094,6 +6459,93 @@ mod tests {
             as_fnptr.pointer("/FnPtr/binder/skip_binder"),
             Some(&i64_ty),
             "{as_fnptr}"
+        );
+    }
+
+    #[test]
+    fn subst_memo_matches_uncached_for_dedup_types_and_calls() {
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let bool_ty = json!({"Scalar": "Bool"});
+        let tvar0 = json!({"TypeVar": {"Bound": [0, 0]}});
+        let dedup_tvar_ref = json!({"Ref": ["Erased", {"Deduplicated": 1}, "Shared"]});
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let file = mir_json::krate(
+            "fixture",
+            json!({
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["fixture", "f"]), true),
+                    "signature": mir_json::signature(
+                        json!([
+                            {"Value": [0, i64_ty]},
+                            {"Value": [1, tvar0]},
+                            {"Value": [2, dedup_tvar_ref]}
+                        ]),
+                        json!({"Deduplicated": 0}),
+                    ),
+                    "body": null
+                }]
+            }),
+        );
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
+        let mut memo = SubstMemo::default();
+        for id in [0u64, 1, 2] {
+            let ty = TyRef::Dedup { id };
+            assert_eq!(
+                tyref_to_value(&subst_tyref_with_clauses_memo(
+                    &ty,
+                    &llbc,
+                    &[],
+                    &[bool_ty.clone()],
+                    &[],
+                    &mut memo
+                )),
+                tyref_to_value(&subst_tyref_with_clauses(
+                    &ty,
+                    &llbc,
+                    &[],
+                    &[bool_ty.clone()],
+                    &[]
+                )),
+                "dedup id {id}"
+            );
+            assert_eq!(
+                tyref_to_value(&subst_tyref_memo(
+                    &ty,
+                    &llbc,
+                    &[bool_ty.clone()],
+                    &[],
+                    &mut memo
+                )),
+                tyref_to_value(&subst_tyref(&ty, &llbc, &[bool_ty.clone()], &[])),
+                "subst_tyref dedup id {id}"
+            );
+        }
+        // Second pass exercises memo hits.
+        assert!(!memo.has_depth0_var(Space::Ty, 0, &llbc));
+        assert!(memo.has_depth0_var(Space::Ty, 1, &llbc));
+        assert!(memo.has_depth0_var(Space::Ty, 2, &llbc));
+        let unchanged = substituted_call_kind_with_memo(
+            r#"{"Call":{"call":{"func":{"Fun":{"Regular":0}},"args":[{"Move":{"kind":{"Local":0},"ty":{"Deduplicated":0}}}]},"dest":{"kind":{"Local":0},"ty":{"Deduplicated":0}},"target":0,"on_unwind":0}}"#,
+            &llbc,
+            &[],
+            &[bool_ty.clone()],
+            &[],
+            &mut memo,
+        );
+        assert!(unchanged.is_none());
+        let changed = substituted_call_kind_with_memo(
+            r#"{"Call":{"call":{"func":{"Fun":{"Regular":0}},"args":[{"Move":{"kind":{"Local":0},"ty":{"Deduplicated":2}}}]},"dest":{"kind":{"Local":0},"ty":{"Deduplicated":0}},"target":0,"on_unwind":0}}"#,
+            &llbc,
+            &[],
+            &[bool_ty],
+            &[],
+            &mut memo,
+        )
+        .expect("call with TypeVar must report change");
+        assert_eq!(
+            changed.pointer("/Call/call/args/0/Move/ty/Ref/1"),
+            Some(&json!({"Scalar": "Bool"}))
         );
     }
 }

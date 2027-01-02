@@ -9757,13 +9757,23 @@ fn resolved_callee_effect(
     llbc: &Llbc,
     effect: &dyn Fn(&str) -> CalleeEffect,
 ) -> CalleeEffect {
+    resolved_callee_effect_by_fd(call, llbc, &|fd| {
+        effect(&super::scope_owner_identity(llbc, fd))
+    })
+}
+
+fn resolved_callee_effect_by_fd(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+    effect_fd: &dyn Fn(&FunDecl) -> CalleeEffect,
+) -> CalleeEffect {
     let Some(fd) = callee_fun_decl(call, llbc) else {
         return CalleeEffect::none();
     };
     if is_origportal_alias_fd(llbc, fd) {
         return CalleeEffect::none();
     }
-    effect(&super::scope_owner_identity(llbc, fd))
+    effect_fd(fd)
 }
 
 fn call_fun_decl_id(call: &majit_charon_reader::ullbc::CallPayload) -> Option<u64> {
@@ -10362,6 +10372,20 @@ fn stack_walk_with_getters(
     effect: &dyn Fn(&str) -> CalleeEffect,
     getters: &mut HashMap<u64, Option<SlotGetter>>,
 ) -> StackWalk {
+    stack_walk_with_getters_by_fd(
+        body,
+        llbc,
+        &|fd| effect(&super::scope_owner_identity(llbc, fd)),
+        getters,
+    )
+}
+
+fn stack_walk_with_getters_by_fd(
+    body: &Unstructured,
+    llbc: &Llbc,
+    effect_fd: &dyn Fn(&FunDecl) -> CalleeEffect,
+    getters: &mut HashMap<u64, Option<SlotGetter>>,
+) -> StackWalk {
     let n_blocks = body.body().len();
     if n_blocks == 0 {
         return StackWalk {
@@ -10939,7 +10963,7 @@ fn stack_walk_with_getters(
                         )
                         .is_some();
                         if !getter_own && !call_is_anchor_identity(call, llbc) {
-                            let callee = resolved_callee_effect(call, llbc, effect);
+                            let callee = resolved_callee_effect_by_fd(call, llbc, effect_fd);
                             let leftover_owned = dest_packages_leftover_index(call, &callee, llbc);
                             if leftover_owned {
                                 saw_open = true;
@@ -11299,11 +11323,15 @@ fn discover_stack_effects(
     let mut class: Vec<CalleeEffect> = vec![CalleeEffect::bottom(); nclass];
     let mut last_walk: Vec<Option<(Vec<(u32, CalleeEffect)>, CalleeEffect, bool)>> =
         vec![None; fds.len()];
-    let mut fd_intern: rustc_hash::FxHashMap<u64, u32> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(fds.len(), Default::default());
-    for (i, fd) in fds.iter().enumerate() {
-        fd_intern.insert(fd.def_id, intern_of[i]);
-    }
+    let fd_intern: std::cell::RefCell<rustc_hash::FxHashMap<u64, u32>> = {
+        let mut m = rustc_hash::FxHashMap::with_capacity_and_hasher(fds.len(), Default::default());
+        for (i, fd) in fds.iter().enumerate() {
+            m.insert(fd.def_id, intern_of[i]);
+        }
+        std::cell::RefCell::new(m)
+    };
+    let foreign_effect: std::cell::RefCell<rustc_hash::FxHashMap<u64, CalleeEffect>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     // Pre-scan terminators and local types only so bodies that cannot touch
     // shadow-stack primitives (and sit outside any cycle) never deserialize
     // their statement arrays.
@@ -11336,21 +11364,32 @@ fn discover_stack_effects(
                         if is_origportal_alias_fd(llbc, callee) {
                             continue;
                         }
-                        let callee_id = if let Some(&id) = fd_intern.get(&callee.def_id) {
+                        let local_id = fd_intern.borrow().get(&callee.def_id).copied();
+                        let callee_id = if let Some(id) = local_id {
                             Some(id)
                         } else {
-                            let identity = super::scope_owner_identity(llbc, callee);
-                            match intern.get(identity.as_str()).copied() {
-                                Some(id) => {
-                                    fd_intern.insert(callee.def_id, id);
-                                    Some(id)
+                            let cached_foreign =
+                                foreign_effect.borrow().get(&callee.def_id).cloned();
+                            if let Some(eff) = cached_foreign {
+                                if can_be_inert && !eff.is_none() {
+                                    can_be_inert = false;
                                 }
-                                None => {
-                                    if can_be_inert && !callee_effect_of(llbc, &identity).is_none()
-                                    {
-                                        can_be_inert = false;
+                                None
+                            } else {
+                                let identity = super::scope_owner_identity(llbc, callee);
+                                match intern.get(identity.as_str()).copied() {
+                                    Some(id) => {
+                                        fd_intern.borrow_mut().insert(callee.def_id, id);
+                                        Some(id)
                                     }
-                                    None
+                                    None => {
+                                        let eff = callee_effect_of(llbc, &identity);
+                                        if can_be_inert && !eff.is_none() {
+                                            can_be_inert = false;
+                                        }
+                                        foreign_effect.borrow_mut().insert(callee.def_id, eff);
+                                        None
+                                    }
                                 }
                             }
                         };
@@ -11462,16 +11501,30 @@ fn discover_stack_effects(
             };
             walks += 1;
             let queried = std::cell::RefCell::new(Vec::new());
-            let effect = |identity: &str| {
-                if let Some(&id) = intern.get(identity) {
+            let effect_fd = |fd: &FunDecl| {
+                let local_id = fd_intern.borrow().get(&fd.def_id).copied();
+                if let Some(id) = local_id {
+                    let answer = class[id as usize].clone();
+                    queried.borrow_mut().push((id, answer.clone()));
+                    return answer;
+                }
+                let cached = foreign_effect.borrow().get(&fd.def_id).cloned();
+                if let Some(eff) = cached {
+                    return eff;
+                }
+                let identity = super::scope_owner_identity(llbc, fd);
+                if let Some(&id) = intern.get(identity.as_str()) {
+                    fd_intern.borrow_mut().insert(fd.def_id, id);
                     let answer = class[id as usize].clone();
                     queried.borrow_mut().push((id, answer.clone()));
                     answer
                 } else {
-                    callee_effect_of(llbc, identity)
+                    let eff = callee_effect_of(llbc, &identity);
+                    foreign_effect.borrow_mut().insert(fd.def_id, eff.clone());
+                    eff
                 }
             };
-            let walk = stack_walk_with_getters(&body, llbc, &effect, &mut getters);
+            let walk = stack_walk_with_getters_by_fd(&body, llbc, &effect_fd, &mut getters);
             let walk_effect = walk.effect();
             last_walk[i] = Some((queried.into_inner(), walk_effect.clone(), walk.saw_open));
             walk_effect
@@ -19551,5 +19604,81 @@ mod tests {
             &llbc,
             &cache
         ));
+    }
+
+    #[test]
+    fn discover_stack_effects_caches_local_foreign_and_colliding_callees() {
+        let root_scope_ty = root_scope_adt();
+        let unit_ty = json!({
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()}
+        });
+        let mut foreign_collide = opaque_fun(1, &["other", "sens_leaf"], json!("Opaque"));
+        foreign_collide["def_id"] = json!(2);
+        foreign_collide["item_meta"]["is_local"] = json!(false);
+        let mut foreign_obs = opaque_fun(1, &["ext", "ext_obs"], json!("Opaque"));
+        foreign_obs["def_id"] = json!(3);
+        foreign_obs["item_meta"]["is_local"] = json!(false);
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [null, root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(
+                        1,
+                        &["other", "sens_leaf"],
+                        json!({
+                            "Unstructured": {
+                                "locals": {
+                                    "arg_count": 1,
+                                    "locals": [
+                                        {"index": 0, "name": null, "span": span(), "ty": unit_ty},
+                                        {"index": 1, "name": "g", "span": span(), "ty": root_scope_ty}
+                                    ]
+                                },
+                                "body": [bb(drop_local(1, 1)), bb(json!("Return"))],
+                                "span": span()
+                            }
+                        }),
+                    ),
+                    foreign_collide,
+                    foreign_obs,
+                    opaque_fun(
+                        4,
+                        &["other", "caller"],
+                        unstructured_fun_body(
+                            4,
+                            vec![
+                                bb(call_fun(1, vec![], 1, 1)),
+                                bb(call_fun(2, vec![], 1, 2)),
+                                bb(call_fun(2, vec![], 1, 3)),
+                                bb(call_fun(3, vec![], 1, 4)),
+                                bb(call_fun(3, vec![], 1, 5)),
+                                bb(json!("Return")),
+                            ],
+                        ),
+                    ),
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        let ext_id = super::super::scope_owner_identity(&llbc, llbc.fn_by_id(3).unwrap());
+        llbc.register_stack_sensitive_fns([ext_id.clone()]);
+        llbc.register_stack_observes_fns([ext_id]);
+        let (sens, leaves, _params, _ret, obs, _neutrals) = discover_stack_effects(&llbc);
+        assert!(
+            sens.iter().any(|id| id.contains("caller")),
+            "caller must inherit sensitivity: sens={sens:?}"
+        );
+        assert!(
+            leaves.iter().any(|id| id.contains("caller")),
+            "caller must inherit leaves_above from colliding local/foreign callee: leaves={leaves:?}"
+        );
+        assert!(
+            obs.iter().any(|id| id.contains("caller")),
+            "caller must inherit observes: obs={obs:?}"
+        );
     }
 }
