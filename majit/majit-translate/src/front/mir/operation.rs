@@ -15936,6 +15936,90 @@ impl<'a> Lowering<'a> {
             || tyref_is_leftover_f1_fat_box(ty, self.llbc)
     }
 
+    /// rptr.py rtype_getitem on raw inline arrays yields getarraysubstruct
+    /// for a row. A by-value tuple read copies the scalars into a new tuple
+    /// (rtuple.py TupleRepr.newtuple), never a GC pointer into static data.
+    fn inline_array_item_read(
+        &mut self,
+        mir_bb: usize,
+        base: &Variable,
+        index: &Variable,
+        ty: &TyRef,
+    ) -> Option<Variable> {
+        if !orig_lltype_is_address(base)
+            && !base.concretetype().as_ref().is_some_and(is_raw_array_ptr)
+        {
+            return None;
+        }
+        // Only a dense tuple of like scalars has known field offsets here.
+        // Check the leaf before changing how we represent any enclosing row.
+        let mut leaf = ty.clone();
+        while let Some(item) = tyref_array_item(&leaf, self.llbc) {
+            leaf = item;
+        }
+        let n = tyref_tuple_arity(&leaf, self.llbc);
+        let fields = (0..n)
+            .map(|i| tyref_tuple_element(&leaf, i, self.llbc))
+            .collect::<Option<Vec<_>>>()?;
+        let descr = self.raw_word_descr(fields.first()?)?;
+        if !matches!(
+            descr.0,
+            ValueType::Float | ValueType::Int | ValueType::Unsigned
+        ) || fields.iter().any(|f| {
+            !tyref_is_integer_scalar(f, self.llbc) && self.value_type_of(f) != ValueType::Float
+                || self.raw_word_descr(f).as_ref() != Some(&descr)
+        }) || json_ty_byte_size(tyref_node(&leaf, self.llbc)?, self.llbc)?
+            != (n * descr.1) as i64
+        {
+            return None;
+        }
+        let bb = self.emit_bb(mir_bb);
+        if tyref_array_item(ty, self.llbc).is_some() {
+            let stride =
+                json_ty_byte_size(tyref_node(ty, self.llbc)?, self.llbc).filter(|&n| n > 0)?;
+            let item = item_lltype_for_size(stride);
+            let ptr_ty = lltype_for_direct_ptradd_pointer(None, &item);
+            let array = emit_rffi_cast(&mut self.graph, bb, base.clone(), ptr_ty);
+            return Some(push_direct_ptradd(
+                &mut self.graph,
+                bb,
+                array,
+                index.clone(),
+                &item,
+            ));
+        }
+        let kind = serde_json::json!({"Tuple": null});
+        let AggregateShape::Ctor(ctor) = self.aggregate_shape(&kind, ty, n).ok()? else {
+            return None;
+        };
+        let stride = self.emit_const_uint(mir_bb, (n * descr.1) as u64);
+        let offset = self.emit_uint_binop(mir_bb, "mul", index.clone(), stride);
+        let mut args = Vec::with_capacity(n);
+        for i in 0..n {
+            let field_offset = if i == 0 {
+                offset.clone()
+            } else {
+                let delta = self.emit_const_uint(mir_bb, (i * descr.1) as u64);
+                self.emit_uint_binop(mir_bb, "add", offset.clone(), delta)
+            };
+            let value = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            self.graph.block_mut(bb).operations.push(SpaceOperation {
+                result: Some(value.clone()),
+                kind: OpKind::RawLoad {
+                    base: base.clone(),
+                    offset: field_offset,
+                    item_ty: descr.0.clone(),
+                    itemsize: descr.1,
+                    is_item_signed: descr.2,
+                },
+            });
+            args.push(value);
+        }
+        Some(self.emit_tuple_ctor_with_typed_fields(bb, &ctor, &args, &fields))
+    }
+
     /// `p[i]` of a `rffi.CArrayPtr(ITEM)`.
     ///
     /// A struct or enum item is `getarraysubstruct` (`rptr.py`
@@ -17067,7 +17151,16 @@ impl<'a> Lowering<'a> {
                         let loaded = self.emit_window_raw_load(mir_bb, data, idx_var);
                         return Ok(loaded);
                     }
+                    let fixed_array = (copy_inlined_struct
+                        || tyref_array_item(&place_ty, self.llbc).is_some())
+                        && tyref_array_item(&inner.ty, self.llbc).is_some();
                     let base = self.resolve_projection_base(mir_bb, *inner)?;
+                    if fixed_array
+                        && let Some(value) =
+                            self.inline_array_item_read(mir_bb, &base, &idx_var, &place_ty)
+                    {
+                        return Ok(value);
+                    }
                     let bb_id = self.emit_bb(mir_bb);
                     // A fixed list of instances already has its rtyped item
                     // representation. Load the reference, not an inline struct.

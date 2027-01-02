@@ -408,8 +408,9 @@ pub fn c_log(x: f64, y: f64) -> Result<(f64, f64), ComplexError> {
     } else {
         let h = ax.hypot(ay);
         if 0.71 <= h && h <= 1.73 {
-            let am = ax.max(ay);
-            let an = ax.min(ay);
+            // rbuiltin.py ll_max / ll_min on the finite magnitudes above.
+            let am = if ax > ay { ax } else { ay };
+            let an = if ax < ay { ax } else { ay };
             ((am - 1.0) * (am + 1.0) + an * an).ln_1p() / 2.0
         } else {
             h.ln()

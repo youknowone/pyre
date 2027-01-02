@@ -4476,14 +4476,16 @@ fn _truediv_overflow<T>() -> Result<T, RBigIntError> {
 #[inline]
 pub(crate) fn _float_ldexp(mut value: f64, mut exponent: i64) -> f64 {
     while exponent > 1023 {
-        value *= 2.0_f64.powi(1023);
+        value *= f64::from_bits(2046_u64 << 52);
         exponent -= 1023;
     }
     while exponent < -1022 {
-        value *= 2.0_f64.powi(-1022);
+        value *= f64::MIN_POSITIVE;
         exponent += 1022;
     }
-    value * 2.0_f64.powi(exponent as i32)
+    // ll_math.py ll_math_ldexp: the remaining factor is a normal binary64
+    // power of two. Construct its biased exponent as in _float_ldexp_raw.
+    value * f64::from_bits(((exponent + 1023) << 52) as u64)
 }
 
 /// rbigint.py `_bigint_true_divide`.
@@ -7818,6 +7820,16 @@ mod tests {
             RBigInt::fromint(-1).tobytes(1, "big", false),
             Err(RBigIntError::InvalidSignedness)
         );
+    }
+
+    #[test]
+    fn test_float_ldexp_normal_factor_boundaries() {
+        for exponent in -1022..=1023 {
+            assert_eq!(_float_ldexp(1.0, exponent), 2.0_f64.powi(exponent as i32));
+        }
+        assert_eq!(_float_ldexp(0.5, 1024), f64::from_bits(2046_u64 << 52));
+        assert_eq!(_float_ldexp(1.0, -1074), f64::from_bits(1));
+        assert_eq!(_float_ldexp(-0.0, 1024).to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]

@@ -872,6 +872,42 @@ fn rcomplex_float_module_consts_are_not_residual_calls() {
 }
 
 #[test]
+fn rcomplex_table_projection_reads_both_floats_at_the_inline_row_stride() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+    ) else {
+        return;
+    };
+    let addrs = crate::HostStaticAddrs {
+        refs: &[("special_value::exp_special_values", 0x1110)],
+        ..Default::default()
+    };
+    let graph =
+        crate::test_support::lower_function_with_static_addrs(llbc, "rcomplex::c_exp", addrs)
+            .unwrap();
+    let mut loads = 0;
+    for op in graph.blocks.iter().flat_map(|b| &b.operations) {
+        match &op.kind {
+            OpKind::RawLoad {
+                base,
+                item_ty: crate::model::ValueType::Float,
+                itemsize: 8,
+                ..
+            } => {
+                let ty = base.concretetype().unwrap();
+                assert!(matches!(crate::front::mir::raw_array_ptr_item(&ty),
+                    Some(LowLevelType::FixedSizeArray(row)) if row.length == 7 * 2 * 8));
+                loads += 1;
+            }
+            OpKind::ArrayRead { .. } => panic!("raw table left as getitem"),
+            _ => {}
+        }
+    }
+    assert_eq!(loads, 2);
+}
+
+#[test]
 fn const_narrow_to_target_truncates_to_the_destination_width() {
     use super::{ConstLit, const_narrow_to_target};
     use serde_json::json;
