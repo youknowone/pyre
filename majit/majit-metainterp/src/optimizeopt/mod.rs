@@ -1838,9 +1838,6 @@ pub struct OptContext {
     /// semantics — the pass that stashes it holds no Optimizer, and both the
     /// finalization and the knowledge collection are Optimizer-side.
     pub(crate) pending_finish_guard_postprocess: Option<Op>,
-    /// rewrite.py: postprocess_GUARD_NONNULL → mark_last_guard.
-    /// Deferred until emit adds the guard to new_operations.
-    pub(crate) pending_mark_last_guard: Option<majit_ir::operand::Operand>,
     // ptr_info merged into forwarded (Forwarded::Info variant)
     //
     // RPython parity: per-OpRef IntBound storage lives ENTIRELY on
@@ -2704,7 +2701,6 @@ impl OptContext {
             inputarg_base: 0,
             next_pos: 0,
             pending_guard_class_postprocess: None,
-            pending_mark_last_guard: None,
             pending_finish_guard_postprocess: None,
             imported_short_pure_ops: Vec::new(),
             imported_virtual_args: None,
@@ -3009,7 +3005,6 @@ impl OptContext {
             inputarg_base,
             next_pos: start_next_pos,
             pending_guard_class_postprocess: None,
-            pending_mark_last_guard: None,
             pending_finish_guard_postprocess: None,
             imported_short_pure_ops: Vec::new(),
             imported_virtual_args: None,
@@ -8431,6 +8426,21 @@ impl OptContext {
             return;
         }
         if !terminal.is_fwd_none() {
+            // optimizer.py Optimizer.make_nonnull:
+            //   if opinfo is not None:
+            //       assert opinfo.is_nonnull()
+            //       return
+            if terminal.is_fwd_ptr_info() {
+                terminal.with_ptr_info(|info| {
+                    if let Some(info) = info {
+                        assert!(
+                            info.is_nonnull(),
+                            "make_nonnull: existing PtrInfo must be non-null, got {:?}",
+                            info
+                        );
+                    }
+                });
+            }
             return;
         }
         op.set_forwarded_info(OpInfo::ptr(PtrInfo::NonNull { last_guard_pos: -1 }));
@@ -8832,9 +8842,6 @@ impl OptContext {
         }
         if let Some(op) = &self.pending_finish_guard_postprocess {
             walk_live_op(op, visitor);
-        }
-        if let Some(pending) = &self.pending_mark_last_guard {
-            pending.walk_const_ptr_refs(visitor);
         }
         for inputarg in &self.inputargs {
             walk_live_inputarg_operand(inputarg, visitor);
@@ -10677,6 +10684,15 @@ mod constant_ptr_info_tests {
             }
             other => panic!("expected base StrPtrInfo, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "make_nonnull")]
+    fn make_nonnull_panics_on_null_ptr_info() {
+        let ctx = OptContext::new(0);
+        let op_box = rooted_resop_operand(Type::Ref, 10_013);
+        ctx.set_ptr_info(&op_box, PtrInfo::Constant(majit_ir::GcRef::NULL));
+        ctx.make_nonnull(&op_box);
     }
 }
 

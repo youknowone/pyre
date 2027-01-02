@@ -355,25 +355,19 @@ impl OptIntBoundsState {
         //   self.optimizer.pure_from_args2(rop.INT_SUB, op, arg0, arg1)
         ctx.register_pure_from_args2(OpCode::IntSub, &arg0, result, &arg1);
         ctx.register_pure_from_args2(OpCode::IntSub, &arg1, result, &arg0);
-        // intbounds.py:128-142: pick the constant arg, fall back to commutative
-        // swap so `arg1` ends up holding the non-const operand.
-        // intbounds.py:128/134 `isinstance(argN, ConstInt)` — raw Const
-        // check, no IntBound synthesis, so read const_value() not the
-        // synthesizing get_constant_int_box.
+        // intbounds.py OptIntBounds.postprocess_INT_ADD / safe_signed_negation:
+        // pick the constant arg, fall back to commutative swap so `arg1` ends
+        // up holding the non-const operand. Raw `isinstance(argN, ConstInt)`
+        // check, no IntBound synthesis. `safe_signed_negation` wraps via
+        // `intmask(r_uint(0) - r_uint(a))`, so `i64::MIN` stays valid.
         let (inv_const, other) = if let Some(Value::Int(c)) = arg0.const_value() {
-            if c == i64::MIN {
-                return;
-            }
             (c, arg1)
         } else if let Some(Value::Int(c)) = arg1.const_value() {
-            if c == i64::MIN {
-                return;
-            }
             (c, arg0)
         } else {
             return;
         };
-        let neg = self.get_or_make_const(-inv_const, &ctx.arena);
+        let neg = self.get_or_make_const(inv_const.wrapping_neg(), &ctx.arena);
         // intbounds.py:143-146:
         //   self.optimizer.pure_from_args2(rop.INT_SUB, arg1, inv_arg0, op)
         //   self.optimizer.pure_from_args2(rop.INT_SUB, arg1, op, inv_arg0)
@@ -740,23 +734,28 @@ impl OptIntBoundsState {
         ) {
             return OptimizationResult::Remove;
         }
-        // intbounds.py:222-228: synthesize the non-overflowing inverse
+        // intbounds.py OptIntBounds.optimize_GUARD_NO_OVERFLOW /
+        // OptIntBounds._pure_add_negated_const: synthesize the non-overflowing
+        // inverse, using `INT_ADD(result, -C)` when an addend is a ConstInt so
+        // the canonicalized form hits the pure cache.
         if lastop.num_args() >= 2 {
             let result = Operand::from_bound_op(lastop);
             match lastop.opcode {
                 OpCode::IntAddOvf => {
-                    ctx.register_pure_from_args2(
-                        OpCode::IntSub,
-                        lastop.arg_ref(0),
-                        &result,
-                        lastop.arg_ref(1),
-                    );
-                    ctx.register_pure_from_args2(
-                        OpCode::IntSub,
-                        lastop.arg_ref(1),
-                        &result,
-                        lastop.arg_ref(0),
-                    );
+                    let arg0 = lastop.arg_ref(0);
+                    let arg1 = lastop.arg_ref(1);
+                    if let Some(Value::Int(c)) = arg1.const_value() {
+                        let neg = self.get_or_make_const(c.wrapping_neg(), &ctx.arena);
+                        ctx.register_pure_from_args2(OpCode::IntAdd, arg0, &result, &neg);
+                    } else {
+                        ctx.register_pure_from_args2(OpCode::IntSub, arg0, &result, arg1);
+                    }
+                    if let Some(Value::Int(c)) = arg0.const_value() {
+                        let neg = self.get_or_make_const(c.wrapping_neg(), &ctx.arena);
+                        ctx.register_pure_from_args2(OpCode::IntAdd, arg1, &result, &neg);
+                    } else {
+                        ctx.register_pure_from_args2(OpCode::IntSub, arg1, &result, arg0);
+                    }
                 }
                 OpCode::IntSubOvf => {
                     ctx.register_pure_from_args2(
@@ -3191,5 +3190,48 @@ mod tests {
         // Sum of `_rule_names_*` lengths across all ops.
         let total: usize = reg.iter().map(|(_, names, _)| names.len()).sum();
         assert_eq!(total, 94);
+    }
+
+    #[test]
+    fn test_guard_no_overflow_int_add_ovf_const_synthesizes_int_add() {
+        for c in [5_i64, i64::MIN] {
+            let neg_c = c.wrapping_neg();
+            let mut b = crate::history::test_support::TraceBuilder::new();
+            let x = b.input(majit_ir::Type::Int, 0);
+            let r = b.op(OpCode::IntAddOvf, &[x.clone(), b.const_int(c)]);
+            b.op(OpCode::GuardNoOverflow, &[]);
+            let y = b.op(OpCode::IntAdd, &[r, b.const_int(neg_c)]);
+            b.op(OpCode::Finish, &[y]);
+            let (ops, inputs, _arena) = b.build();
+
+            let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
+            opt.add_pass(Box::new(OptIntBounds::new()));
+            opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
+            let scratch: Vec<Op> = ops.iter().map(|op| (**op).clone()).collect();
+            let (seeded, snapshots) = super::super::seed_empty_guard_snapshots(&scratch);
+            for (op, seed) in ops.iter().zip(seeded.iter()) {
+                op.set_rd_resume_position(seed.rd_resume_position());
+            }
+            opt.snapshot_boxes = snapshots;
+            let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+            let result = opt
+                .optimize_with_constants_and_inputs_oprc(&ops, &mut constants, inputs.len())
+                .expect("optimize should succeed");
+
+            let add_count = result.iter().filter(|o| o.opcode == OpCode::IntAdd).count();
+            assert_eq!(
+                add_count, 0,
+                "INT_ADD(result, -C) after INT_ADD_OVF(x, C={c}) + GUARD_NO_OVERFLOW must fold to x"
+            );
+            let finish = result
+                .iter()
+                .find(|o| o.opcode == OpCode::Finish)
+                .expect("Finish must survive");
+            assert_eq!(
+                finish.arg_ref(0).to_opref(),
+                x.to_opref(),
+                "Finish arg should resolve back to x for C={c}"
+            );
+        }
     }
 }

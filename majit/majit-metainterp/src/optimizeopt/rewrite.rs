@@ -1455,12 +1455,20 @@ impl OptRewrite {
         OptimizationResult::PassOn
     }
 
-    /// rewrite.py: `math.frexp(divisor)[0]` == ±0.5 iff exact power of 2.
+    /// rewrite.py OptRewrite.optimize_FLOAT_TRUEDIV:
+    /// `math.frexp(divisor)[0]` == ±0.5 iff exact power of 2 (including
+    /// subnormal powers of two such as ±2^-1023).
     fn is_exact_power_of_two(v: f64) -> bool {
         let bits = v.to_bits();
         let mantissa = bits & 0x000F_FFFF_FFFF_FFFF;
         let exponent = ((bits >> 52) & 0x7FF) as u32;
-        mantissa == 0 && exponent > 0 && exponent < 0x7FF
+        if exponent == 0x7FF {
+            false
+        } else if exponent == 0 {
+            mantissa.is_power_of_two()
+        } else {
+            mantissa == 0
+        }
     }
 
     /// rewrite.py optimize_FLOAT_NEG
@@ -1574,12 +1582,9 @@ impl OptRewrite {
                 if is_null {
                     return raise_invalid_loop("GUARD_NONNULL proven to always fail", op, ctx);
                 }
-                // rewrite.py postprocess_GUARD_NONNULL:
-                // make_nonnull runs immediately; mark_last_guard deferred
-                // until emit adds the guard to new_operations.
-                ctx.make_nonnull(&obj_box);
-                // rewrite.py: mark_last_guard deferred to emit_operation
-                ctx.pending_mark_last_guard = Some(obj_box.clone());
+                // rewrite.py OptRewrite.postprocess_GUARD_NONNULL runs
+                // make_nonnull and mark_last_guard in propagate_postprocess,
+                // after downstream passes and emission.
                 OptimizationResult::PassOn
             }
             OpCode::GuardIsnull => {
@@ -2061,31 +2066,33 @@ impl OptRewrite {
             //     self.make_constant_class(op.getarg(0), expectedclassbox,
             //                              update_last_guard=False)
             OpCode::RecordExactClass => {
-                if op.num_args() >= 2 {
-                    // RPython `RECORD_EXACT_CLASS` carries the same ConstInt
-                    // vtable address shape as GUARD_CLASS.
-                    let expected_class = ctx.get_constant_int_box(op.arg_ref(1));
-                    if let Some(expected_class) = expected_class {
-                        // getptrinfo synthesizes ConstPtrInfo for constant
-                        // Refs so `get_known_class` reads cls_of_box for them.
-                        let obj_box = op.arg_ref(0).get_box_replacement(false);
-                        if let Some(known) = ctx.with_ptrinfo(&obj_box, |info| {
-                            info.and_then(|i| i.get_known_class(ctx.cpu.as_ref()))
-                        }) {
-                            assert_eq!(
-                                known, expected_class,
-                                "RECORD_EXACT_CLASS: known class disagrees with expected class"
-                            );
-                            return OptimizationResult::Remove;
-                        }
-                        crate::optimizeopt::optimizer::Optimizer::make_constant_class(
-                            ctx,
-                            &obj_box,
-                            expected_class,
-                            false, // update_last_guard=False
-                        );
-                    }
+                // rewrite.py OptRewrite.optimize_RECORD_EXACT_CLASS:
+                // assert isinstance(expectedclassbox, Const)
+                assert!(
+                    op.num_args() >= 2,
+                    "RECORD_EXACT_CLASS requires expectedclassbox operand"
+                );
+                let expected_class = ctx
+                    .get_constant_int_box(op.arg_ref(1))
+                    .expect("RECORD_EXACT_CLASS expectedclassbox must be a ConstInt");
+                // getptrinfo synthesizes ConstPtrInfo for constant
+                // Refs so `get_known_class` reads cls_of_box for them.
+                let obj_box = op.arg_ref(0).get_box_replacement(false);
+                if let Some(known) = ctx.with_ptrinfo(&obj_box, |info| {
+                    info.and_then(|i| i.get_known_class(ctx.cpu.as_ref()))
+                }) {
+                    assert_eq!(
+                        known, expected_class,
+                        "RECORD_EXACT_CLASS: known class disagrees with expected class"
+                    );
+                    return OptimizationResult::Remove;
                 }
+                crate::optimizeopt::optimizer::Optimizer::make_constant_class(
+                    ctx,
+                    &obj_box,
+                    expected_class,
+                    false, // update_last_guard=False
+                );
                 OptimizationResult::Remove
             }
 
@@ -2177,6 +2184,22 @@ impl OptRewrite {
         true
     }
 
+    /// rewrite.py OptRewrite.have_postprocess_op: schedule postprocess only
+    /// for opcodes with a `postprocess_*` handler (plus a pending
+    /// `CallLoopinvariant*` -> `Emit(Call*)` callback).
+    fn have_postprocess_op(&self, opcode: OpCode) -> bool {
+        self.pending_loopinvariant_key.get().is_some()
+            || matches!(
+                opcode,
+                OpCode::FloatMul
+                    | OpCode::GuardTrue
+                    | OpCode::GuardFalse
+                    | OpCode::GuardValue
+                    | OpCode::GuardIsnull
+                    | OpCode::GuardNonnull
+            )
+    }
+
     /// rewrite.py postprocess_GUARD_VALUE,
     /// rewrite.py postprocess_GUARD_TRUE / postprocess_GUARD_FALSE.
     ///
@@ -2257,6 +2280,20 @@ impl OptRewrite {
                 };
                 ctx.make_constant_arg(op.arg_ref(0), null);
             }
+            OpCode::GuardNonnull => {
+                // rewrite.py OptRewrite.postprocess_GUARD_NONNULL:
+                //   self.make_nonnull(op.getarg(0))
+                //   getptrinfo(op.getarg(0)).mark_last_guard(self.optimizer)
+                let obj_box = op.arg_ref(0).get_box_replacement(false);
+                ctx.make_nonnull(&obj_box);
+                if ctx
+                    .new_operations
+                    .last()
+                    .is_some_and(|last| last.opcode == OpCode::GuardNonnull)
+                {
+                    ctx.mark_last_guard(&obj_box);
+                }
+            }
             _ => {}
         }
     }
@@ -2325,6 +2362,10 @@ impl Optimization for OptRewrite {
 
     fn have_postprocess(&self) -> bool {
         OptRewrite::have_postprocess(self)
+    }
+
+    fn have_postprocess_op(&self, opcode: OpCode) -> bool {
+        OptRewrite::have_postprocess_op(self, opcode)
     }
 
     fn propagate_postprocess(&self, op: &Op, op_rc: &OpRc, ctx: &mut OptContext) {
@@ -4304,6 +4345,117 @@ mod tests {
         let op_rc = OpRc::new_in(
             &ctx.arena,
             Op::new(OpCode::RecordExactClass, &[obj, expected]),
+        );
+        ctx.arena.adopt_op(&op_rc);
+        let pass = OptRewrite::new();
+        let _ = pass.propagate_forward(&op_rc, &op_rc, &mut None, &mut ctx);
+    }
+
+    #[test]
+    fn test_float_truediv_subnormal_power_of_two() {
+        let sub_pow2 = f64::from_bits(1u64 << 51); // 2^-1023
+        let large_pow2 = 1.0 / sub_pow2; // 2^1023
+        assert!(OptRewrite::is_exact_power_of_two(sub_pow2));
+        assert!(OptRewrite::is_exact_power_of_two(-sub_pow2));
+        assert!(OptRewrite::is_exact_power_of_two(large_pow2));
+        assert!(!OptRewrite::is_exact_power_of_two(0.0));
+        assert!(!OptRewrite::is_exact_power_of_two(-0.0));
+        assert!(!OptRewrite::is_exact_power_of_two(f64::NAN));
+        assert!(!OptRewrite::is_exact_power_of_two(f64::INFINITY));
+        assert!(!OptRewrite::is_exact_power_of_two(3.0));
+
+        let mut ctx = OptContext::with_inputarg_types(16, &[majit_ir::Type::Float]);
+        let x = ctx.inputargs[0].clone();
+        let pass = OptRewrite::new();
+
+        let div_sub = Op::new(
+            OpCode::FloatTrueDiv,
+            &[
+                x.clone(),
+                Operand::const_in(Const::Float(sub_pow2), &ctx.arena),
+            ],
+        );
+        match pass.optimize_float_truediv(&div_sub, &mut ctx) {
+            OptimizationResult::Emit(new_op) => {
+                assert_eq!(new_op.opcode, OpCode::FloatMul);
+                assert_eq!(
+                    new_op.arg_ref(1).const_value(),
+                    Some(Value::Float(large_pow2))
+                );
+            }
+            other => panic!("expected FloatMul for / 2^-1023, got {other:?}"),
+        }
+
+        let div_large = Op::new(
+            OpCode::FloatTrueDiv,
+            &[x, Operand::const_in(Const::Float(large_pow2), &ctx.arena)],
+        );
+        match pass.optimize_float_truediv(&div_large, &mut ctx) {
+            OptimizationResult::Emit(new_op) => {
+                assert_eq!(new_op.opcode, OpCode::FloatMul);
+                assert_eq!(
+                    new_op.arg_ref(1).const_value(),
+                    Some(Value::Float(sub_pow2))
+                );
+            }
+            other => panic!("expected FloatMul for / 2^1023, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_guard_nonnull_installs_info_in_postprocess_not_forward() {
+        let mut ctx = OptContext::with_inputarg_types(16, &[majit_ir::Type::Ref]);
+        let p0 = ctx.inputargs[0].clone();
+        let guard_rc = OpRc::new_in(&ctx.arena, Op::new(OpCode::GuardNonnull, &[p0.clone()]));
+        ctx.arena.adopt_op(&guard_rc);
+        let pass = OptRewrite::new();
+
+        let res = pass.propagate_forward(&guard_rc, &guard_rc, &mut None, &mut ctx);
+        assert!(matches!(res, OptimizationResult::PassOn));
+        assert!(
+            ctx.peek_ptr_info(&p0).is_none(),
+            "GUARD_NONNULL must not install PtrInfo::NonNull during propagate_forward"
+        );
+
+        ctx.new_operations.push(guard_rc.clone());
+        pass.propagate_postprocess(&guard_rc, &guard_rc, &mut ctx);
+        assert!(matches!(
+            ctx.peek_ptr_info(&p0),
+            Some(PtrInfo::NonNull { .. })
+        ));
+        assert_eq!(ctx.last_guard_pos(&p0), Some(0));
+    }
+
+    #[test]
+    fn test_have_postprocess_op_selective() {
+        let pass = OptRewrite::new();
+        for op in [
+            OpCode::FloatMul,
+            OpCode::GuardTrue,
+            OpCode::GuardFalse,
+            OpCode::GuardValue,
+            OpCode::GuardIsnull,
+            OpCode::GuardNonnull,
+        ] {
+            assert!(
+                pass.have_postprocess_op(op),
+                "expected have_postprocess_op({op:?}) == true"
+            );
+        }
+        assert!(!pass.have_postprocess_op(OpCode::IntAdd));
+        assert!(!pass.have_postprocess_op(OpCode::CallI));
+    }
+
+    #[test]
+    #[should_panic(expected = "RECORD_EXACT_CLASS")]
+    fn test_record_exact_class_nonconst_expected_panics() {
+        let mut ctx =
+            OptContext::with_inputarg_types(16, &[majit_ir::Type::Ref, majit_ir::Type::Int]);
+        let obj = ctx.inputargs[0].clone();
+        let expected_nonconst = ctx.inputargs[1].clone();
+        let op_rc = OpRc::new_in(
+            &ctx.arena,
+            Op::new(OpCode::RecordExactClass, &[obj, expected_nonconst]),
         );
         ctx.arena.adopt_op(&op_rc);
         let pass = OptRewrite::new();
