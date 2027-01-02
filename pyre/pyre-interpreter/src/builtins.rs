@@ -2125,7 +2125,7 @@ unsafe fn memoryview_python_release_descr(obj: PyObjectRef) -> Option<PyObjectRe
 
 /// `releasebuffer_call_python`: the C slot returns `void`, so callback
 /// exceptions are reported as unraisable and never replace an active error.
-unsafe fn memoryview_call_python_release_unraisable(
+pub(crate) unsafe fn memoryview_call_python_release_unraisable(
     exporter: PyObjectRef,
     view: PyObjectRef,
     descr: PyObjectRef,

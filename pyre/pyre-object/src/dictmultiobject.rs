@@ -1903,11 +1903,8 @@ pub type IdentityMemoStorage = crate::rordereddict::RDict<
 >;
 pub const IDENTITY_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<IdentityMemoStorage>();
 pub const IDENTITY_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<IdentityMemoStorage>();
-/// `W_Pickler.str_memo`: `{utf8 str: int}`. The key is the `W_UnicodeObject`, whose digest is memoized.
-pub type UnicodeMemoStorage = crate::rordereddict::RDict<UnicodeKey, i64, UnicodeKeyHash>;
-pub const UNICODE_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<UnicodeMemoStorage>();
-pub const UNICODE_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<UnicodeMemoStorage>();
-/// `W_Pickler.bytes_memo`: `{bytes str: int}`.
+/// `W_Pickler.str_memo` and `W_Pickler.bytes_memo`: `{utf8 str: int}` /
+/// `{bytes str: int}`, both keyed by the STR.
 pub type BytesMemoStorage = crate::rordereddict::RDict<BytesKey, i64, BytesKeyHash>;
 pub const BYTES_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<BytesMemoStorage>();
 pub const BYTES_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<BytesMemoStorage>();
@@ -1919,14 +1916,6 @@ dict_storage_gc_type_id!(
     identity_memo_storage_gc_type_id,
     IdentityMemoStorage,
     "Runtime-assigned GC type id for the `IdentityMemoStorage` box."
-);
-dict_storage_gc_type_id!(
-    UNICODE_MEMO_STORAGE_GC_TYPE_ID,
-    UNICODE_MEMO_STORAGE_GC_TYPE_ID_CELL,
-    set_unicode_memo_storage_gc_type_id,
-    unicode_memo_storage_gc_type_id,
-    UnicodeMemoStorage,
-    "Runtime-assigned GC type id for the `UnicodeMemoStorage` box."
 );
 dict_storage_gc_type_id!(
     BYTES_MEMO_STORAGE_GC_TYPE_ID,
@@ -1944,17 +1933,6 @@ pub fn new_identity_memo() -> GCREF {
         IDENTITY_MEMO_STORAGE_SIZE,
         IDENTITY_MEMO_STORAGE_ALIGN,
         IdentityMemoStorage,
-        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
-    ) as GCREF
-}
-
-/// Empty unicode value-memo (`interp_pickle.py W_Pickler.__init__` `self.str_memo = {}`).
-pub fn new_unicode_memo() -> GCREF {
-    crate::lltype::malloc_young_nonmoving_storage!(
-        unicode_memo_storage_gc_type_id(),
-        UNICODE_MEMO_STORAGE_SIZE,
-        UNICODE_MEMO_STORAGE_ALIGN,
-        UnicodeMemoStorage,
         d => crate::rordereddict::rdict_ll_newdict_fields!(d),
     ) as GCREF
 }

@@ -1004,15 +1004,6 @@ unsafe fn identity_memo_storage_custom_trace(
     storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
 }
 
-unsafe fn unicode_memo_storage_custom_trace(
-    obj_addr: usize,
-    f: &mut dyn FnMut(*mut majit_ir::GcRef),
-) {
-    let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::UnicodeMemoStorage);
-    f(storage.entries_slot() as *mut majit_ir::GcRef);
-    storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
-}
-
 unsafe fn bytes_memo_storage_custom_trace(
     obj_addr: usize,
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
@@ -6534,20 +6525,6 @@ fn build_gc() -> Box<MiniMarkGC> {
         &mut gc,
         &pyre_object::rordereddict_entries::IDENTITY_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
         pyre_object::rordereddict::set_identity_key_i64_entries_gc_type_id,
-    );
-    register_traced_storage_box::<pyre_object::dictmultiobject::UnicodeMemoStorage>(
-        &mut gc,
-        &pyre_object::dictmultiobject::UNICODE_MEMO_STORAGE_GC_TYPE_ID_CELL,
-        unicode_memo_storage_custom_trace,
-        pyre_object::gc_storage::storage_box_destructor::<
-            pyre_object::dictmultiobject::UnicodeMemoStorage,
-        >,
-        pyre_object::dictmultiobject::set_unicode_memo_storage_gc_type_id,
-    );
-    register_dict_entries::<pyre_object::dictmultiobject::UnicodeKey, i64>(
-        &mut gc,
-        &pyre_object::rordereddict_entries::UNICODE_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
-        pyre_object::rordereddict::set_unicode_key_i64_entries_gc_type_id,
     );
     register_traced_storage_box::<pyre_object::dictmultiobject::BytesMemoStorage>(
         &mut gc,

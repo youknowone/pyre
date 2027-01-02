@@ -20544,11 +20544,6 @@ const DICT_STORAGE_SIZE_BINDS: &[DictStorageSizeBind] = &[
         non_moving: true,
     },
     DictStorageSizeBind {
-        owner: "rordereddict::RDict<UnicodeKey,i64,BuildHasherDefault<ObjectKeyHasher>>",
-        cell_tid: pyre_object::dictmultiobject::unicode_memo_storage_gc_type_id,
-        non_moving: true,
-    },
-    DictStorageSizeBind {
         owner: "rordereddict::RDict<BytesKey,i64,BuildHasherDefault<ObjectKeyHasher>>",
         cell_tid: pyre_object::dictmultiobject::bytes_memo_storage_gc_type_id,
         non_moving: true,
