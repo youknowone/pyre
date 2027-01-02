@@ -48,7 +48,7 @@ fn wrapped_next(node: usize) -> *mut Cell {
     unsafe { (*(node as *mut Cell)).next }
 }
 
-struct CellState {
+struct RefReturnState {
     total: i64,
     head: usize,
 }
@@ -59,7 +59,7 @@ const OP_PLAIN: u8 = 1;
 const OP_WRAPPED: u8 = 2;
 
 #[majit_macros::jit_interp(
-    state = CellState,
+    state = RefReturnState,
     env = Bytecode,
     greens = [pc, program],
     state_fields = { total: int, head: ref(Cell) },
@@ -76,9 +76,9 @@ const OP_WRAPPED: u8 = 2;
 )]
 #[allow(unused_assignments, unused_variables)]
 fn dispatch_cells(program: &Bytecode, threshold: u32, head: usize) -> i64 {
-    let mut driver: JitDriver<CellState> = JitDriver::new(threshold);
+    let mut driver: JitDriver<RefReturnState> = JitDriver::new(threshold);
     let mut pc: usize = 0;
-    let mut state = CellState { total: 0, head };
+    let mut state = RefReturnState { total: 0, head };
     {
         use majit_metainterp::JitState as _;
         state
@@ -124,7 +124,7 @@ fn a_declared_ref_return_types_its_result_through_a_wrapped_policy() {
     let census = majit_metainterp::dispatch_arm_census();
     let counted = census
         .iter()
-        .find(|e| e.interp == "CellState")
+        .find(|e| e.interp == "RefReturnState")
         .unwrap_or_else(|| panic!("the portal must record its arm count; census={census:?}"));
     assert_eq!(
         counted.arms, 2,
@@ -134,7 +134,7 @@ fn a_declared_ref_return_types_its_result_through_a_wrapped_policy() {
 
     let degraded: Vec<&'static str> = majit_metainterp::degraded_dispatch_arms()
         .into_iter()
-        .filter(|e| e.interp == "CellState")
+        .filter(|e| e.interp == "RefReturnState")
         .map(|e| e.arm)
         .collect();
     assert!(
@@ -143,7 +143,7 @@ fn a_declared_ref_return_types_its_result_through_a_wrapped_policy() {
          the subject below says nothing; degraded={degraded:?}"
     );
 
-    majit_metainterp::assert_no_degraded_dispatch_arms("CellState");
+    majit_metainterp::assert_no_degraded_dispatch_arms("RefReturnState");
 }
 
 /// Every jitcode body the portal produced: the dispatch JitCode plus each
