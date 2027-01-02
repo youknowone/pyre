@@ -3283,11 +3283,12 @@ where
 
 /// `AbstractUnwrappedSetStrategy.equals`.
 ///
-/// Walks the captured `d_set_box` on compatible mixed-strategy pairs
-/// (`issubset_wrapped`), matching both PyPy's `AbstractUnwrappedSetStrategy.equals`
-/// (no `@jit.*` hint on the method) and CPython's `Objects/setobject.c`
-/// `set_richcompare` `Py_EQ` -> `set_issubset` on in-place `add` mutation
-/// during `__eq__`.
+/// On compatible mixed-strategy pairs, pyre walks the captured `d_set_box` via
+/// `issubset_wrapped` rather than materializing `d.keys()` as PyPy's
+/// `AbstractUnwrappedSetStrategy.equals` does (matching CPython's
+/// `Objects/setobject.c` `set_richcompare` `Py_EQ` -> `set_issubset` behavior
+/// on in-place `add` mutation during `__eq__`; no `@jit.*` hint on the
+/// upstream method).
 unsafe fn abstract_unwrapped_equals<S>(
     strategy: &S,
     w_set: PyObjectRef,
@@ -5975,6 +5976,26 @@ fn same_erased_storage(left: PyObjectRef, right: PyObjectRef) -> bool {
 }
 
 crate::register_dyn_impl_vtable!(DYN_IMPL_EmptySetStrategy, EmptySetStrategy, SetStrategy);
+
+/// Shared helper for `EmptySetStrategy.update` and
+/// `EmptySetStrategy.symmetric_difference_update`: snapshots `other_strategy`
+/// before calling `get_storage_copy` and installs it without re-locking.
+unsafe fn empty_steal_storage_copy(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<(), SetUpdateError> {
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let other = crate::gc_roots::shadow_stack_get(base + 1);
+    let other_strategy = (*(other as *const W_SetObject)).strategy;
+    if other_strategy.kind != SetStrategyKind::Empty {
+        let (storage, len) = other_strategy.get_storage_copy(other)?;
+        let set = crate::gc_roots::shadow_stack_get(base);
+        install_set_storage(set, storage, other_strategy, len);
+    }
+    Ok(())
+}
+
 #[majit_macros::icf_distinct_methods]
 impl SetStrategy for EmptySetStrategy {
     fn strategy_kind(&self) -> SetStrategyKind {
@@ -6087,13 +6108,7 @@ impl SetStrategy for EmptySetStrategy {
         w_set: PyObjectRef,
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError> {
-        if (*(w_other as *const W_SetObject)).strategy.kind != SetStrategyKind::Empty {
-            w_set_copy_storage_from(w_set, w_other);
-            if crate::gc_hook::gc_alloc_failed_pending() {
-                return Err(SetUpdateError::Memory);
-            }
-        }
-        Ok(())
+        empty_steal_storage_copy(w_set, w_other)
     }
 
     /// `EmptySetStrategy.difference` returns `w_set.copy_real()`.
@@ -6199,19 +6214,7 @@ impl SetStrategy for EmptySetStrategy {
         w_set: PyObjectRef,
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError> {
-        let _roots = crate::gc_roots::push_roots();
-        let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
-        let other = crate::gc_roots::shadow_stack_get(base + 1);
-        if (*(other as *const W_SetObject)).strategy.kind != SetStrategyKind::Empty {
-            let (storage, len) = (*(other as *const W_SetObject))
-                .strategy
-                .get_storage_copy(other)?;
-            let other_strategy =
-                (*(crate::gc_roots::shadow_stack_get(base + 1) as *const W_SetObject)).strategy;
-            let set = crate::gc_roots::shadow_stack_get(base);
-            install_set_storage(set, storage, other_strategy, len);
-        }
-        Ok(())
+        empty_steal_storage_copy(w_set, w_other)
     }
 
     unsafe fn walk_gc_refs(&self, _w_set: PyObjectRef, _visitor: &mut dyn FnMut(*mut PyObjectRef)) {
