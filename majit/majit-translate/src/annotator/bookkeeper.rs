@@ -11276,8 +11276,7 @@ pub(crate) fn gcarray_wrapper_resolved_root(
     // identity row (`intern_opaque_payload_spelling`) is an exact intern
     // hit with no `{integer, [T; 0]}`; the defining TypeDecl's rows live
     // under a crate-prefixed key. The bare leaf is a suffix of that intern
-    // and is ignored so two wrappers do not split ListDef keys
-    // (`stable_gcarray_wrapper_list`).
+    // and cannot disambiguate two qualified declarations.
     if resolved.contains("::") {
         let qualified = keys.into_iter().filter(|key| {
             key == &resolved || crate::front::semantic::is_path_suffix(key, &resolved)

@@ -9559,8 +9559,8 @@ mod tests {
                 panic!("CAST dest {dest} must annotate SomeList, got {null:?}");
             };
             assert!(
-                intern_list.listdef.same_as(&null_list.listdef),
-                "CAST dest {dest} must keep intern ListDef"
+                !intern_list.listdef.same_as(&null_list.listdef),
+                "CAST dest {dest} must have its own list before the union"
             );
             let noneified = null
                 .noneify()

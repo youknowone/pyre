@@ -31846,35 +31846,21 @@ mod tests {
             graph.return_container_root,
             graph.return_type,
         );
-        let expected = registry
-            .bookkeeper()
-            .gcarray_wrapper_ptr_annotation("*mut object_array::FixedObjectArray")
-            .unwrap_or_else(|| {
-                panic!(
-                    "gcarray wrapper list of *mut object_array::FixedObjectArray; return_container_root={:?} return_type={:?} declared={declared:?}",
-                    graph.return_container_root, graph.return_type
-                )
-            });
-        let SomeValue::List(expected_list) = &expected else {
+        // bookkeeper.py getlistdef: keys and values are independent
+        // source lists even when both use the same GcArray layout.
+        let [SomeValue::List(keys), SomeValue::List(values)] = tuple.items.as_slice() else {
             panic!(
-                "*mut FixedObjectArray intern is SomeList, got {expected:?}; return_container_root={:?} return_type={:?} declared={declared:?}",
-                graph.return_container_root, graph.return_type
+                "expected separate key and value lists, got {:?}",
+                tuple.items
             );
         };
-        for (i, item) in tuple.items.iter().enumerate() {
-            let SomeValue::List(list) = item else {
-                panic!(
-                    "item {i} is SomeList, got {item:?}; return_container_root={:?} return_type={:?} declared={declared:?}",
-                    graph.return_container_root, graph.return_type
-                );
-            };
-            assert!(
-                list.listdef.same_as(&expected_list.listdef),
-                "item {i} ListDef matches intern, got {item:?}; return_container_root={:?} return_type={:?} declared={declared:?}",
-                graph.return_container_root,
-                graph.return_type,
-            );
-        }
+        assert!(!keys.listdef.same_as(&values.listdef));
+        assert!(matches!(
+            registry
+                .bookkeeper()
+                .gcarray_wrapper_ptr_annotation("*mut object_array::FixedObjectArray"),
+            Some(SomeValue::Ptr(_))
+        ));
     }
 
     #[test]
