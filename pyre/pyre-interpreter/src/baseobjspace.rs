@@ -6482,7 +6482,7 @@ pub(crate) fn list_setslice(
         ListStrategy::Bytes => bytes_base_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Ascii => ascii_base_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Object => object_base_setslice(obj, start, step, slicelength, w_other),
-        ListStrategy::CPy => switch_to_object_and_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::CPy => cpy_list_setslice(obj, start, step, slicelength, w_other),
     }
 }
 
@@ -6529,10 +6529,8 @@ fn range_list_setslice(
     integer_list_setslice(obj, start, step, slicelength, w_other)
 }
 
-/// `CPyListStrategy.setslice` and the same strategy switch in
-/// `AbstractUnwrappedStrategy.setslice` for an incompatible donor.
-#[inline(never)]
-fn switch_to_object_and_setslice(
+/// `CPyListStrategy.setslice`.
+fn cpy_list_setslice(
     mut obj: PyObjectRef,
     start: i64,
     step: i64,
@@ -6731,6 +6729,7 @@ macro_rules! base_setslice {
             unsafe fn resize(
                 mut obj: PyObjectRef,
                 mut w_other: PyObjectRef,
+                oldsize: i64,
                 start: i64,
                 len2: i64,
                 delta: i64,
@@ -6738,8 +6737,6 @@ macro_rules! base_setslice {
                 unsafe {
                     if delta < 0 {
                         let delta = -delta;
-                        let list = &*(obj as *const pyre_object::listobject::W_ListObject);
-                        let oldsize = list.length_relaxed() as i64;
                         let newsize = oldsize + delta;
                         // `items += [self._none_value] * delta`
                         let $delta = delta;
@@ -6790,17 +6787,27 @@ macro_rules! base_setslice {
 
             #[inline(never)]
             unsafe fn different_strategy(
-                obj: PyObjectRef,
+                mut obj: PyObjectRef,
                 start: i64,
                 step: i64,
                 slicelength: i64,
-                w_other: PyObjectRef,
+                mut w_other: PyObjectRef,
             ) -> Result<(), PyError> {
                 unsafe {
                     if w_list_len(w_other) == 0 {
-                        return assign(obj, start, step, slicelength, w_other, 0);
+                        let list = &*(obj as *const pyre_object::listobject::W_ListObject);
+                        let oldsize = list.length_relaxed() as i64;
+                        return assign(obj, start, step, slicelength, w_other, oldsize, 0);
                     }
-                    switch_to_object_and_setslice(obj, start, step, slicelength, w_other)
+                    let w_list = pyre_object::with_roots!(obj, w_other => {
+                        pyre_object::listobject::switch_to_object_strategy(
+                            &mut *(obj as *mut pyre_object::listobject::W_ListObject),
+                        )
+                    });
+                    if w_list.is_null() {
+                        return Err(crate::runtime_ops::fetch_memory_error());
+                    }
+                    object_base_setslice(obj, start, step, slicelength, w_other)
                 }
             }
 
@@ -6811,6 +6818,7 @@ macro_rules! base_setslice {
                 step: i64,
                 slicelength: i64,
                 w_other: PyObjectRef,
+                oldsize: i64,
                 len2: i64,
             ) -> Result<(), PyError> {
                 unsafe {
@@ -6818,7 +6826,7 @@ macro_rules! base_setslice {
                         // Support list resizing for non-extended slices.
                         let delta = slicelength - len2;
                         if delta != 0 {
-                            return resize(obj, w_other, start, len2, delta);
+                            return resize(obj, w_other, oldsize, start, len2, delta);
                         }
                     } else if len2 != slicelength {
                         // No resize for extended slices.
@@ -6842,13 +6850,15 @@ macro_rules! base_setslice {
                 } else if w_list_strategy(w_other) != $strategy {
                     return different_strategy(obj, start, step, slicelength, w_other);
                 }
+                let list = &*(obj as *const pyre_object::listobject::W_ListObject);
+                let oldsize = list.length_relaxed() as i64;
                 let other = &*(w_other as *const pyre_object::listobject::W_ListObject);
                 let len2 = if other.strategy == $strategy {
                     other.length_relaxed() as i64
                 } else {
                     0
                 };
-                assign(obj, start, step, slicelength, w_other, len2)
+                assign(obj, start, step, slicelength, w_other, oldsize, len2)
             }
         }
     };
