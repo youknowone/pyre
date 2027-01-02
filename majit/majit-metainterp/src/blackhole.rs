@@ -1670,7 +1670,7 @@ impl BlackholeInterpreter {
 
     /// blackhole.py `bhimpl_jit_merge_point`. Decodes
     /// `@arguments("self", "i", "I", "R", "F", "I", "R", "F")` from
-    /// `self.position` (advancing it past the jdindex byte and the six
+    /// the dispatch loop's cursor (advancing it past the jdindex byte and the six
     /// typed register lists), then either raises `ContinueRunningNormally`
     /// (bottommost level) or recursive_call's into the portal jitcode and
     /// raises `LeaveFrame`.
@@ -1680,16 +1680,16 @@ impl BlackholeInterpreter {
     /// as a `registers_i` pool slot index (`'i'` argcode); `BC_JIT_MERGE_POINT_C`
     /// reads it as a raw signed byte (`'c'` argcode, `assembler.py`
     /// `USE_C_FORM`).
-    pub(crate) fn bhimpl_jit_merge_point(&mut self, opcode: u8) -> Result<(), DispatchError> {
-        // SAFETY: `bhimpl_jit_merge_point` runs from `run_inner` on a seated
-        // jitcode (`setposition_ref` published its body). Reading `code` once
-        // avoids seven `JitCode::Deref` acquire loads across the merge point's
-        // jdindex byte and six register lists.
-        let code: &[u8] = unsafe { self.jitcode.body_assume_published().code.as_slice() };
-        let mut pos = self.position;
+    fn bhimpl_jit_merge_point(
+        &mut self,
+        opcode: u8,
+        code: &[u8],
+        mut pos: usize,
+    ) -> Result<(), DispatchError> {
         debug_assert!(pos < code.len());
         let jdindex_byte = unsafe { *code.get_unchecked(pos) };
         pos += 1;
+        let lists_start = pos;
         let mut args = match self.merge_point_args_scratch.take() {
             Some(buf) => buf,
             None => Self::alloc_merge_point_args(),
@@ -1710,12 +1710,9 @@ impl BlackholeInterpreter {
             // length word, one word per item), and `jitexc.py
             // ContinueRunningNormally` is a six-field instance. The buffers
             // here are reused, so their translated size is charged instead.
-            let items = args.green_int.len()
-                + args.green_ref.len()
-                + args.green_float.len()
-                + args.red_int.len()
-                + args.red_ref.len()
-                + args.red_float.len();
+            // Each list has one length byte and one byte per register
+            // (blackhole.py _get_list_of_values).
+            let items = pos - lists_start - 6;
             majit_gc::charge_translated_nursery(6 * 16 + items * 8 + (8 + 6 * 8));
             return Err(DispatchError::ContinueRunningNormally(args));
         }
@@ -2490,10 +2487,9 @@ impl BlackholeInterpreter {
                         self.last_opcode_position = pos_before;
                         // `_get_method` handlers decode from the byte after the
                         // opcode. `inline_call_nested_ext` keeps the opcode's
-                        // own position in `self.position`; the other two are
-                        // entered with it past the opcode, as `dispatch_step`
-                        // enters them (`bhimpl_jit_merge_point` reads its
-                        // operands through `self.position`).
+                        // own position in `self.position`. The merge point
+                        // consumes the loop cursor directly and publishes the
+                        // post-op position before leaving the frame.
                         let stepped = match opcode {
                             jitcode::insns::BC_INLINE_CALL => {
                                 self.position = pos_before;
@@ -2503,10 +2499,7 @@ impl BlackholeInterpreter {
                                 self.position = position;
                                 handler_inline_call_ir_i(self, code, position)
                             }
-                            _ => {
-                                self.position = position;
-                                handler_jit_merge_point_c(self, code, position)
-                            }
+                            _ => handler_jit_merge_point_c(self, code, position),
                         };
                         match stepped {
                             Ok(new_pos) => {
@@ -6449,6 +6442,50 @@ mod tests {
         }
 
         #[test]
+        fn merge_point_reuses_empty_banks_and_advances_both_driver_forms() {
+            let _test_gil = crate::test_gil();
+            let mut builder = build_inline_call_only_bh_builder(&[(
+                "jit_merge_point/iIRFIRF",
+                majit_jitcode::insns::BC_JIT_MERGE_POINT,
+            )]);
+            let mut code = JitCodeBuilder::default();
+            code.load_const_i_value(0, 42);
+            code.load_const_r_value(0, 0);
+            code.load_const_f_value(0, 0);
+            let start = code.current_pos();
+            code.jit_merge_point(0, &[0], &[0], &[0], &[0, 0], &[0], &[0]);
+            let middle = code.current_pos();
+            code.jit_merge_point(128, &[], &[], &[], &[0], &[], &[]);
+            let end = code.current_pos();
+            let mut bh = builder.acquire_interp();
+            bh.setposition(std::sync::Arc::new(code.finish()), start);
+            bh.setarg_i(0, 42);
+            bh.setarg_r(0, 0);
+            bh.setarg_f(0, 17);
+            let BhRunOutcome::ContinueRunningNormally(args) = bh.run() else {
+                panic!("expected the first merge point");
+            };
+            assert_eq!(bh.position, middle);
+            assert_eq!(args.green_int, [42]);
+            assert_eq!(args.green_ref, [0]);
+            assert_eq!(args.green_float, [17]);
+            assert_eq!(args.red_int, [42, 42]);
+            assert_eq!(args.red_ref, [0]);
+            assert_eq!(args.red_float, [17]);
+            bh.recycle_merge_point_args(args);
+            let BhRunOutcome::ContinueRunningNormally(args) = bh.run() else {
+                panic!("expected the second merge point");
+            };
+            assert_eq!(bh.position, end);
+            assert_eq!(args.red_int, [42]);
+            assert!(args.green_int.is_empty());
+            assert!(args.green_ref.is_empty());
+            assert!(args.green_float.is_empty());
+            assert!(args.red_ref.is_empty());
+            assert!(args.red_float.is_empty());
+        }
+
+        #[test]
         fn test_bh_interp_builder_pool() {
             let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
@@ -9791,15 +9828,12 @@ fn handler_store_state_field_float_df(
 }
 
 /// Handler for `jit_merge_point/iIRFIRF` — `BC_JIT_MERGE_POINT`.
-/// Forwards to `bhimpl_jit_merge_point` which uses `self.position`-mutating
-/// helpers; `dispatch_step` already passes `self.position` as the
-/// `position` argument so the local copy stays in sync.
 fn handler_jit_merge_point_i(
     bh: &mut BlackholeInterpreter,
-    _code: &[u8],
-    _position: usize,
+    code: &[u8],
+    position: usize,
 ) -> Result<usize, DispatchError> {
-    bh.bhimpl_jit_merge_point(jitcode::insns::BC_JIT_MERGE_POINT)?;
+    bh.bhimpl_jit_merge_point(jitcode::insns::BC_JIT_MERGE_POINT, code, position)?;
     Ok(bh.position)
 }
 
@@ -9808,10 +9842,10 @@ fn handler_jit_merge_point_i(
 #[inline(always)]
 fn handler_jit_merge_point_c(
     bh: &mut BlackholeInterpreter,
-    _code: &[u8],
-    _position: usize,
+    code: &[u8],
+    position: usize,
 ) -> Result<usize, DispatchError> {
-    bh.bhimpl_jit_merge_point(jitcode::insns::BC_JIT_MERGE_POINT_C)?;
+    bh.bhimpl_jit_merge_point(jitcode::insns::BC_JIT_MERGE_POINT_C, code, position)?;
     Ok(bh.position)
 }
 
@@ -11880,7 +11914,8 @@ fn get_list_of_values_into(
     let length = unsafe { *code.get_unchecked(pos) } as usize;
     let start = pos + 1;
     *position = start + length;
-    values.clear();
+    // Fresh lists start empty and recycle_merge_point_args clears all six.
+    debug_assert!(values.is_empty());
     if length == 0 {
         return;
     }
